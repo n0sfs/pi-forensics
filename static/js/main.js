@@ -17308,7 +17308,9 @@ async function renderCaseDashboard() {
         const data = await res.json();
         if (data.success) {
             const tags = data.tags || [];
-            const taggedItems = tags.reduce((sum, t) => sum + (t.count || 0), 0);
+            // Examiner-applied tags only: the case-artifact role tags (Report Export etc.) are
+            // stamped on the app's own files, so an untouched case read "1 Tagged Items".
+            const taggedItems = tags.reduce((sum, t) => sum + (t.case_role ? 0 : (t.count || 0)), 0);
             const notableTag = tags.find((t) => t.notable);
             if (tagCountEl) tagCountEl.textContent = String(taggedItems);
             if (tagDetailEl) {
@@ -17396,7 +17398,7 @@ function renderCaseCompositionChart(counts) {
             animation: false,
             scales: {
                 x: { beginAtZero: true, ticks: { color: '#94a3b8', precision: 0 }, grid: { color: 'rgba(255,255,255,0.06)' } },
-                y: { ticks: { color: '#94a3b8', font: { size: 11 } }, grid: { display: false } },
+                y: { ticks: { color: '#cbd5e1', font: { size: 12 } }, grid: { display: false } },
             },
             plugins: { legend: { display: false } },
             onClick: (evt, elements) => {
@@ -17896,9 +17898,13 @@ function renderCaseTimelineChart(rows) {
     if (rows.length === 0) {
         if (caseTimelineChart) { caseTimelineChart.destroy(); caseTimelineChart = null; }
         canvas.style.display = 'none';
+        // Hide the bordered box too: with no rows it was an empty 180px slab above
+        // the "no timeline events" message.
+        if (canvas.parentElement) canvas.parentElement.style.display = 'none';
         return;
     }
     canvas.style.display = '';
+    if (canvas.parentElement) canvas.parentElement.style.display = '';
 
     const timestamps = rows.map((e) => e.timestamp);
     // A loop, not Math.min(...timestamps): spreading 6,000+ arguments is
@@ -18498,6 +18504,10 @@ function renderCaseTimeline() {
     caseTimelineRenderedCount = 0;
     const scroller = document.getElementById('caseTimelineScroll');
     if (scroller) scroller.scrollTop = 0;
+    // An empty table drops the phone's sideways-scroll min-width (index.html), so the
+    // one-line message wraps on screen instead of running off the right edge.
+    const timelineTable = body.closest('table');
+    if (timelineTable) timelineTable.classList.toggle('is-empty', rows.length === 0);
     if (rows.length === 0) {
         body.innerHTML = caseTimelineCache.events.length
             ? '<tr><td colspan="4" class="text-subtle p-2">No timeline entries match the current filters.</td></tr>'
@@ -21300,9 +21310,14 @@ function renderActiveCaseBar() {
     // control that is visible from everywhere.
     const status = activeCase.case_status;
     const finished = CASE_STATUSES_CLOSED_TO_NEW_WORK.includes(status);
-    label.textContent = finished
-        ? `Case: ${activeCase.case_number} - ${status.toUpperCase()}`
-        : `Case: ${activeCase.case_number}`;
+    // "Case: " is its own span so a phone can drop it (index.html): the full label
+    // overran the button on a 390px screen.
+    const prefix = document.createElement('span');
+    prefix.className = 'case-label-prefix';
+    prefix.textContent = 'Case: ';
+    label.replaceChildren(prefix, document.createTextNode(finished
+        ? `${activeCase.case_number} - ${status.toUpperCase()}`
+        : activeCase.case_number));
     label.classList.toggle('text-warning', finished);
 }
 
@@ -24491,8 +24506,8 @@ async function promptForKeywordLists(titleText, introText) {
 
         const header = document.createElement('div');
         header.className = 'modal-header border-secondary';
-        const title = document.createElement('h6');
-        title.className = 'modal-title';
+        const title = document.createElement('h2');
+        title.className = 'modal-title fs-6';
         title.textContent = titleText;
         header.appendChild(title);
 

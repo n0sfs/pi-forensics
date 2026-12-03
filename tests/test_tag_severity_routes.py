@@ -176,3 +176,18 @@ def test_tag_item_with_existing_tag_id_returns_its_real_severity(client, case_fo
     data = res.get_json()
     assert data["success"] is True
     assert data["tag"]["severity"] == "medium"
+
+
+def test_summary_flags_case_role_tags_so_overview_does_not_count_them(client, case_folder):
+    """Polish round 7 (2026-12-03): the case JSON and the index DB are 'report'
+    role files, auto-tagged Report Export, so a brand-new untouched case showed
+    "1 Tagged Items" on the Reporting Overview. The summary marks those role tags
+    (case_role) and main.js leaves them out of that count; examiner tags are not
+    marked."""
+    summary = client.post('/api/case_index/summary', json={"case_folder": case_folder}).get_json()
+    by_name = {t["name"]: t for t in summary["tags"]}
+    assert by_name["Report Export"]["case_role"] is True
+    assert by_name["Report Export"]["count"] >= 1
+    assert by_name["Bookmark"]["case_role"] is False
+    assert by_name["Notable Item"]["case_role"] is False
+    assert sum(t["count"] for t in summary["tags"] if not t["case_role"]) == 0

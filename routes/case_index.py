@@ -28,7 +28,7 @@ from core.case_index_db import (
     has_case_analysis_activity, cross_case_hash_search, correlate_contacts,
     compute_case_analysis_coverage, ensure_examiner_recorded,
     detect_privacy_tools, export_case_tag_state,
-    case_index_health, repair_case_index,
+    case_index_health, repair_case_index, CASE_ROLE_TAG_NAMES,
 )
 
 case_index_bp = Blueprint('case_index', __name__)
@@ -183,7 +183,11 @@ def case_index_summary():
                     "(SELECT COUNT(*) FROM tagged_items WHERE tag_id=t.id) "
                     "FROM tags t ORDER BY t.is_default DESC, t.name"):
                 tags.append({"id": row[0], "name": row[1], "color": row[2], "notable": bool(row[3]),
-                             "is_default": bool(row[4]), "severity": row[5], "count": row[6]})
+                             "is_default": bool(row[4]), "severity": row[5], "count": row[6],
+                             # Self-applied to this app's own files (the case JSON and index
+                             # are 'report' role), so a brand-new empty case is never
+                             # "1 Tagged Item" on the Overview.
+                             "case_role": bool(row[4]) and row[1] in CASE_ROLE_TAG_NAMES.values()})
             # Binwalk/ClamAV/Strings/Memory Forensics/Hash-Directory-Tree all
             # write here via core.case_index_db._record_analysis_result() -
             # the one signal below (has_analysis_activity) that isn't already

@@ -818,6 +818,38 @@
             .settings-nav .list-group-item, .help-nav .list-group-item, .reports-nav .list-group-item { scroll-snap-align: start; white-space: nowrap; flex-shrink: 0; }
             .reports-nav-break { display: none; }
         }
+        /* ---- 2026-12-03 polish round 7 ---- */
+        /* Verification Hashes: on the kiosk SHA256 wrapped alone onto a second line under
+           MD5/SHA1. The three boxes now wrap as one group. */
+        .hash-algo-group { display: inline-block; white-space: nowrap; }
+        /* File Explorer right-click menu: a section title that wraps ("Whole-Image Analysis"
+           on a phone) was centred under its left-aligned siblings. */
+        .ctx-menu-section-toggle { text-align: left; gap: .5rem; }
+        /* Selection toolbar: the count and the four actions wrap as tidy rows. */
+        #explorerBatchToolbar { flex-wrap: wrap; gap: .25rem; }
+        @media (max-width: 575.98px) {
+            /* Phone header: "Case: CASE-2026-001" overran its button by ~8px. The number is
+               what matters; the folder icon already says "case". */
+            .case-label-prefix { display: none; }
+            #btnCaseAction { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+            /* Evidence Timeline filters: five selects of five different widths in a ragged
+               stack. Search full width, then two even columns. */
+            .case-timeline-toolbar .case-timeline-search { flex: 1 1 100%; max-width: none; }
+            .case-timeline-toolbar > select { flex: 1 1 calc(50% - .5rem); width: auto !important; min-width: 0; }
+            .case-timeline-toolbar > .ms-auto { margin-left: 0 !important; flex: 1 1 100%; }
+            .case-timeline-toolbar > .ms-auto > .btn { flex: 1 1 auto; }
+            /* Category chips: a ragged one-to-two-per-line stack with a stray divider. Two even
+               columns; the two preset buttons share the last row. */
+            .case-timeline-chiprow { display: grid !important; grid-template-columns: 1fr 1fr; column-gap: .5rem !important; row-gap: 0 !important; }
+            .case-timeline-chiprow > .vr { display: none; }
+            .case-timeline-chiprow > span.d-inline-flex { grid-column: 1 / -1; margin-top: .25rem; }
+            .case-timeline-chiprow > span.d-inline-flex > .btn { flex: 1 1 0; }
+            .case-timeline-chip { min-width: 0; }
+            .case-timeline-table.is-empty { min-width: 0; }
+            #explorerBatchCount { flex-basis: 100%; }
+            #explorerBatchToolbar > .d-flex { flex: 1 1 100%; }
+            #explorerBatchToolbar > .d-flex > .btn { flex: 1 1 calc(50% - .25rem); }
+        }
     </style>
 </head>
 <body>

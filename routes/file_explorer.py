@@ -697,6 +697,11 @@ def get_file_exif():
         metadata.pop('SourceFile', None)
 
         return jsonify({"success": True, "file_name": os.path.basename(file_path), "metadata": metadata})
+    except FileNotFoundError:
+        # The exiftool binary itself is missing: friendly_error() would call this "The
+        # file or folder no longer exists", which sends the examiner looking for a
+        # missing evidence file. Same wording as the batch EXIF paths below.
+        return jsonify({"success": False, "error": "exiftool is not installed (package libimage-exiftool-perl)."}), 503
     except subprocess.TimeoutExpired:
         return jsonify({"success": False, "error": "exiftool timed out."}), 500
     except json.JSONDecodeError:

@@ -2,7 +2,7 @@
         <div class="modal-dialog modal-dialog-centered modal-lg">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header border-secondary py-2">
-                    <h5 class="modal-title text-info fs-6" id="modalTitle"><i class="bi bi-folder2-open me-2"></i>Select Directory or File</h5>
+                    <h2 class="modal-title text-info fs-6" id="modalTitle"><i class="bi bi-folder2-open me-2"></i>Select Directory or File</h2>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body py-2">
@@ -24,7 +24,7 @@
         <div class="modal-dialog modal-dialog-centered modal-lg">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header border-secondary py-2">
-                    <h5 id="caseManagerModalLabel" class="modal-title text-info fs-6"><i class="bi bi-folder-plus me-2"></i>Create or Select Case</h5>
+                    <h2 id="caseManagerModalLabel" class="modal-title text-info fs-6"><i class="bi bi-folder-plus me-2"></i>Create or Select Case</h2>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body py-2">
@@ -48,10 +48,10 @@
                         <button class="btn btn-xs btn-outline-info py-0 px-2" onclick="loadExistingCases()"><i class="bi bi-arrow-clockwise me-1"></i>Refresh</button>
                     </div>
                     <div class="row g-2 mb-2">
-                        <div class="col-7">
+                        <div class="col-12 col-sm-7">
                             <input type="text" id="caseSearchFilter" class="form-control form-control-sm" placeholder="Filter by case # or examiner..." oninput="renderCaseList()">
                         </div>
-                        <div class="col-5">
+                        <div class="col-12 col-sm-5">
                             <select id="caseStatusFilter" class="form-select form-select-sm" onchange="renderCaseList()" aria-label="Case status filter">
                                 <option value="__active__" selected>Active (hide Archived)</option>
                                 <option value="__all__">All statuses</option>
@@ -79,7 +79,7 @@
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header border-secondary py-2">
-                    <h5 id="hashListCheckModalLabel" class="modal-title text-info fs-6"><i class="bi bi-list-check me-2"></i>Check Against Hash Sets: <span id="hashListCheckFileName" class="font-monospace">--</span></h5>
+                    <h2 id="hashListCheckModalLabel" class="modal-title text-info fs-6"><i class="bi bi-list-check me-2"></i>Check Against Hash Sets: <span id="hashListCheckFileName" class="font-monospace">--</span></h2>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body py-2">
@@ -100,7 +100,7 @@
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header border-secondary py-2">
-                    <h5 id="yaraScanModalLabel" class="modal-title text-info fs-6"><i class="bi bi-bug me-2"></i>Scan with YARA Rules: <span id="yaraScanFileName" class="font-monospace">--</span></h5>
+                    <h2 id="yaraScanModalLabel" class="modal-title text-info fs-6"><i class="bi bi-bug me-2"></i>Scan with YARA Rules: <span id="yaraScanFileName" class="font-monospace">--</span></h2>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body py-2">
@@ -121,7 +121,7 @@
         <div class="modal-dialog modal-dialog-centered modal-sm">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header border-secondary py-2">
-                    <h5 id="changePasswordModalLabel" class="modal-title text-info fs-6"><i class="bi bi-key-fill me-2"></i>Change My Password</h5>
+                    <h2 id="changePasswordModalLabel" class="modal-title text-info fs-6"><i class="bi bi-key-fill me-2"></i>Change My Password</h2>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body py-2">
@@ -150,7 +150,7 @@
         <div class="modal-dialog modal-dialog-centered modal-sm">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header border-secondary py-2">
-                    <h5 id="switchUserModalLabel" class="modal-title text-info fs-6"><i class="bi bi-person-fill-lock me-2"></i>Switch User</h5>
+                    <h2 id="switchUserModalLabel" class="modal-title text-info fs-6"><i class="bi bi-person-fill-lock me-2"></i>Switch User</h2>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body py-2">
@@ -186,7 +186,7 @@
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header border-secondary py-2">
-                    <h5 class="modal-title fs-6 fw-bold" id="appConfirmTitle"><i class="bi bi-exclamation-triangle-fill text-warning me-2"></i><span id="appConfirmTitleText">Please confirm</span></h5>
+                    <h2 class="modal-title fs-6 fw-bold" id="appConfirmTitle"><i class="bi bi-exclamation-triangle-fill text-warning me-2"></i><span id="appConfirmTitleText">Please confirm</span></h2>
                 </div>
                 <div class="modal-body small">
                     <div id="appConfirmMessage" style="white-space: pre-line;"></div>
