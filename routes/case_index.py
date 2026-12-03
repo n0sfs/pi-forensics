@@ -1128,12 +1128,15 @@ def case_index_all_tagged_items():
     if conn:
         try:
             cur = conn.execute(
-                "SELECT ti.path, ti.name, ti.source_type, t.name, t.color "
+                "SELECT ti.path, ti.name, ti.source_type, t.name, t.color, t.is_default "
                 "FROM tagged_items ti JOIN tags t ON ti.tag_id = t.id "
                 "ORDER BY ti.tagged_at DESC LIMIT 500")
-            for path, name, source_type, tag_name, tag_color in cur:
+            for path, name, source_type, tag_name, tag_color, is_default in cur:
                 rows.append({"path": path, "name": name, "source_type": source_type,
-                             "tag_name": tag_name, "tag_color": tag_color})
+                             "tag_name": tag_name, "tag_color": tag_color,
+                             # The app's own case JSON/index/exports (see case_index_summary):
+                             # Case Notes' "link to exhibit" list leaves these out.
+                             "case_role": bool(is_default) and tag_name in CASE_ROLE_TAG_NAMES.values()})
         finally:
             conn.close()
     return jsonify({"success": True, "rows": rows})

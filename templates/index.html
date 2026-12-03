@@ -850,6 +850,19 @@
             #explorerBatchToolbar > .d-flex { flex: 1 1 100%; }
             #explorerBatchToolbar > .d-flex > .btn { flex: 1 1 calc(50% - .25rem); }
         }
+        /* ---- 2026-12-03 polish round 8 ---- */
+        /* A no-wrap button in a flex row still shrank below its text, so the label ran past
+           its border (Help > Guided Workflow "Go to File Explorer" on the kiosk). */
+        .d-flex > .btn.text-nowrap { flex-shrink: 0; }
+        /* File pickers (Case Notes attachments, imports) showed the browser's light-grey
+           "Choose Files" button in the dark UI. */
+        .form-control::file-selector-button { background-color: #1b1f27; color: var(--text-bright); border-color: var(--border-color); }
+        .form-control:hover:not(:disabled):not([readonly])::file-selector-button { background-color: var(--hover-bg); }
+        @media (pointer: coarse) {
+            /* A heading's (i) icon has a 44px hit area that reached 4px into the button row
+               under it (Pattern of Life view switcher). */
+            h2:has(> i.bi[data-bs-toggle="tooltip"]) { margin-bottom: 1rem !important; }
+        }
     </style>
 </head>
 <body>

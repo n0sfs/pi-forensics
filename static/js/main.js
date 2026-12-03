@@ -11694,7 +11694,9 @@ async function renderReportFilesGallery() {
             const capInput = document.createElement('input');
             capInput.type = 'text';
             capInput.className = 'form-control form-control-sm mt-1';
-            capInput.placeholder = 'Optional caption for the exported report...';
+            capInput.placeholder = 'Caption (optional)';
+            capInput.title = 'Optional caption for the exported report';
+            capInput.setAttribute('aria-label', 'Optional caption for the exported report');
             capInput.value = currentAttachmentCaptions[filePath] || '';
             capInput.readOnly = locked;
             capInput.addEventListener('blur', async () => {
@@ -18653,7 +18655,7 @@ async function renderLinkedFilesChecklist(containerId, checkboxClass) {
         const attachedSet = new Set(currentAttachedFilesList);
         const seen = new Set();
         const taggedNotAttached = (data.rows || []).filter(r =>
-            r.source_type === 'real_fs' && !attachedSet.has(r.path) && !seen.has(r.path) && seen.add(r.path));
+            r.source_type === 'real_fs' && !r.case_role && !attachedSet.has(r.path) && !seen.has(r.path) && seen.add(r.path));
         if (taggedNotAttached.length === 0) return;
 
         const tagLabel = document.createElement('div');
@@ -18673,8 +18675,10 @@ async function renderLinkedFilesChecklist(containerId, checkboxClass) {
             label.htmlFor = cb.id;
             label.appendChild(document.createTextNode(`${row.name || row.path.split('/').pop()} `)); // untrusted - text node
             const badge = document.createElement('span');
-            badge.className = 'badge ms-1';
-            badge.style.backgroundColor = row.tag_color || '#6c757d';
+            // tag_color is a Bootstrap colour name ('info', 'danger', ...), not a CSS colour:
+            // as a style value it was ignored and every badge here rendered with no background.
+            const tagColor = ['primary', 'secondary', 'success', 'danger', 'warning', 'info'].includes(row.tag_color) ? row.tag_color : 'secondary';
+            badge.className = `badge ms-1 bg-${tagColor}${['warning', 'info'].includes(tagColor) ? ' text-dark' : ''}`;
             badge.textContent = row.tag_name || 'Tagged';
             label.appendChild(badge);
             wrap.appendChild(cb);

@@ -191,3 +191,13 @@ def test_summary_flags_case_role_tags_so_overview_does_not_count_them(client, ca
     assert by_name["Bookmark"]["case_role"] is False
     assert by_name["Notable Item"]["case_role"] is False
     assert sum(t["count"] for t in summary["tags"] if not t["case_role"]) == 0
+
+
+def test_all_tagged_items_flags_case_role_rows(client, case_folder):
+    """Case Notes' "link to exhibit" list offered the case's own JSON (auto-tagged
+    Report Export) as a tagged item; rows from case-artifact role tags carry
+    case_role so the list can leave them out."""
+    client.post('/api/case_index/summary', json={"case_folder": case_folder})  # backfills role tags
+    rows = client.post('/api/case_index/all_tagged_items', json={"case_folder": case_folder}).get_json()["rows"]
+    case_json = [r for r in rows if r["path"].endswith("_case.json")]
+    assert case_json and all(r["case_role"] is True for r in case_json)
