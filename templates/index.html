@@ -863,6 +863,19 @@
                under it (Pattern of Life view switcher). */
             h2:has(> i.bi[data-bs-toggle="tooltip"]) { margin-bottom: 1rem !important; }
         }
+        /* ---- 2026-12-03 polish round 9 ---- */
+        /* Swipeable sub-tab strips: fade only the edge(s) that have more items (main.js sets
+           data-fade on scroll). The left edge used to cut an item in half with no fade. */
+        .settings-nav[data-fade="none"], .help-nav[data-fade="none"], .reports-nav[data-fade="none"] { -webkit-mask-image: none; mask-image: none; }
+        .settings-nav[data-fade="left"], .help-nav[data-fade="left"], .reports-nav[data-fade="left"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 8%); mask-image: linear-gradient(90deg, transparent, #000 8%); }
+        .settings-nav[data-fade="both"], .help-nav[data-fade="both"], .reports-nav[data-fade="both"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent); mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent); }
+        @media (max-width: 575.98px) {
+            /* Pattern of Life date ranges: "From [date] To" then the second date alone on the
+               next line. Label + field per row, both fields the same width. */
+            .pol-date-row { display: grid !important; grid-template-columns: auto 1fr; }
+            .pol-date-row > input[type="date"] { width: 100% !important; }
+            .pol-date-row > :not(label):not(input) { grid-column: 1 / -1; }
+        }
     </style>
 </head>
 <body>

@@ -79,6 +79,26 @@ document.addEventListener('shown.bs.tab', (ev) => {
     }
 });
 
+// Those strips only faded their right edge, so once scrolled the first visible item
+// was sliced at the left with no hint that more sat before it. data-fade says which
+// edges have hidden items (index.html masks those edges only).
+function updateSubNavFade(nav) {
+    const max = nav.scrollWidth - nav.clientWidth;
+    const left = nav.scrollLeft > 2, right = nav.scrollLeft < max - 2;
+    nav.dataset.fade = max <= 2 ? 'none' : left && right ? 'both' : left ? 'left' : 'right';
+}
+function initSubNavFades() {
+    document.querySelectorAll('.settings-nav, .reports-nav, .help-nav').forEach(nav => {
+        if (nav.dataset.fadeInit) return;
+        nav.dataset.fadeInit = '1';
+        nav.addEventListener('scroll', () => updateSubNavFade(nav), { passive: true });
+        if (window.ResizeObserver) new ResizeObserver(() => updateSubNavFade(nav)).observe(nav);
+        updateSubNavFade(nav);
+    });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initSubNavFades); else initSubNavFades();
+document.addEventListener('shown.bs.tab', () => document.querySelectorAll('.settings-nav, .reports-nav, .help-nav').forEach(updateSubNavFade));
+
 let isWriteBlockActive = null; // true / false / null = not known (no drive, drive gone, check failed)
 let throughputChart = null;
 const maxGraphPoints = 30;
@@ -14656,18 +14676,23 @@ function renderPatternOfLifeActivityHeatmap(rows, container) {
 
     container.innerHTML = '';
     const table = document.createElement('table');
-    table.style.cssText = 'width:100%; height:100%; border-collapse:collapse; font-size:0.62rem; table-layout:fixed;';
+    // 0.62rem (~10px) was below the 11.5px floor used everywhere else; 24 hour labels
+    // at 12px don't fit a kiosk-width row, so every third (phone: sixth) hour is labelled (each cell
+    // keeps the full hour in its tooltip).
+    table.style.cssText = 'width:100%; height:100%; border-collapse:collapse; font-size:0.75rem; table-layout:fixed;';
 
     const thead = document.createElement('thead');
     const headRow = document.createElement('tr');
     const corner = document.createElement('th');
     corner.style.width = '32px';
     headRow.appendChild(corner);
-    PATTERN_OF_LIFE_HEATMAP_HOUR_LABELS.forEach((label) => {
+    const labelStep = (container.clientWidth || 600) < 480 ? 6 : 3; // a phone row fits four labels
+    PATTERN_OF_LIFE_HEATMAP_HOUR_LABELS.forEach((label, hour) => {
         const th = document.createElement('th');
         th.className = 'text-subtle';
-        th.style.cssText = 'text-align:center; padding:1px 0; font-weight:normal;';
-        th.textContent = label.replace(' ', '').toLowerCase();
+        th.style.cssText = 'text-align:left; padding:1px 0; font-weight:normal; white-space:nowrap; overflow:visible;';
+        th.textContent = hour % labelStep === 0 ? label.replace(' ', '').toLowerCase() : '';
+        th.title = label;
         headRow.appendChild(th);
     });
     thead.appendChild(headRow);
@@ -17383,6 +17408,14 @@ function renderCaseCompositionChart(counts) {
     const labels = CASE_COMPOSITION_BARS.map((b) => b.label);
     const values = CASE_COMPOSITION_BARS.map((b) => counts[b.key] || 0);
     const colors = CASE_COMPOSITION_BARS.map((b) => b.color);
+
+    // A new case is all zeros: an empty 200px+ chart with a 0-1 axis said nothing.
+    const allZero = values.every((v) => !v);
+    const wrap = document.getElementById('caseCompositionChartWrap');
+    const emptyEl = document.getElementById('caseCompositionEmpty');
+    if (wrap) wrap.style.display = allZero ? 'none' : '';
+    if (emptyEl) emptyEl.style.display = allZero ? '' : 'none';
+    if (allZero) return;
 
     if (caseCompositionChart) {
         caseCompositionChart.data.datasets[0].data = values;
