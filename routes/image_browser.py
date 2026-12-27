@@ -3744,7 +3744,8 @@ def _sqlite_list_tables(conn):
 def image_sqlite_list_tables():
     """In-image counterpart to sqlite_list_tables() (routes/file_explorer.py)
     - one selected in-image .db/.sqlite/.sqlite3 file, extract-to-temp-then-
-    open, same pattern image_strings()/image_exif() already use."""
+    open, together with its write-ahead log. `path` (the file's in-image path)
+    is what finds the log; wal_status says whether it was read."""
     req = request.get_json() or {}
     image_path = _resolve_browsable_source(req.get('image_path'))
     offset = req.get('offset', 0)
@@ -3757,28 +3758,21 @@ def image_sqlite_list_tables():
     except (TypeError, ValueError):
         return jsonify({"success": False, "error": "Invalid offset or inode."}), 400
 
-    tmp_path = None
     try:
         fs = _tsk_open_fs(image_path, offset)
-        tmp_path = _tsk_extract_to_temp(fs, inode_num, suffix='.db')
-        conn, _sqlite_cleanup = _open_sqlite_readonly(tmp_path)
-        try:
-            tables = _sqlite_list_tables(conn)
-        finally:
-            conn.close()
-            _sqlite_cleanup()
+        with _extracted_with_wal(fs, inode_num, req.get('path')) as (tmp_path, wal_status):
+            conn, _sqlite_cleanup = _open_sqlite_readonly(tmp_path)
+            try:
+                tables = _sqlite_list_tables(conn)
+            finally:
+                conn.close()
+                _sqlite_cleanup()
     except sqlite3.DatabaseError as e:
         return jsonify({"success": False, "error": f"Not a readable SQLite database: {e}"}), 400
     except Exception as e:
         return jsonify({"success": False, "error": f"Could not read file: {e}"}), 500
-    finally:
-        if tmp_path:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
-    return jsonify({"success": True, "tables": tables})
+    return jsonify({"success": True, "tables": tables, "wal_status": wal_status})
 
 @image_browser_bp.route('/api/image/sqlite/query', methods=['POST'])
 @requires_auth
@@ -3807,36 +3801,30 @@ def image_sqlite_query_table():
     except (TypeError, ValueError):
         return jsonify({"success": False, "error": "Invalid offset or inode."}), 400
 
-    tmp_path = None
     try:
         fs = _tsk_open_fs(image_path, offset)
-        tmp_path = _tsk_extract_to_temp(fs, inode_num, suffix='.db')
-        conn, _sqlite_cleanup = _open_sqlite_readonly(tmp_path)
-        try:
-            real_tables = {t["name"] for t in _sqlite_list_tables(conn)}
-            if table not in real_tables:
-                return jsonify({"success": False, "error": "Not a real table in this database."}), 400
-            cur = conn.execute(f'SELECT * FROM "{table}" LIMIT ? OFFSET ?', (SQLITE_QUERY_MAX_ROWS, row_offset))
-            columns = [d[0] for d in cur.description]
-            rows = [list(r) for r in cur.fetchall()]
-            total_rows = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-        finally:
-            conn.close()
-            _sqlite_cleanup()
+        with _extracted_with_wal(fs, inode_num, req.get('path')) as (tmp_path, wal_status):
+            conn, _sqlite_cleanup = _open_sqlite_readonly(tmp_path)
+            try:
+                real_tables = {t["name"] for t in _sqlite_list_tables(conn)}
+                if table not in real_tables:
+                    return jsonify({"success": False, "error": "Not a real table in this database."}), 400
+                cur = conn.execute(f'SELECT * FROM "{table}" LIMIT ? OFFSET ?', (SQLITE_QUERY_MAX_ROWS, row_offset))
+                columns = [d[0] for d in cur.description]
+                rows = [list(r) for r in cur.fetchall()]
+                total_rows = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+            finally:
+                conn.close()
+                _sqlite_cleanup()
     except sqlite3.DatabaseError as e:
         return jsonify({"success": False, "error": f"Query failed: {e}"}), 400
     except Exception as e:
         return jsonify({"success": False, "error": f"Could not read file: {e}"}), 500
-    finally:
-        if tmp_path:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
     return jsonify({
         "success": True, "columns": columns, "rows": rows, "total_rows": total_rows,
         "offset": row_offset, "returned": len(rows), "page_size": SQLITE_QUERY_MAX_ROWS,
+        "wal_status": wal_status,
     })
 
 # --- Filesystem-aware triage scan, directly against an acquired image ---
@@ -4281,45 +4269,67 @@ def _tsk_extract_to_temp(fs, inode_num, suffix=''):
         raise
     return tmp_path
 
-def _tsk_add_sqlite_wal(fs, path, tmp_path):
-    """If the file just extracted from `path` is a SQLite database with a
-    write-ahead log beside it, extracts that too, as <tmp_path>-wal where the
-    parsers look for it. A phone or PC that lost power has its newest rows
-    only there. The -shm index is left out: SQLite rebuilds it from the log,
-    and the one on disk may not match."""
+def _tsk_add_sqlite_wal(fs, inode_num, path, tmp_path):
+    """If the file just extracted (`inode_num`, listed at `path`) is a SQLite
+    database with a write-ahead log beside it, extracts that too, as
+    <tmp_path>-wal where the parsers look for it. A phone or PC that lost power
+    has its newest rows only there. The -shm index is left out: SQLite rebuilds
+    it from the log, and the one on disk may not match.
+
+    Returns "included", None when there is no log to add, or "unchecked" when
+    the database expects one but `path` does not lead back to this same live
+    file. A deleted database is the usual case: its name may since have been
+    reused, and another file's log must never be mixed into it."""
     with open(tmp_path, 'rb') as f:
-        if f.read(16) != b'SQLite format 3\x00':
-            return
-    *folders, name = [p for p in path.split('/') if p]
+        header = f.read(20)
+    if header[:16] != b'SQLite format 3\x00':
+        return None
+    unchecked = "unchecked" if header[18:20] == b'\x02\x02' else None  # 2 = write-ahead-log mode
+    *folders, name = [p for p in (path or '').split('/') if p] or ['']
     entries = _tsk_list_dir(fs, None)
     for folder in folders:
         inode = next((e['inode'] for e in entries if e['name'] == folder and e['is_dir'] and not e['deleted']), None)
         if inode is None:
-            return
+            return unchecked
         entries = _tsk_list_dir(fs, _tsk_parse_inode(inode))
-    wal = next((e for e in entries if e['name'] == name + '-wal' and not e['deleted'] and not e['is_dir']), None)
-    if wal and wal['size']:
-        wal_tmp = _tsk_extract_to_temp(fs, _tsk_parse_inode(wal['inode']))
-        os.replace(wal_tmp, tmp_path + '-wal')
+    files = {e['name']: e for e in entries if not e['deleted'] and not e['is_dir']}
+    if name not in files or _tsk_parse_inode(files[name]['inode']) != inode_num:
+        return unchecked
+    wal = files.get(name + '-wal')
+    if not wal or not wal['size']:
+        return None
+    wal_tmp = _tsk_extract_to_temp(fs, _tsk_parse_inode(wal['inode']))
+    os.replace(wal_tmp, tmp_path + '-wal')
+    return "included"
 
 
 @contextlib.contextmanager
-def _extracted_candidate(fs, entry, path):
-    """An in-image scan candidate as a real file for a parser to open, removed
-    afterwards together with its write-ahead log."""
-    tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
+def _extracted_with_wal(fs, inode_num, path):
+    """An in-image file as a real file for a parser to open, removed
+    afterwards together with its write-ahead log. Yields (temp path, log
+    status): the status is _tsk_add_sqlite_wal()'s, or "unreadable" when there
+    is a log that could not be extracted."""
+    tmp_path = _tsk_extract_to_temp(fs, inode_num)
     try:
         try:
-            _tsk_add_sqlite_wal(fs, path, tmp_path)
+            wal_status = _tsk_add_sqlite_wal(fs, inode_num, path, tmp_path)
         except Exception as e:
+            wal_status = "unreadable"
             print(f"Warning: {path} is read without its write-ahead log, which could not be extracted: {e}")
-        yield tmp_path
+        yield tmp_path, wal_status
     finally:
         for leftover in (tmp_path, tmp_path + '-wal'):
             try:
                 os.remove(leftover)
             except OSError:
                 pass
+
+
+@contextlib.contextmanager
+def _extracted_candidate(fs, entry, path):
+    """An in-image scan candidate as a real file, see _extracted_with_wal()."""
+    with _extracted_with_wal(fs, _tsk_parse_inode(entry['inode']), path) as (tmp_path, _wal_status):
+        yield tmp_path
 
 @image_browser_bp.route('/api/image/binwalk', methods=['POST'])
 @requires_auth

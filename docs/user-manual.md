@@ -692,7 +692,9 @@ and checked on demand from File Explorer:
 
 Selecting any `.db`/`.sqlite`/`.sqlite3` file shows a **Database** tab in the Details pane — browse
 its tables and rows directly, read-only, without needing a separate SQLite tool. Works the same way
-whether the file is a real one on disk or sitting inside an unmounted acquired image.
+whether the file is a real one on disk or sitting inside an unmounted acquired image. If the database
+has a write-ahead log (`-wal`) beside it, its rows are included. For a database inside an image, a line
+above the tables says the log was read, or warns that it could not be and the newest rows may be missing.
 
 ### Tagging and File Views
 

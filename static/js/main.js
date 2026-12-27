@@ -2242,6 +2242,18 @@ async function resolveImageFsRoots(imagePath) {
     return roots;
 }
 
+// Gives each entry of an in-image folder its full path in the image. A tree node
+// needs its own: what is open in the listing is often a different folder, and a
+// tag, a parsed record or a database's write-ahead log then got the wrong path.
+function withImagePaths(entries, parentPath) {
+    return entries.map(e => ({ ...e, path: `${parentPath}/${e.name}` }));
+}
+
+// The in-image path of a tree folder node; '' for a filesystem's root.
+function imageTreeNodePath(node) {
+    return node.inode ? node.raw.path : '';
+}
+
 // In-image entry -> tree-node mapping, shared between a freshly-resolved
 // filesystem root and any deeper directory inside it - identical filter to
 // explorerTreeImageAdapter's own fetchChildren (deleted/virtual directories
@@ -2251,8 +2263,8 @@ async function resolveImageFsRoots(imagePath) {
 // explorerImagePath/explorerImageOffset globals - this is what lets an
 // inline-nested image subtree keep working correctly regardless of whatever
 // else the examiner does elsewhere in the tree/Listing at the same time.
-function mapImageEntriesToNodes(entries, imageCtx) {
-    return entries.map(e => ({
+function mapImageEntriesToNodes(entries, imageCtx, parentPath) {
+    return withImagePaths(entries, parentPath).map(e => ({
         imageCtx, inode: e.inode, name: e.name,
         kind: (e.is_dir && !e.is_virtual && !e.deleted) ? 'dir' : 'file',
         raw: e,
@@ -2289,7 +2301,7 @@ function explorerTreeRealAdapter() {
             // /api/image/fls route full image-mode's own tree already uses.
             if (node.imageCtx) {
                 try {
-                    return mapImageEntriesToNodes(await fetchImageFls(node.imageCtx, node.inode), node.imageCtx);
+                    return mapImageEntriesToNodes(await fetchImageFls(node.imageCtx, node.inode), node.imageCtx, imageTreeNodePath(node));
                 } catch (err) {
                     return [];
                 }
@@ -2314,7 +2326,7 @@ function explorerTreeRealAdapter() {
                     const roots = await resolveImageFsRoots(node.path);
                     if (roots.length === 1 && roots[0].browsable) {
                         const imageCtx = { image_path: node.path, offset: roots[0].offset };
-                        return mapImageEntriesToNodes(await fetchImageFls(imageCtx, ''), imageCtx);
+                        return mapImageEntriesToNodes(await fetchImageFls(imageCtx, ''), imageCtx, '');
                     }
                     return roots.map(r => r.browsable ? {
                         imageCtx: { image_path: node.path, offset: r.offset },
@@ -2533,7 +2545,7 @@ function explorerTreeImageAdapter() {
                 // on a live evidence filesystem, same exclusion this app
                 // already applies to recursive TSK walks elsewhere (the
                 // hash-manifest/timeline routes).
-                return data.entries.map(e => ({
+                return withImagePaths(data.entries, imageTreeNodePath(node)).map(e => ({
                     inode: e.inode,
                     name: e.name,
                     kind: (e.is_dir && !e.is_virtual && !e.deleted) ? 'dir' : 'file',
@@ -2544,7 +2556,8 @@ function explorerTreeImageAdapter() {
             }
         },
         navigate: (node, ancestorPath) => {
-            explorerImagePathStack = ancestorPath.concat([node]);
+            // Without the tree's own root row, which is the image and not a folder in it.
+            explorerImagePathStack = ancestorPath.concat([node]).filter(n => n.inode);
             explorerImageView = 'browse';
             loadExplorerImageDir(node.inode);
         },
@@ -7435,6 +7448,24 @@ async function loadExplorerMetadataPane() {
 let explorerDbCurrentTable = null;  // null = showing the table list, not a specific table's rows
 let explorerDbOffset = 0;
 
+// Says whether an in-image database was read together with its write-ahead log,
+// which is where the newest rows sit until the app that wrote them closes.
+const SQLITE_WAL_NOTES = {
+    included: ['text-subtle', 'bi-info-circle', "Read together with this database's write-ahead log (-wal), where the newest rows are kept."],
+    unreadable: ['text-warning', 'bi-exclamation-triangle', "This database's write-ahead log (-wal) could not be read. The newest rows may be missing."],
+    unchecked: ['text-warning', 'bi-exclamation-triangle', 'A write-ahead log (-wal) for this database could not be matched to it. The newest rows may be missing.'],
+};
+
+function _prependSqliteWalNote(container, status) {
+    const note = SQLITE_WAL_NOTES[status];
+    if (!note) return;
+    const div = document.createElement('div');
+    div.className = `small mb-2 ${note[0]}`;
+    div.innerHTML = `<i class="bi ${note[1]} me-1"></i>`;
+    div.append(note[2]);
+    container.prepend(div);
+}
+
 function _renderSqliteTableList(container, tables, onTableClick) {
     container.className = 'file-pane p-2 d-block text-start';
     container.innerHTML = '';
@@ -7592,13 +7623,14 @@ async function loadExplorerImageDatabasePane() {
     explorerDbCurrentTable = null;
     explorerDbOffset = 0;
     const requestedInode = entry.inode;
+    const requestedPath = explorerImageSelectedPath();
     container.innerHTML = '<span class="text-subtle small">Loading tables...</span>';
 
     const showTables = async () => {
         try {
             const res = await fetch('/api/image/sqlite/tables', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ image_path: explorerImagePath, offset: explorerImageOffset, inode: entry.inode }),
+                body: JSON.stringify({ image_path: explorerImagePath, offset: explorerImageOffset, inode: entry.inode, path: requestedPath }),
             });
             const data = await res.json();
             if (!explorerImageSelected || explorerImageSelected.inode !== requestedInode) return;
@@ -7607,6 +7639,7 @@ async function loadExplorerImageDatabasePane() {
                 return;
             }
             _renderSqliteTableList(container, data.tables, (tableName) => showRows(tableName, 0));
+            _prependSqliteWalNote(container, data.wal_status);
         } catch (err) {
             if (!explorerImageSelected || explorerImageSelected.inode !== requestedInode) return;
             container.innerHTML = '<span class="text-danger small">Request failed.</span>';
@@ -7620,7 +7653,7 @@ async function loadExplorerImageDatabasePane() {
             const res = await fetch('/api/image/sqlite/query', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    image_path: explorerImagePath, offset: explorerImageOffset, inode: entry.inode,
+                    image_path: explorerImagePath, offset: explorerImageOffset, inode: entry.inode, path: requestedPath,
                     table: tableName, row_offset: rowOffset,
                 }),
             });
@@ -7631,6 +7664,7 @@ async function loadExplorerImageDatabasePane() {
                 return;
             }
             _renderSqliteRowTable(container, data, showTables, (newOffset) => showRows(tableName, newOffset));
+            _prependSqliteWalNote(container, data.wal_status);
         } catch (err) {
             if (!explorerImageSelected || explorerImageSelected.inode !== requestedInode) return;
             container.innerHTML = '<span class="text-danger small">Request failed.</span>';
@@ -10453,7 +10487,7 @@ function explorerImageChangePartition() {
     loadExplorerImageDir('');
 }
 
-// The in-image path of the selected entry. Search and timeline rows carry
+// The in-image path of the selected entry. Search, timeline and tree rows carry
 // one; a row clicked in the normal Browse listing does not, so it is rebuilt
 // from the breadcrumb - sending null left every record parsed from it
 // unindexable while the route still said "indexed" (2026-10-02).

@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 
 import pytest
 
@@ -95,3 +96,72 @@ def test_browser_history_includes_rows_still_in_the_write_ahead_log(image):
     assert {r["url"] for _p, r in recorded} == {"https://old.example/", "https://newest.example/"}
     left = {n for n in set(os.listdir(os.environ.get("TMPDIR", "/tmp"))) - before if n.endswith("-wal")}
     assert not left
+
+
+_DB = "/home/bob/ff/places.sqlite"
+
+
+def _inode(img, path):
+    fs = ib._tsk_open_fs(img, 0)
+    return next(e["inode"] for e, p in ib._tsk_walk(fs) if p == path)
+
+
+@pytest.fixture
+def viewer(image, runtime_config_file, monkeypatch):
+    """Posts to a database viewer route for one file of the image."""
+    from flask import Flask
+    from werkzeug.security import generate_password_hash
+    import core.config as config
+    from tests.conftest import RemoteTestClient, login_user_session
+
+    img, _recorded = image
+    monkeypatch.setattr(ib, "_resolve_browsable_source", lambda p: p)
+    app = Flask(__name__)
+    app.secret_key = "test-only-secret-key"
+    app.register_blueprint(ib.image_browser_bp)
+    cfg = config.load_runtime_config()
+    cfg.setdefault("users", []).append(
+        {"username": "admin_user", "password_hash": generate_password_hash("x"), "group_id": "admin"})
+    config.save_runtime_config(cfg)
+    client = RemoteTestClient(app.test_client())
+    login_user_session(client._raw, "admin_user")
+    inode = _inode(img, _DB)
+
+    def post(route, **extra):
+        return client.post(f"/api/image/sqlite/{route}",
+                           json={"image_path": img, "offset": 0, "inode": inode, **extra}).get_json()
+    return post
+
+
+def test_database_viewer_shows_rows_still_in_the_write_ahead_log(viewer):
+    before = set(os.listdir(tempfile.gettempdir()))
+    tables = viewer("tables", path=_DB)
+    assert {t["name"]: t["row_count"] for t in tables["tables"]} == {"moz_places": 2, "moz_historyvisits": 2}
+    rows = viewer("query", path=_DB, table="moz_places")
+    assert [r[1] for r in rows["rows"]] == ["https://old.example/", "https://newest.example/"]
+    assert rows["total_rows"] == 2
+    assert tables["wal_status"] == rows["wal_status"] == "included"
+    left = {n for n in set(os.listdir(tempfile.gettempdir())) - before if n.endswith(("-wal", "-shm"))}
+    assert not left
+
+
+@pytest.mark.parametrize("path", [None, "/etc/passwd", "/home/gone/places.sqlite"])
+def test_database_viewer_warns_when_the_path_is_not_this_file(viewer, path):
+    """A deleted database's name may belong to another file by now, whose log
+    must not be mixed in. The examiner is told instead."""
+    result = viewer("query", path=path, table="moz_places")
+    assert result["success"] and result["wal_status"] == "unchecked"
+    assert [r[1] for r in result["rows"]] == ["https://old.example/"]
+
+
+def test_database_viewer_warns_when_the_log_cannot_be_read(viewer, image, monkeypatch):
+    wal_inode = ib._tsk_parse_inode(_inode(image[0], _DB + "-wal"))
+    real = ib._tsk_extract_to_temp
+
+    def extract(fs, inode_num, suffix=""):
+        if inode_num == wal_inode:
+            raise OSError("bad sector")
+        return real(fs, inode_num, suffix)
+    monkeypatch.setattr(ib, "_tsk_extract_to_temp", extract)
+    result = viewer("tables", path=_DB)
+    assert result["success"] and result["wal_status"] == "unreadable"

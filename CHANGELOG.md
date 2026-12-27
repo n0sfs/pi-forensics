@@ -238,7 +238,10 @@ below add records those scans missed.
 - **Records from inside an image carry the evidence's time, not the time of the scan.** This affected cron
   jobs, accounts, launch items and wallet files, and the year worked out for older logs.
 - **Databases inside an image include their newest rows.** A browser or phone database from a machine that
-  lost power keeps recent changes in a separate log file, which was left behind when it was extracted.
+  lost power keeps recent changes in a separate log file, which was left behind when it was extracted. The
+  Database tab reads that log too, and says when it did or could not.
+- **A file picked in the tree inside an image keeps its real path.** Tags and parsed records from it were
+  saved with the path of whatever folder the list showed, or with the image's name as a folder.
 - **One badly encoded value no longer drops the rest of a database.** Browser, phone, chat and notes parsers
   stopped at the first such row without saying so.
 - **Folder scans never follow links.** A link in copied evidence, such as etc/passwd pointing to /etc/passwd,
