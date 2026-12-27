@@ -38,6 +38,7 @@ import os
 import struct
 
 from core.registry_utils import filetime_to_unix
+from core.evidence_walk import walk_evidence
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
@@ -70,7 +71,7 @@ def find_recyclebin_files(root_dir):
     (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         if not _has_recyclebin_ancestor(root):
             continue

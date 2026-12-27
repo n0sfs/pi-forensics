@@ -1288,10 +1288,10 @@ const TOOL_REFERENCE_GROUPS = [
             ["Volatility3", "Analyzes an already-captured Windows memory (RAM) image - process lists, network connections, loaded modules, and more. Right-click a memory-image file and choose \"Memory Forensics...\"."],
             ["mquire", "Analyzes an already-captured x86_64 Linux memory (RAM) image, reading symbol info the kernel embeds in the image itself - no separate download needed. Same \"Memory Forensics...\" action, pick the mquire engine."],
             ["Browser Artifact Parser", "Extracts history, bookmarks, downloads, and cookies from a Chrome/Chromium-family, Firefox, or Safari browser profile, on disk or inside an acquired image. Built in, no external tool needed."],
-            ["Registry / Event Log / Prefetch / Recycle Bin / LNK / Jump List Parsers", "Built-in parsers for Windows Registry hives (incl. Amcache), .evtx Event Logs, Prefetch execution history, Recycle Bin metadata, .lnk shortcuts, and Jump Lists (recently/frequently accessed files per application, from .automaticDestinations-ms and .customDestinations-ms files) - no external tool needed, work on a real folder or directly inside an acquired image."],
+            ["Registry / Event Log / Prefetch / Scheduled Task / Recycle Bin / LNK / Jump List Parsers", "Built-in parsers for Windows Registry hives (incl. Amcache), .evtx Event Logs, Prefetch execution history, Task Scheduler definitions, Recycle Bin metadata, .lnk shortcuts, and Jump Lists (recently/frequently accessed files per application, from .automaticDestinations-ms and .customDestinations-ms files) - no external tool needed, work on a real folder or directly inside an acquired image."],
             ["Thumbcache Parser", "Built-in parser for Windows Thumbcache files (thumbcache_*.db, Windows 8-10/11 format) - extracts every embedded thumbnail as a real, viewable image, which can persist after the original photo/document has been deleted. The internal identifier is usually a one-way hash, not the original filename (shown as such when a plausible real filename can be recovered instead). No external tool needed, works on a real folder or directly inside an acquired image."],
             ["Sticky Notes Parser", "Built-in parser for the Windows Sticky Notes app's own database (plum.sqlite) - reads the actual text of every note, including deleted ones (a soft-delete tombstone, not real removal), and correctly recovers recent notes/edits that only exist in an adjacent -wal sidecar file, not yet saved into the main database. No external tool needed, works on a real folder or directly inside an acquired image."],
-            ["Linux Artifact Parser", "Built-in parser for shell history, /etc/passwd, cron jobs, and auth.log/secure authentication events on a Linux filesystem - no external tool needed."],
+            ["Linux Artifact Parser", "Built-in parser for shell history, logins (wtmp/btmp), auth.log/secure and systemd journal events, accounts, cron jobs, systemd services and timers, SSH keys and ld.so.preload on a Linux filesystem - no external tool needed."],
             ["YARA", "Scans a file against your own saved YARA rulesets (Settings > Case & Reporting > Analysis & IOC Lists). Right-click a file and choose \"Scan with YARA Rules\"."],
             ["Auto Analyze", "Not a single external tool - detects what kind of evidence you've selected (Windows/Linux disk image, memory image, mobile backup) and runs a curated set of the tools above automatically, as one background job. Top of the right-click menu."],
         ]
@@ -2947,7 +2947,11 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     linux_cron_job: 'Linux: Cron Jobs',
     linux_auth_log: 'Linux: Auth Log (SSH/sudo/session)',
     linux_journald_log: 'Linux: Journal Log (SSH/sudo/session)',
-    linux_wtmp_login: 'Linux: Login History (wtmp, Experimental)',
+    linux_wtmp_login: 'Linux: Login History (wtmp/btmp)',
+    linux_systemd_unit: 'Linux: systemd Service/Timer (Persistence)',
+    linux_ssh_authorized_key: 'Linux: SSH Authorized Key',
+    linux_ssh_known_host: 'Linux: SSH Known Host',
+    linux_ld_preload: 'Linux: ld.so.preload Library',
     browser_url_ioc_match: 'Browser: Known-Bad URL Match',
     crypto_wallet_file: 'Cryptocurrency Wallet File',
     mobile_sms_message: 'Mobile: SMS/iMessage',
@@ -3030,6 +3034,8 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     powershell_console_history: 'PowerShell Console History',
     firewall_connection_log: 'Windows Firewall Connection Log',
     macos_launchd_item: 'macOS: LaunchAgent/LaunchDaemon (Persistence)',
+    macos_quarantine_event: 'macOS: Downloaded File (Quarantine Event)',
+    windows_scheduled_task: 'Windows Scheduled Task',
     winsearch_indexed_item: 'Windows Search Index (Windows.edb)',
     webcache_entry: 'Legacy IE/Edge WebCache History (WebCacheV01/V24.dat)',
     bits_job: 'BITS Job Queue (qmgr.db)',
@@ -6797,6 +6803,7 @@ const CTX_MENU_REAL_FS_ITEMS = [
     { id: 'btnParseRegistryHives', section: 'ctxSecArtifactsWindows', visible: item => item.is_dir },
     { id: 'btnParseEvtxLogs', section: 'ctxSecArtifactsWindows', visible: item => item.is_dir },
     { id: 'btnParsePrefetch', section: 'ctxSecArtifactsWindows', visible: item => item.is_dir },
+    { id: 'btnParseScheduledTasks', section: 'ctxSecArtifactsWindows', visible: item => item.is_dir },
     { id: 'btnParseJumplists', section: 'ctxSecArtifactsWindows', visible: item => item.is_dir },
     { id: 'btnParseThumbcache', section: 'ctxSecArtifactsWindows', visible: item => item.is_dir },
     { id: 'btnParseStickyNotes', section: 'ctxSecArtifactsWindows', visible: item => item.is_dir },
@@ -6845,6 +6852,7 @@ const CTX_MENU_REAL_FS_ITEMS = [
     { id: 'btnEnterRegistryImage', section: 'ctxSecWholeImage', visible: item => !item.is_dir && isImageFile(item.name) },
     { id: 'btnEnterEvtxImage', section: 'ctxSecWholeImage', visible: item => !item.is_dir && isImageFile(item.name) },
     { id: 'btnEnterPrefetchImage', section: 'ctxSecWholeImage', visible: item => !item.is_dir && isImageFile(item.name) },
+    { id: 'btnEnterScheduledTasksImage', section: 'ctxSecWholeImage', visible: item => !item.is_dir && isImageFile(item.name) },
     { id: 'btnEnterJumplistsImage', section: 'ctxSecWholeImage', visible: item => !item.is_dir && isImageFile(item.name) },
     { id: 'btnEnterThumbcacheImage', section: 'ctxSecWholeImage', visible: item => !item.is_dir && isImageFile(item.name) },
     { id: 'btnEnterStickyNotesImage', section: 'ctxSecWholeImage', visible: item => !item.is_dir && isImageFile(item.name) },
@@ -6996,6 +7004,7 @@ async function contextMenuBrowseImageAnd(action) {
         registryhives: runImageRegistryParse,
         evtxlogs: runImageEvtxParse,
         prefetch: runImagePrefetchParse,
+        scheduledtasks: runImageScheduledTasksParse,
         jumplists: runImageJumplistsParse,
         thumbcache: runImageThumbcacheParse,
         stickynotes: runImageStickyNotesParse,
@@ -8468,7 +8477,7 @@ async function runSelectedBrowserArtifactsParse() {
 function summarizeParsedArtifactCounts(counts) {
     const entries = Object.entries(counts || {});
     if (!entries.length) return 'nothing recognized';
-    return entries.map(([type, n]) => `${n} ${type.replace(/^registry_|^evtx_|^prefetch_|^recyclebin_|^linux_/, '').replace(/_/g, ' ')}`).join(', ');
+    return entries.map(([type, n]) => `${n} ${type.replace(/^registry_|^evtx_|^prefetch_|^recyclebin_|^linux_|^windows_|^macos_/, '').replace(/_/g, ' ')}`).join(', ');
 }
 
 async function runSelectedRegistryParse() {
@@ -8650,6 +8659,47 @@ async function runImagePrefetchParse() {
     } catch (err) {
         showToast('Prefetch scan failed: request error.', 'danger');
     }
+}
+
+// One whole-folder or whole-image artifact scan, from request to result toast.
+async function runArtifactScan({ url, body, label, noun, noneFound }) {
+    try {
+        const res = await fetch(url, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...body, case_folder: activeCase ? activeCase.case_folder : null })
+        });
+        const data = await res.json();
+        if (!data.success) { showToast(`${label} scan failed: ${data.error}`, 'danger'); return; }
+        if (data.candidates_found === 0) { showScanNoneFoundToast(data, noneFound); return; }
+        const found = `Found ${data.files_parsed} of ${data.candidates_found} ${noun}: `
+            + `${summarizeParsedArtifactCounts(data.counts)}${scanCoverageNote(data)}.`;
+        if (!data.indexed) {
+            showToast(`${found} Select an active case to save these into File Views.`, 'info');
+        } else {
+            showToast(`${found} See File Views > Parsed Artifacts.`, 'success');
+            initFileViewsTree(true);
+        }
+    } catch (err) {
+        showToast(`${label} scan failed: request error.`, 'danger');
+    }
+}
+
+function runSelectedScheduledTasksParse() {
+    if (!activeSelectedFile) return;
+    return runArtifactScan({
+        url: '/api/files/parse_scheduled_tasks', body: { path: activeSelectedFile },
+        label: 'Scheduled Tasks', noun: 'task file(s)',
+        noneFound: 'No Windows scheduled tasks found. The folder must contain System32\\Tasks.',
+    });
+}
+
+function runImageScheduledTasksParse() {
+    if (!explorerImagePath) return;
+    return runArtifactScan({
+        url: '/api/image/parse_scheduled_tasks', body: { image_path: explorerImagePath },
+        label: 'Scheduled Tasks', noun: 'task file(s)',
+        noneFound: 'No Windows scheduled tasks (System32\\Tasks) found in this image.',
+    });
 }
 
 async function runSelectedJumplistsParse() {
@@ -9235,56 +9285,22 @@ async function runImageFirewallLogParse() {
     }
 }
 
-async function runSelectedMacosLaunchdParse() {
+function runSelectedMacosLaunchdParse() {
     if (!activeSelectedFile) return;
-    try {
-        const res = await fetch('/api/files/parse_macos_launchd', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: activeSelectedFile, case_folder: activeCase ? activeCase.case_folder : null })
-        });
-        const data = await res.json();
-        if (!data.success) { showToast(`macOS LaunchAgents/Daemons scan failed: ${data.error}`, 'danger'); return; }
-        if (data.candidates_found === 0) {
-            showScanNoneFoundToast(data, 'No macOS LaunchAgents/LaunchDaemons plists found under this folder.');
-            return;
-        }
-        const truncNote = scanCoverageNote(data);
-        const summary = summarizeParsedArtifactCounts(data.counts);
-        if (!data.indexed) {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} launchd item(s): ${summary}${truncNote}. Select an active case to save these into File Views.`, 'info');
-        } else {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} launchd item(s): ${summary}${truncNote}. See File Views > Parsed Artifacts.`, 'success');
-            initFileViewsTree(true);
-        }
-    } catch (err) {
-        showToast('macOS LaunchAgents/Daemons scan failed: request error.', 'danger');
-    }
+    return runArtifactScan({
+        url: '/api/files/parse_macos_launchd', body: { path: activeSelectedFile },
+        label: 'macOS artifact', noun: 'macOS artifact file(s)',
+        noneFound: 'No macOS launch items or download history found under this folder.',
+    });
 }
 
-async function runImageMacosLaunchdParse() {
+function runImageMacosLaunchdParse() {
     if (!explorerImagePath) return;
-    try {
-        const res = await fetch('/api/image/parse_macos_launchd', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ image_path: explorerImagePath, case_folder: activeCase ? activeCase.case_folder : null })
-        });
-        const data = await res.json();
-        if (!data.success) { showToast(`macOS LaunchAgents/Daemons scan failed: ${data.error}`, 'danger'); return; }
-        if (data.candidates_found === 0) {
-            showScanNoneFoundToast(data, 'No macOS LaunchAgents/LaunchDaemons plists found in this image (also expected if this is an APFS-formatted image - not yet browsable by this app).');
-            return;
-        }
-        const truncNote = scanCoverageNote(data);
-        const summary = summarizeParsedArtifactCounts(data.counts);
-        if (!data.indexed) {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} launchd item(s): ${summary}${truncNote}. Select an active case to save these into File Views.`, 'info');
-        } else {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} launchd item(s): ${summary}${truncNote}. See File Views > Parsed Artifacts.`, 'success');
-            initFileViewsTree(true);
-        }
-    } catch (err) {
-        showToast('macOS LaunchAgents/Daemons scan failed: request error.', 'danger');
-    }
+    return runArtifactScan({
+        url: '/api/image/parse_macos_launchd', body: { image_path: explorerImagePath },
+        label: 'macOS artifact', noun: 'macOS artifact file(s)',
+        noneFound: 'No macOS launch items or download history found in this image.',
+    });
 }
 
 // --- Fuzzy hashing (TLSH) - closes a real gap in the exact-match-only
@@ -9457,56 +9473,22 @@ async function runImageRecycleBinParse() {
     }
 }
 
-async function runSelectedLinuxArtifactsParse() {
+function runSelectedLinuxArtifactsParse() {
     if (!activeSelectedFile) return;
-    try {
-        const res = await fetch('/api/files/parse_linux_artifacts', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: activeSelectedFile, case_folder: activeCase ? activeCase.case_folder : null })
-        });
-        const data = await res.json();
-        if (!data.success) { showToast(`Linux artifact scan failed: ${data.error}`, 'danger'); return; }
-        if (data.candidates_found === 0) {
-            showScanNoneFoundToast(data, 'No Linux forensic artifacts (shell history, /etc/passwd, cron, auth.log) found under this folder.');
-            return;
-        }
-        const truncNote = scanCoverageNote(data);
-        const summary = summarizeParsedArtifactCounts(data.counts);
-        if (!data.indexed) {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} artifact file(s): ${summary}${truncNote}. Select an active case to save these into File Views.`, 'info');
-        } else {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} artifact file(s): ${summary}${truncNote}. See File Views > Parsed Artifacts.`, 'success');
-            initFileViewsTree(true);
-        }
-    } catch (err) {
-        showToast('Linux artifact scan failed: request error.', 'danger');
-    }
+    return runArtifactScan({
+        url: '/api/files/parse_linux_artifacts', body: { path: activeSelectedFile },
+        label: 'Linux artifact', noun: 'artifact file(s)',
+        noneFound: 'No Linux artifacts (logs, logins, shell history, accounts, cron, systemd units, SSH keys) found under this folder.',
+    });
 }
 
-async function runImageLinuxArtifactsParse() {
+function runImageLinuxArtifactsParse() {
     if (!explorerImagePath) return;
-    try {
-        const res = await fetch('/api/image/parse_linux_artifacts', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ image_path: explorerImagePath, case_folder: activeCase ? activeCase.case_folder : null })
-        });
-        const data = await res.json();
-        if (!data.success) { showToast(`Linux artifact scan failed: ${data.error}`, 'danger'); return; }
-        if (data.candidates_found === 0) {
-            showScanNoneFoundToast(data, 'No Linux forensic artifacts found in this image.');
-            return;
-        }
-        const truncNote = scanCoverageNote(data);
-        const summary = summarizeParsedArtifactCounts(data.counts);
-        if (!data.indexed) {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} artifact file(s): ${summary}${truncNote}. Select an active case to save these into File Views.`, 'info');
-        } else {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} artifact file(s): ${summary}${truncNote}. See File Views > Parsed Artifacts.`, 'success');
-            initFileViewsTree(true);
-        }
-    } catch (err) {
-        showToast('Linux artifact scan failed: request error.', 'danger');
-    }
+    return runArtifactScan({
+        url: '/api/image/parse_linux_artifacts', body: { image_path: explorerImagePath },
+        label: 'Linux artifact', noun: 'artifact file(s)',
+        noneFound: 'No Linux artifacts found in this image.',
+    });
 }
 
 async function runImageAndroidArtifactsParse() {

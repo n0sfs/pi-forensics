@@ -49,6 +49,8 @@ ever wanted, not part of this artifact.
 """
 import os
 
+from core.evidence_walk import walk_evidence
+
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
@@ -69,7 +71,7 @@ def find_powershell_history_files(root_dir):
     (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         parent_name = os.path.basename(root)
         if parent_name.lower() != POWERSHELL_HISTORY_PARENT_DIR_NAME.lower():

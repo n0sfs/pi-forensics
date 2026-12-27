@@ -1669,6 +1669,7 @@ CASE_TIMELINE_ACTIVITY_CATEGORY = {
     # image saw nothing and could reasonably conclude the machine had no
     # browser history at all.
     "webcache_entry": "Web Activity",
+    "macos_quarantine_event": "Web Activity",
     # Typed URLs are the user's own keyboard input into the address bar -
     # among the strongest web-activity signals the registry holds.
     "registry_typed_urls": "Web Activity",

@@ -61,6 +61,8 @@ import os
 import re
 import struct
 
+from core.evidence_walk import walk_evidence
+
 THUMBCACHE_FILENAME_RE = re.compile(r'^thumbcache_[a-z0-9_]+\.db$', re.IGNORECASE)
 # thumbcache_idx.db is a completely different container format (libyal's
 # "IMMM" index, mapping hash -> per-size-variant file offsets for the
@@ -112,7 +114,7 @@ def find_thumbcache_files(root_dir):
     Returns (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

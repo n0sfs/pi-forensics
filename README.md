@@ -168,7 +168,7 @@ over-matches in some way you need to know about before acting on a hit. Dedicate
 Windows Registry hives (incl. Amcache, ShellBags, Shimcache/AppCompatCache, UserAssist, BAM/DAM
 program-execution timestamps, RDP connection history — which remote hosts this user connected to
 via Remote Desktop, with the last-used username — Office recent files/folders per application,
-Explorer search-box history, and Bluetooth pairing history), Event Logs, Prefetch,
+Explorer search-box history, and Bluetooth pairing history), Event Logs, Prefetch, Scheduled Tasks,
 Recycle Bin, LNK shortcuts, Jump Lists (Automatic/Custom Destinations), Thumbcache (extracting
 every embedded thumbnail as a real, viewable image — these can persist after the original photo or
 document has been deleted), Sticky Notes (the actual text of every note, including deleted
@@ -184,11 +184,9 @@ itself, not a gap); the Windows Firewall connection log, when logging has been t
 default); NTFS `$MFT` (with
 timestomping detection) and `$UsnJrnl` change-journal
 records; Linux shell history (including zsh's timestamped `EXTENDED_HISTORY` format when a shell was
-configured to record it), `/etc/passwd`, cron, and `auth.log`; macOS LaunchAgents/LaunchDaemons
-persistence items (one of the most common real Mac malware-persistence techniques — works against an
-already-extracted evidence folder regardless of the disk-image format; browsing *inside* a modern
-Mac's own disk image isn't supported yet, since it uses a filesystem format this station can't open
-directly — a real, disclosed limitation, not a silently-missing feature); cryptocurrency wallet files; email
+configured to record it), logins and failed logins (`wtmp`/`btmp`), `auth.log` and systemd journal
+events, accounts, cron, systemd services and timers, and SSH keys; macOS LaunchAgents/LaunchDaemons
+persistence items and the system's own record of every downloaded file; cryptocurrency wallet files; email
 files (`.eml`/`.mbox`/`.pst`/`.ost`); and mobile chat/app data (SMS/iMessage, Contacts, Call History)
 straight out of an already-captured iOS backup — all without extracting anything first, real folder or
 unmounted image alike. Fuzzy hashing (TLSH) catches a lightly-modified or recompiled variant of a

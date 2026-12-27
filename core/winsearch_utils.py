@@ -69,6 +69,7 @@ import os
 import pyesedb
 
 from core.registry_utils import filetime_to_unix
+from core.evidence_walk import walk_evidence
 
 WINSEARCH_FILENAME = 'Windows.edb'
 WINSEARCH_SCAN_MAX_CANDIDATES = 10
@@ -112,7 +113,7 @@ def find_winsearch_files(root_dir):
     (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

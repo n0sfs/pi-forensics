@@ -1300,7 +1300,8 @@ def _record_analysis_result(case_folder, identity, tool, summary, output, run_by
     except Exception as e:
         print(f"Warning: could not record analysis result ({tool}) to case index: {e}")
 
-PARSED_ARTIFACTS_MAX_PER_SOURCE = 10_000  # backstop above core/browser_artifacts.py's own per-type caps combined
+# Backstop above every parser's own cap (the largest is a wtmp's 50,000 records).
+PARSED_ARTIFACTS_MAX_PER_SOURCE = 60_000
 
 def _record_parsed_artifacts(case_folder, identity, records):
     """Persists a batch of records already parsed by core/browser_artifacts.py
@@ -3488,6 +3489,7 @@ COC_ACTION_TO_STEP = {
     "winsearch_parsed": "winsearch",
     "webcache_parsed": "webcache",
     "bits_parsed": "bits",
+    "scheduled_tasks_parsed": "scheduled_tasks",
     "rdp_bitmap_cache_parsed": "rdp_bitmap_cache",
     "mobile_artifacts_parsed": "android_artifacts",
     "android_backup_parsed": "android_backup_parse",
@@ -3511,7 +3513,7 @@ COC_ACTION_OTHER_ANALYSIS_LABELS = {
     "sticky_notes_parsed": "Sticky Notes",
     "usnjrnl_file_parsed": "USN Journal",
     "lnk_file_parsed": "LNK Shortcuts",
-    "macos_launchd_parsed": "macOS LaunchAgents/Daemons",
+    "macos_launchd_parsed": "macOS LaunchAgents/Daemons & Download History",
     "email_files_parsed": "Email Files",
     "windows_activity_files_parsed": "Windows Activity (ActivitiesCache)",
     "whatsapp_databases_parsed": "WhatsApp Databases",

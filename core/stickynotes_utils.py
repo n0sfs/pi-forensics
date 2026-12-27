@@ -66,6 +66,8 @@ import shutil
 import sqlite3
 import tempfile
 
+from core.evidence_walk import walk_evidence
+
 STICKY_NOTES_FILENAME = 'plum.sqlite'
 _STICKY_NOTES_SIDECAR_SUFFIXES = ('-wal', '-shm')
 STICKY_NOTES_MAX_NOTES = 2_000
@@ -139,7 +141,7 @@ def find_sticky_notes_files(root_dir):
     the caller) anywhere under root_dir. Returns (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1
@@ -172,7 +174,7 @@ def _parse_note_rows(conn, max_notes):
     records = []
     try:
         cur = conn.execute(_NOTE_QUERY)
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         return records
     try:
         for row in cur:
@@ -200,7 +202,7 @@ def _parse_note_rows(conn, max_notes):
                     "is_always_on_top": bool(is_always_on_top),
                 },
             })
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         pass
     return records
 
@@ -240,7 +242,8 @@ def parse_sticky_notes_directory(source_dir, max_notes=STICKY_NOTES_MAX_NOTES):
                     pass
         try:
             conn = sqlite3.connect(tmp_main)
-        except sqlite3.Error:
+            conn.text_factory = lambda raw: raw.decode('utf-8', errors='replace')
+        except (sqlite3.Error, UnicodeDecodeError):
             return []
         try:
             return _parse_note_rows(conn, max_notes)

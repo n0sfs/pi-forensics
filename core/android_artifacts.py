@@ -143,7 +143,7 @@ def _parse_sms(path):
         finally:
             conn.close()
             _sqlite_cleanup()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         pass
     return records
 
@@ -207,7 +207,7 @@ def _parse_contacts(path):
         finally:
             conn.close()
             _sqlite_cleanup()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         pass
     return records
 
@@ -234,7 +234,7 @@ def _parse_call_log(path):
         finally:
             conn.close()
             _sqlite_cleanup()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         # A `calls` table missing entirely (a contacts2.db from a build/
         # config with call logging split into a separate provider) is a
         # normal, silent no-op here - contacts still parse via _parse_contacts.
@@ -275,7 +275,7 @@ def _parse_mms(path):
                 for mid, text in cur:
                     if text:
                         text_by_mid.setdefault(mid, []).append(text)
-            except sqlite3.Error:
+            except (sqlite3.Error, UnicodeDecodeError):
                 pass
 
             attachments_by_mid = {}
@@ -284,7 +284,7 @@ def _parse_mms(path):
                                     ("text/plain", "application/smil"))
                 for mid, ct, name, fn in cur:
                     attachments_by_mid.setdefault(mid, []).append(name or fn or ct or "(unknown part)")
-            except sqlite3.Error:
+            except (sqlite3.Error, UnicodeDecodeError):
                 pass
 
             addr_by_msg = {}
@@ -292,7 +292,7 @@ def _parse_mms(path):
                 cur = conn.execute("SELECT msg_id, address, type FROM addr")
                 for msg_id, address, addr_type in cur:
                     addr_by_msg.setdefault(msg_id, []).append((address, addr_type))
-            except sqlite3.Error:
+            except (sqlite3.Error, UnicodeDecodeError):
                 pass
 
             cur = conn.execute(
@@ -339,7 +339,7 @@ def _parse_mms(path):
         finally:
             conn.close()
             _sqlite_cleanup()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         # A `pdu`/`part`/`addr` table missing entirely (a device/build
         # with no MMS ever sent/received might genuinely lack these) is a
         # normal, silent no-op here - SMS still parses via _parse_sms.

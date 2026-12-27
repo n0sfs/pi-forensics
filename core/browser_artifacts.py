@@ -41,7 +41,10 @@ import shutil
 import sqlite3
 import plistlib
 import tempfile
+from urllib.parse import quote
 import datetime
+
+from core.evidence_walk import walk_evidence
 
 # --- Chromium's own timestamp epoch ---
 # Chrome/Chromium (and therefore every Chromium-family browser) stores
@@ -201,7 +204,7 @@ def find_browser_artifact_files(root_dir):
     exhaustive."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1
@@ -215,6 +218,16 @@ def find_browser_artifact_files(root_dir):
 
 
 _SQLITE_WAL_SIDECAR_SUFFIXES = ('-wal', '-shm')
+
+
+def _connect_evidence_db(uri):
+    """Text that isn't valid UTF-8 is kept with replacement characters. By
+    default sqlite3 raises on the first such value, and since every parser
+    treats an error as "nothing more here", one damaged title or message
+    dropped every row after it."""
+    conn = sqlite3.connect(uri, uri=True)
+    conn.text_factory = lambda raw: raw.decode('utf-8', errors='replace')
+    return conn
 
 
 def _open_sqlite_readonly(path):
@@ -273,7 +286,7 @@ def _open_sqlite_readonly(path):
         shutil.copy2(path, tmp_main)
     except OSError:
         cleanup()
-        return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True), (lambda: None)
+        return _connect_evidence_db(f"file:{quote(path)}?mode=ro&immutable=1"), (lambda: None)
     for suffix in _SQLITE_WAL_SIDECAR_SUFFIXES:
         sidecar_src = path + suffix
         if os.path.isfile(sidecar_src):
@@ -282,10 +295,10 @@ def _open_sqlite_readonly(path):
             except OSError:
                 pass
     try:
-        conn = sqlite3.connect(f"file:{tmp_main}?mode=ro", uri=True)
-    except sqlite3.Error:
+        conn = _connect_evidence_db(f"file:{quote(tmp_main)}?mode=ro")
+    except (sqlite3.Error, UnicodeDecodeError):
         cleanup()
-        return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True), (lambda: None)
+        return _connect_evidence_db(f"file:{quote(path)}?mode=ro&immutable=1"), (lambda: None)
     return conn, cleanup
 
 

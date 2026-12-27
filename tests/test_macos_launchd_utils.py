@@ -3,6 +3,7 @@
 proving the format-agnostic parsing claim directly, not assumed) matching
 the real, confirmed launchd.plist(5) schema - not mocks."""
 import plistlib
+import sqlite3
 
 import core.macos_launchd_utils as mlu
 
@@ -130,3 +131,41 @@ def test_is_system_item_detects_system_ancestor():
     assert mlu._is_system_item('/mnt/case/System/Library/LaunchDaemons/x.plist') is True
     assert mlu._is_system_item('/mnt/case/Library/LaunchDaemons/x.plist') is False
     assert mlu._is_system_item('/mnt/case/Users/bob/Library/LaunchAgents/x.plist') is False
+
+
+def test_damaged_xml_plist_returns_empty_instead_of_failing_the_scan(tmp_path):
+    """plistlib lets xml.parsers.expat.ExpatError through for a cut-off XML
+    plist. That was not caught, so one such file ended the scan with an error."""
+    p = tmp_path / "x.plist"
+    p.write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><str')
+    assert mlu.parse_launchd_plist_file(str(p)) == []
+
+
+def test_system_item_is_judged_by_the_evidence_path_not_the_temp_file(tmp_path):
+    p = tmp_path / "tmpabc.plist"
+    _write_plist(str(p), {"Label": "a", "Program": "/bin/a"})
+    (r,) = mlu.parse_macos_artifact_file(str(p), "a.plist", evidence_path="/System/Library/LaunchDaemons/a.plist")
+    assert r["extra"]["is_system_item"] is True
+
+
+def test_quarantine_events(tmp_path):
+    p = tmp_path / mlu.QUARANTINE_FILENAME
+    conn = sqlite3.connect(p)
+    conn.execute("CREATE TABLE LSQuarantineEvent (LSQuarantineEventIdentifier TEXT PRIMARY KEY NOT NULL, "
+                 "LSQuarantineTimeStamp REAL, LSQuarantineAgentBundleIdentifier TEXT, LSQuarantineAgentName TEXT, "
+                 "LSQuarantineDataURLString TEXT, LSQuarantineSenderName TEXT, LSQuarantineSenderAddress TEXT, "
+                 "LSQuarantineTypeNumber INTEGER, LSQuarantineOriginTitle TEXT, LSQuarantineOriginURLString TEXT, "
+                 "LSQuarantineOriginAlias BLOB)")
+    conn.execute("INSERT INTO LSQuarantineEvent VALUES ('E1', 721692800.5, 'com.apple.Safari', 'Safari', "
+                 "'https://example.com/a.dmg', NULL, NULL, 0, 'Downloads', 'https://example.com/', NULL)")
+    conn.commit()
+    conn.close()
+    found, _ = mlu.find_launchd_plist_files(str(tmp_path))
+    assert found == [str(p)]
+    (r,) = mlu.parse_macos_artifact_file(found[0])
+    assert r["artifact_type"] == "macos_quarantine_event"
+    assert r["url"] == "https://example.com/a.dmg"
+    assert r["timestamp"] == 1700000000.5
+    assert r["value"] == "Downloaded by Safari - Downloads"
+    p.write_bytes(b"not a database at all, just text that is long enough" * 10)
+    assert mlu.parse_macos_artifact_file(str(p)) == []

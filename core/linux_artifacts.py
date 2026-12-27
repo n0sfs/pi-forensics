@@ -1,5 +1,6 @@
 """Linux forensic artifact parsing - shell history, /etc/passwd, cron jobs,
-auth logs, and (Experimental) wtmp/btmp login records. Mirrors the existing
+systemd units, SSH keys and known hosts, ld.so.preload, auth logs, the systemd
+journal, and login records (wtmp/btmp/wtmpdb). Mirrors the existing
 5 artifact-parser modules (core/browser_artifacts.py, core/registry_utils.py,
 core/evtx_utils.py, core/prefetch_utils.py, core/recyclebin_utils.py) exactly
 in shape - same {artifact_type, title, url, value, timestamp, extra} record
@@ -14,16 +15,10 @@ nothing extracted artifact *content* the way the Windows modules already do.
 Checked directly before writing this, not assumed: Sleuth Kit's own tool
 suite (mmls/fls/icat/istat) is filesystem/volume-*structure* only, with no
 concept of file content semantics - no Linux-artifact reuse available there.
-For wtmp/utmp specifically, the one plausible PyPI candidate (`utmp`
-21.10.0, pure Python) was installed and its real struct format inspected
-directly: `struct.Struct('hi32s4s32s256shhiii4i20s')` computes to 384 bytes
-- the old 32-bit-compat layout (4-byte session/sec/usec fields), which does
-NOT match the real, live-verified 400-byte layout this app's own deployed
-Pi (aarch64/glibc 2.41) actually produces (8-byte ut_session, 8-byte
-tv_sec + 8-byte tv_usec - a genuine 64-bit LP64 build). That package would
-silently misparse wtmp files from any modern 64-bit Linux system, which is
-most real-world evidence - using it would have been worse than hand-rolling
-this, not a safer shortcut, so it was not used.
+For wtmp/utmp, struct utmp has two real on-disk layouts and both are read here:
+384 bytes on x86/x86_64 (glibc keeps 32-bit time fields there for
+compatibility) and 400 bytes on aarch64 (64-bit time fields). See the wtmp
+section below.
 """
 import os
 import re
@@ -31,28 +26,48 @@ import json
 import struct
 import time
 import subprocess
+import zlib
+import base64
+import binascii
+import bz2
+import datetime
+import gzip
+import hashlib
+import lzma
+import sqlite3
+from collections import Counter
+
+from core.browser_artifacts import _open_sqlite_readonly
+from core.evidence_walk import walk_evidence
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
-LINUX_SHELL_HISTORY_FILENAMES = {'.bash_history', '.zsh_history', '.python_history'}
+# A root filesystem holds 200,000+ files, most of them under /usr. The walk
+# order is arbitrary, so a cap below that could stop before reaching /home.
+LINUX_SCAN_MAX_WALKED = 1_000_000
+
+LINUX_SHELL_HISTORY_FILENAMES = {
+    '.bash_history', '.zsh_history', '.zhistory', '.sh_history', '.ash_history', '.ksh_history',
+    '.python_history', '.mysql_history', '.psql_history', '.sqlite_history', 'fish_history',
+}
 LINUX_SHELL_HISTORY_MAX_CANDIDATES = 100
-LINUX_SHELL_HISTORY_MAX_WALKED = 20_000
+LINUX_SHELL_HISTORY_MAX_WALKED = LINUX_SCAN_MAX_WALKED
 LINUX_SHELL_HISTORY_MAX_LINES_PER_FILE = 20_000
 
 LINUX_PASSWD_MAX_CANDIDATES = 20
-LINUX_PASSWD_MAX_WALKED = 20_000
+LINUX_PASSWD_MAX_WALKED = LINUX_SCAN_MAX_WALKED
 
-LINUX_CRON_MAX_CANDIDATES = 100
-LINUX_CRON_MAX_WALKED = 20_000
+LINUX_CRON_MAX_CANDIDATES = 200
+LINUX_CRON_MAX_WALKED = LINUX_SCAN_MAX_WALKED
 
-LINUX_AUTH_LOG_MAX_CANDIDATES = 20
-LINUX_AUTH_LOG_MAX_WALKED = 20_000
-LINUX_AUTH_LOG_MAX_LINES_PER_FILE = 100_000
-LINUX_AUTH_LOG_MAX_MATCHES_PER_FILE = 5_000
+LINUX_AUTH_LOG_MAX_CANDIDATES = 100
+LINUX_AUTH_LOG_MAX_WALKED = LINUX_SCAN_MAX_WALKED
+LINUX_AUTH_LOG_MAX_LINES_PER_FILE = 2_000_000
+LINUX_AUTH_LOG_MAX_MATCHES_PER_FILE = 5_000  # per event kind
 
-LINUX_WTMP_MAX_CANDIDATES = 10
-LINUX_WTMP_MAX_WALKED = 20_000
+LINUX_WTMP_MAX_CANDIDATES = 50
+LINUX_WTMP_MAX_WALKED = LINUX_SCAN_MAX_WALKED
 LINUX_WTMP_MAX_RECORDS_PER_FILE = 50_000
 
 
@@ -62,7 +77,7 @@ def _walk_matching(root_dir, matcher, max_candidates, max_walked):
     candidate. Returns (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1
@@ -77,9 +92,33 @@ def _walk_matching(root_dir, matcher, max_candidates, max_walked):
 
 def _mtime_epoch(path):
     try:
-        return os.path.getmtime(path)
+        return os.path.getmtime(path) or None  # 0: the image recorded no time for this file
     except OSError:
         return None
+
+
+def _parent_dir(path):
+    return path.rsplit('/', 1)[0] if '/' in path else ''
+
+
+_COMPRESSED_OPENERS = {'.gz': gzip.open, '.xz': lzma.open, '.bz2': bz2.open}
+_READ_LINE_MAX_CHARS = 65_536  # a "line" longer than this is not a log line
+
+
+def _open_maybe_compressed(path, display_name):
+    """Binary handle on a log that logrotate may have compressed. The
+    extension comes from display_name: an in-image caller's path is a temp
+    file with no meaningful name."""
+    return _COMPRESSED_OPENERS.get(os.path.splitext(display_name)[1].lower(), open)(path, 'rb')
+
+
+def _read_text_lines(path, display_name):
+    with _open_maybe_compressed(path, display_name) as f:
+        while True:
+            raw = f.readline(_READ_LINE_MAX_CHARS)
+            if not raw:
+                return
+            yield raw.decode('utf-8', errors='replace').rstrip('\r\n')
 
 
 # --- Shell history ---
@@ -109,6 +148,26 @@ _HISTTIMEFORMAT_MARKER_RE = re.compile(r'^#(\d{9,10})$')
 # misclassified as an EXTENDED_HISTORY entry - an extremely rare real
 # command shape, not something this module attempts to fully disambiguate.
 _ZSH_EXTENDED_HISTORY_RE = re.compile(r'^:\s*(\d+):(\d+);(.*)$')
+
+
+def _parse_fish_history(path, display_name):
+    """fish keeps '- cmd: <command>' entries, each followed by an indented
+    'when: <epoch>' and an optional 'paths:' list. Newlines and backslashes
+    inside a command are escaped as \\n and \\\\."""
+    records = []
+    for i, line in enumerate(_read_text_lines(path, display_name)):
+        if i >= LINUX_SHELL_HISTORY_MAX_LINES_PER_FILE:
+            break
+        if line.startswith('- cmd: '):
+            cmd = re.sub(r'\\(n|\\)', lambda m: '\n' if m.group(1) == 'n' else '\\', line[7:])
+            records.append({
+                "artifact_type": "linux_shell_history", "title": cmd, "url": "",
+                "value": cmd, "timestamp": None,
+                "extra": {"shell_history_file": display_name},
+            })
+        elif records and re.fullmatch(r'\s+when: \d{1,11}', line):
+            records[-1]["timestamp"] = float(line.split(':')[1])
+    return records
 
 
 def is_shell_history_candidate(name, path=None):
@@ -143,6 +202,8 @@ def parse_linux_shell_history_file(path, filename=None):
     display_name = filename or os.path.basename(path)
     records = []
     try:
+        if display_name == 'fish_history':
+            return _parse_fish_history(path, display_name)
         with open(path, 'r', encoding='utf-8', errors='replace') as f:
             pending_ts = None
             zsh_continuation = None  # {"epoch": float, "parts": [str, ...]} or None
@@ -276,7 +337,7 @@ def is_cron_candidate(name, containing_dir):
         return True
     if 'spool' in parts and 'cron' in parts:
         return True
-    return name == 'crontab'
+    return name in ('crontab', 'anacrontab')
 
 
 def find_linux_cron_files(root_dir):
@@ -313,11 +374,17 @@ def parse_linux_cron_file(path, filename=None):
 
 # --- auth.log / secure ---
 
-_AUTH_LOG_FILENAME_RE = re.compile(r'^(auth\.log|secure)(\.\d+)?$', re.IGNORECASE)
-_AUTH_LOG_COMPRESSED_RE = re.compile(r'^(auth\.log|secure)(\.\d+)?\.gz$', re.IGNORECASE)
+# auth.log, auth.log.1, auth.log.2.gz, secure-20260101, secure-20260101.xz
+_AUTH_LOG_FILENAME_RE = re.compile(r'^(auth\.log|secure)([.-]\d+)?(\.(gz|xz|bz2))?$', re.IGNORECASE)
 
 _SYSLOG_LINE_RE = re.compile(
     r'^(?P<mon>\w{3})\s+(?P<day>\d{1,2})\s+(?P<hh>\d{2}):(?P<mm>\d{2}):(?P<ss>\d{2})\s+'
+    r'(?P<host>\S+)\s+(?P<msg>.*)$'
+)
+# rsyslog's default since Debian 12 / Ubuntu 24.04: an RFC 3339 timestamp with
+# year, fraction and UTC offset in place of the classic "Aug 20 14:03:11".
+_SYSLOG_ISO_LINE_RE = re.compile(
+    r'^(?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+'
     r'(?P<host>\S+)\s+(?P<msg>.*)$'
 )
 _MONTH_NUM = {m: i + 1 for i, m in enumerate(
@@ -325,10 +392,16 @@ _MONTH_NUM = {m: i + 1 for i, m in enumerate(
 
 # Curated allowlist, matching this app's established EVTX-Event-ID-style
 # curation - (event_kind, compiled regex against the syslog message body).
+# OpenSSH 9.8 moved logins from "sshd" to a "sshd-session" process.
+_SSHD_TAG = r'^sshd(?:-session)?(?:\[\d+\])?:\s+'
 _AUTH_LOG_PATTERNS = [
-    ("ssh_login_success", re.compile(r'sshd\[\d+\]:\s+Accepted (\S+) for (\S+) from (\S+)')),
-    ("ssh_login_failure", re.compile(r'sshd\[\d+\]:\s+Failed (\S+) for (?:invalid user )?(\S+) from (\S+)')),
-    ("sudo_command", re.compile(r'sudo:\s*(\S+)\s*:.*COMMAND=(.*)')),
+    ("ssh_login_success", re.compile(_SSHD_TAG + r'Accepted (\S+) for (\S+) from (\S+)')),
+    ("ssh_login_failure", re.compile(_SSHD_TAG + r'Failed (\S+) for (?:invalid user )?(\S*) from (\S+)')),
+    ("sudo_command", re.compile(r'^sudo(?:\[\d+\])?:\s*(\S+)\s*:.*COMMAND=(.*)')),
+    ("user_created", re.compile(r'^useradd(?:\[\d+\])?:\s+new user: name=([^,\s]+)')),
+    ("user_deleted", re.compile(r"^userdel(?:\[\d+\])?:\s+delete user '([^']+)'")),
+    ("user_added_to_group", re.compile(r"^(?:usermod|gpasswd|useradd)(?:\[\d+\])?:\s+(?:add '[^']+' to group|user \S+ added by \S+ to group)")),
+    ("password_changed", re.compile(r'^\S+\s+.*password changed for (\S+)')),
     # Two real, distinct message formats seen in the wild: classic PAM
     # ("session opened for user admin(uid=1000) by (uid=0)") and newer
     # systemd-logind ("New session 5 opened for user admin.", which
@@ -342,10 +415,54 @@ _AUTH_LOG_PATTERNS = [
 ]
 
 
+class _EventRecorder:
+    """Collects matched auth events, capped per event kind. One shared cap let
+    a brute-forced server's first few thousand failed logins use it all up,
+    hiding the successful login that came after them. What a cap leaves out is
+    stated in a record of its own."""
+
+    def __init__(self, artifact_type, cap_per_kind):
+        self.artifact_type = artifact_type
+        self.cap = cap_per_kind
+        self.records = []
+        self.seen = Counter()
+
+    @staticmethod
+    def match(line):
+        for event_kind, pattern in _AUTH_LOG_PATTERNS:
+            if pattern.search(line):
+                return event_kind
+        return None
+
+    def wants(self, event_kind):
+        self.seen[event_kind] += 1
+        return self.seen[event_kind] <= self.cap
+
+    def add(self, event_kind, value, timestamp, extra):
+        self.records.append({
+            "artifact_type": self.artifact_type, "title": event_kind.replace('_', ' ').title(),
+            "url": "", "value": value[:300], "timestamp": timestamp,
+            "extra": {"event_kind": event_kind, **extra},
+        })
+
+    def note(self, title, value, extra):
+        self.records.append({
+            "artifact_type": self.artifact_type, "title": title, "url": "", "value": value,
+            "timestamp": None, "extra": {"incomplete": True, **extra},
+        })
+
+    def finish(self, extra):
+        for event_kind, total in self.seen.items():
+            if total > self.cap:
+                self.note(f"{total - self.cap} more {event_kind.replace('_', ' ')} event(s) not listed",
+                          f"{total} found in this file; the first {self.cap} are listed.", extra)
+        return self.records
+
+
 def is_auth_log_candidate(name, containing_dir):
     if os.path.basename((containing_dir or '').rstrip('/\\')).lower() != 'log':
         return False
-    return bool(_AUTH_LOG_FILENAME_RE.match(name)) or bool(_AUTH_LOG_COMPRESSED_RE.match(name))
+    return bool(_AUTH_LOG_FILENAME_RE.match(name))
 
 
 def find_linux_auth_log_files(root_dir):
@@ -353,73 +470,76 @@ def find_linux_auth_log_files(root_dir):
                            LINUX_AUTH_LOG_MAX_CANDIDATES, LINUX_AUTH_LOG_MAX_WALKED)
 
 
-def _infer_syslog_year(month_num, mtime_epoch):
-    """Classic syslog lines carry no year. The log file's own mtime is a
-    reasonable upper bound for its latest line - if a line's month is
-    AFTER the mtime's month, that line must be from the previous year
-    (the file spans a Dec->Jan rotation boundary). A per-line inference,
-    not a single file-wide year, so a file spanning the boundary itself
-    is still handled correctly line by line."""
+def _infer_syslog_year(month_num, mtime_epoch, day=1):
+    """Classic syslog lines carry no year. The log file's own mtime is an
+    upper bound for its latest line, so a line dated later in the year than
+    the mtime is from the previous year (the file spans a Dec->Jan rotation).
+    One day of slack covers a log written in another time zone. Worked out
+    per line, so a file spanning the boundary is still handled correctly."""
     if mtime_epoch is None:
         return None
+    limit = time.localtime(mtime_epoch + 86400)
     mtime_struct = time.localtime(mtime_epoch)
-    year = mtime_struct.tm_year
-    if month_num > mtime_struct.tm_mon:
-        year -= 1
-    return year
+    if limit.tm_year == mtime_struct.tm_year and (month_num, day) > (limit.tm_mon, limit.tm_mday):
+        return mtime_struct.tm_year - 1
+    if limit.tm_year > mtime_struct.tm_year and month_num == 1 and day == 1:
+        return limit.tm_year
+    return mtime_struct.tm_year
+
+
+def _classic_syslog_epoch(m, mtime):
+    month_num, day = _MONTH_NUM.get(m.group('mon')), int(m.group('day'))
+    if month_num is None:
+        return None
+    year = _infer_syslog_year(month_num, mtime, day)
+    if year is None:
+        return None
+    try:
+        return time.mktime((year, month_num, day, int(m.group('hh')), int(m.group('mm')), int(m.group('ss')),
+                            0, 0, -1))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _iso_syslog_epoch(m):
+    try:
+        return datetime.datetime.fromisoformat(m.group('iso')).timestamp()
+    except (ValueError, OverflowError):
+        return None
 
 
 def parse_linux_auth_log_file(path, filename=None):
-    """auth.log/secure - curated regex allowlist for SSH login success/
-    failure, sudo command execution, and PAM session open/close.
-    Compressed (.gz) rotated logs are explicitly skipped (this module does
-    no decompression anywhere) and reported as skipped, not silently
-    dropped - see find_linux_auth_log_files()'s caller for the count.
+    """auth.log/secure, including rotated and compressed ones - curated regex
+    allowlist for SSH logins, sudo commands, account changes, and PAM session
+    open/close. Reads both the classic syslog timestamp and the RFC 3339 one.
     filename - see parse_linux_shell_history_file()'s own docstring."""
     display_name = filename or os.path.basename(path)
-    if _AUTH_LOG_COMPRESSED_RE.match(display_name):
-        return []
-    records = []
+    file_extra = {"log_file": display_name}
+    events = _EventRecorder("linux_auth_log", LINUX_AUTH_LOG_MAX_MATCHES_PER_FILE)
     mtime = _mtime_epoch(path)
-    matches_this_file = 0
     try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            for i, line in enumerate(f):
-                if i >= LINUX_AUTH_LOG_MAX_LINES_PER_FILE or matches_this_file >= LINUX_AUTH_LOG_MAX_MATCHES_PER_FILE:
-                    break
-                line = line.rstrip('\n')
-                m = _SYSLOG_LINE_RE.match(line)
-                if not m:
-                    continue
-                month_num = _MONTH_NUM.get(m.group('mon'))
-                if month_num is None:
-                    continue
-                year = _infer_syslog_year(month_num, mtime)
-                ts = None
-                if year is not None:
-                    try:
-                        ts = time.mktime((year, month_num, int(m.group('day')),
-                                           int(m.group('hh')), int(m.group('mm')), int(m.group('ss')),
-                                           0, 0, -1))
-                    except (ValueError, OverflowError):
-                        ts = None
-                msg = m.group('msg')
-                for event_kind, pattern in _AUTH_LOG_PATTERNS:
-                    pm = pattern.search(msg)
-                    if not pm:
-                        continue
-                    records.append({
-                        "artifact_type": "linux_auth_log", "title": event_kind.replace('_', ' ').title(),
-                        "url": "", "value": msg[:300], "timestamp": ts,
-                        "extra": {"event_kind": event_kind, "host": m.group('host'),
-                                  "year_inferred": True, "log_file": display_name},
-                    })
-                    matches_this_file += 1
-                    break
-    except Exception as e:
-        print(f"Warning: could not parse auth log {path}: {e}")
-        return []
-    return records
+        for i, line in enumerate(_read_text_lines(path, display_name)):
+            if i >= LINUX_AUTH_LOG_MAX_LINES_PER_FILE:
+                events.note("Log not read to the end",
+                            f"Only the first {LINUX_AUTH_LOG_MAX_LINES_PER_FILE} lines were read.", file_extra)
+                break
+            m = _SYSLOG_ISO_LINE_RE.match(line)
+            has_year = bool(m)
+            m = m or _SYSLOG_LINE_RE.match(line)
+            if not m:
+                continue
+            event_kind = events.match(m.group('msg'))
+            if not event_kind or not events.wants(event_kind):
+                continue
+            ts = _iso_syslog_epoch(m) if has_year else _classic_syslog_epoch(m, mtime)
+            events.add(event_kind, m.group('msg'), ts,
+                       {"host": m.group('host'), "year_inferred": not has_year, **file_extra})
+    except (OSError, EOFError, lzma.LZMAError, zlib.error) as e:
+        # A damaged compressed log can still have given real events first.
+        print(f"Warning: could not fully read auth log {path}: {e}")
+        if events.records:
+            events.note("Log not read to the end", f"The file is damaged: {e}", file_extra)
+    return events.finish(file_extra)
 
 
 # --- systemd journal (journald) logs ---
@@ -449,22 +569,26 @@ def parse_linux_auth_log_file(path, filename=None):
 #
 # Reuses _AUTH_LOG_PATTERNS (the exact same curated SSH/sudo/session
 # detection already used for classic syslog auth.log parsing above)
-# against each entry's MESSAGE field, rather than inventing a second
-# detection ruleset - a modern systemd-based Debian/Ubuntu install often
+# rather than inventing a second detection ruleset. Those patterns expect the
+# "sshd[123]: ..." tag of a text log, which journald does not put in MESSAGE -
+# it stores the tag separately in SYSLOG_IDENTIFIER/_PID - so the tag is put
+# back before matching. A modern systemd-based Debian/Ubuntu install often
 # has NOTHING useful in /var/log/auth.log at all (many minimal installs
 # never configure rsyslog to also mirror to text files), making this the
 # more reliable of the two sources on current real-world Linux evidence,
 # not just a nice-to-have alongside it - hence a default type, not
 # Experimental/opt-in like wtmp.
-JOURNALD_MAX_CANDIDATES = 20
-JOURNALD_MAX_WALKED = 20_000
-JOURNALD_MAX_ENTRIES_PER_FILE = 50_000
-JOURNALD_MAX_MATCHES_PER_FILE = 5_000
+JOURNALD_MAX_CANDIDATES = 100
+JOURNALD_MAX_WALKED = LINUX_SCAN_MAX_WALKED
+JOURNALD_MAX_ENTRIES_PER_FILE = 200_000
+JOURNALD_MAX_MATCHES_PER_FILE = 5_000  # per event kind
+# Limits each entry's JSON to what is used below - about a fifth of the output.
+_JOURNALD_OUTPUT_FIELDS = 'MESSAGE,_SYSTEMD_UNIT,_HOSTNAME,SYSLOG_IDENTIFIER,_COMM,_PID,SYSLOG_PID'
 JOURNALCTL_TIMEOUT_SECONDS = 120
 
 
 def is_journald_candidate(name, containing_dir):
-    if not name.lower().endswith('.journal'):
+    if not name.lower().endswith(('.journal', '.journal~')):  # '~': set aside after an unclean shutdown
         return False
     # Any-ancestor check (like cron's own /etc/cron.d vs /var/spool/cron
     # shapes), not an immediate-parent check like auth_log's - a real
@@ -489,8 +613,8 @@ def parse_linux_journald_file(path, filename=None):
     try:
         res = subprocess.run(
             ['journalctl', '--file', path, '-o', 'json', '--no-pager',
-             '-n', str(JOURNALD_MAX_ENTRIES_PER_FILE)],
-            capture_output=True, text=True, timeout=JOURNALCTL_TIMEOUT_SECONDS,
+             '--output-fields=' + _JOURNALD_OUTPUT_FIELDS, '-n', str(JOURNALD_MAX_ENTRIES_PER_FILE)],
+            capture_output=True, text=True, errors='replace', timeout=JOURNALCTL_TIMEOUT_SECONDS,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
         print(f"Warning: could not run journalctl against {path}: {e}")
@@ -499,11 +623,10 @@ def parse_linux_journald_file(path, filename=None):
         print(f"Warning: journalctl failed against {path}: {res.stderr.strip()[:300]}")
         return []
 
-    records = []
-    matches_this_file = 0
+    file_extra = {"journal_file": display_name}
+    events = _EventRecorder("linux_journald_log", JOURNALD_MAX_MATCHES_PER_FILE)
+    entries_read = 0
     for line in res.stdout.splitlines():
-        if matches_this_file >= JOURNALD_MAX_MATCHES_PER_FILE:
-            break
         line = line.strip()
         if not line:
             continue
@@ -511,60 +634,66 @@ def parse_linux_journald_file(path, filename=None):
             entry = json.loads(line)
         except ValueError:
             continue
+        entries_read += 1
         msg = entry.get('MESSAGE')
         if not isinstance(msg, str):
             continue
-        for event_kind, pattern in _AUTH_LOG_PATTERNS:
-            pm = pattern.search(msg)
-            if not pm:
-                continue
-            ts = None
-            raw_ts = entry.get('__REALTIME_TIMESTAMP')
-            if raw_ts:
-                try:
-                    ts = int(raw_ts) / 1_000_000
-                except (TypeError, ValueError):
-                    ts = None
-            records.append({
-                "artifact_type": "linux_journald_log", "title": event_kind.replace('_', ' ').title(),
-                "url": "", "value": msg[:300], "timestamp": ts,
-                "extra": {"event_kind": event_kind, "unit": entry.get('_SYSTEMD_UNIT'),
-                          "hostname": entry.get('_HOSTNAME'), "syslog_identifier": entry.get('SYSLOG_IDENTIFIER'),
-                          "journal_file": display_name},
-            })
-            matches_this_file += 1
-            break
-    return records
+        tag = entry.get('SYSLOG_IDENTIFIER') or entry.get('_COMM')
+        event_kind = events.match(f"{tag}: {msg}" if tag else msg)
+        if not event_kind or not events.wants(event_kind):
+            continue
+        ts = None
+        raw_ts = entry.get('__REALTIME_TIMESTAMP')
+        if raw_ts:
+            try:
+                ts = int(raw_ts) / 1_000_000
+            except (TypeError, ValueError):
+                ts = None
+        events.add(event_kind, msg.strip(), ts,
+                   {"unit": entry.get('_SYSTEMD_UNIT'), "hostname": entry.get('_HOSTNAME'),
+                    "syslog_identifier": entry.get('SYSLOG_IDENTIFIER'),
+                    "pid": entry.get('_PID') or entry.get('SYSLOG_PID'), **file_extra})
+    if entries_read >= JOURNALD_MAX_ENTRIES_PER_FILE:
+        events.note("Journal not read to the start",
+                    f"Only the newest {JOURNALD_MAX_ENTRIES_PER_FILE} entries were read.", file_extra)
+    return events.finish(file_extra)
 
 
-# --- wtmp/btmp login records (Experimental) ---
-# Verified live (2026-08-25) against the real deployed Pi's own installed
-# glibc (aarch64, glibc 2.41) by compiling a small C program against its
-# real /usr/include/utmp.h and printing sizeof(struct utmp) plus every
-# field offset - NOT assumed from generic DFIR references, which commonly
-# cite a 32-bit-compat 382/384-byte layout that does not match this (or
-# most modern 64-bit) system. This is a raw C struct memory layout, not an
-# OS-defined wire format like every other binary artifact this app parses
-# (Windows Recycle Bin/Prefetch/Registry are all stable across the
-# versions this app targets) - it genuinely varies by architecture/glibc
-# build/compile flags. A wtmp file from evidence of unknown provenance
-# could silently produce plausible-but-wrong output under this exact
-# layout if it doesn't actually match - the self-check gate below exists
-# specifically to catch that and refuse to guess, rather than emit
-# confidently-wrong data into a forensic report.
+# --- wtmp/btmp login records ---
+# struct utmp is a raw C struct, not a defined wire format, and its size depends
+# on the architecture that wrote it. Both layouts below were checked against
+# the real thing: 400 bytes on this app's own aarch64 station (a small C
+# program printing every field offset, 2026-08-25), and 384 bytes against
+# util-linux utmpdump on x86_64 (2026-12-27). x86_64 glibc keeps ut_session and
+# ut_tv 32-bit so 32-bit programs can share the file - and most evidence is
+# x86_64. A file is only parsed when its records look right under exactly the
+# layout chosen; otherwise it is reported as not parsed, never guessed at.
 UTMP_RECORD_STRUCT = struct.Struct('<h2xi32s4s32s256shhqqq4i24x')
+UTMP_RECORD_STRUCT_X86 = struct.Struct('<h2xi32s4s32s256shhiii4i20x')
 assert UTMP_RECORD_STRUCT.size == 400, f"unexpected utmp record size {UTMP_RECORD_STRUCT.size}, expected 400"
+assert UTMP_RECORD_STRUCT_X86.size == 384, f"unexpected utmp record size {UTMP_RECORD_STRUCT_X86.size}, expected 384"
+_UTMP_LAYOUTS = (UTMP_RECORD_STRUCT_X86, UTMP_RECORD_STRUCT)
 
-UTMP_TYPE_USER_PROCESS = 7  # the only type that represents a real login event
+UTMP_TYPE_RUN_LVL = 1
+UTMP_TYPE_BOOT_TIME = 2
+UTMP_TYPE_LOGIN_PROCESS = 6  # in btmp: what sshd and login write for a failed attempt
+UTMP_TYPE_USER_PROCESS = 7  # a real login
+UTMP_TYPE_DEAD_PROCESS = 8  # the end of the session on the same ut_line
 _UTMP_VALID_TYPE_RANGE = range(0, 10)
 _UTMP_VALID_SEC_MIN = 631152000    # 1990-01-01
 _UTMP_VALID_SEC_MAX = 4102444800   # 2100-01-01
+_UTMP_LAYOUT_SAMPLE = 5
+
+_WTMP_FILENAME_RE = re.compile(r'^(wtmp|btmp)([.-]\d+)?(\.(gz|xz|bz2))?$', re.IGNORECASE)
+WTMPDB_FILENAME = 'wtmp.db'  # Debian 13+ and openSUSE: /var/lib/wtmpdb/wtmp.db replaces wtmp
+_WTMPDB_BOOT, _WTMPDB_USER = 1, 3
 
 
 def is_wtmp_candidate(name, containing_dir):
-    if name.lower() not in ('wtmp', 'btmp'):
-        return False
-    return os.path.basename((containing_dir or '').rstrip('/\\')).lower() == 'log'
+    parent = os.path.basename((containing_dir or '').rstrip('/\\')).lower()
+    if name.lower() == WTMPDB_FILENAME:
+        return parent == 'wtmpdb'
+    return parent == 'log' and bool(_WTMP_FILENAME_RE.match(name))
 
 
 def find_linux_wtmp_files(root_dir):
@@ -573,74 +702,345 @@ def find_linux_wtmp_files(root_dir):
 
 
 def _wtmp_layout_plausible(records_raw):
-    """Samples up to 5 decoded raw tuples and requires ALL of them to look
-    like a real utmp record (a strict pass/fail gate, not a statistical
-    guess) before trusting the file's layout at all."""
-    if not records_raw:
-        return True  # an empty/tiny file has nothing to contradict the layout
-    sample = records_raw[:5]
-    for ut_type, _pid, _line, _id, _user, _host, _e0, _e1, _session, sec, _usec, *_addr in sample:
+    """Requires every sampled record (the first and last few) to look like a
+    real utmp record before trusting the layout at all."""
+    for raw in records_raw[:_UTMP_LAYOUT_SAMPLE] + records_raw[-_UTMP_LAYOUT_SAMPLE:]:
+        ut_type, sec, usec = raw[0], raw[9], raw[10]
         if ut_type not in _UTMP_VALID_TYPE_RANGE:
             return False
         if sec != 0 and not (_UTMP_VALID_SEC_MIN <= sec <= _UTMP_VALID_SEC_MAX):
             return False
+        if not 0 <= usec < 1_000_000:
+            return False
     return True
 
 
+def _wtmp_not_parsed(reason, display_name):
+    return [{
+        "artifact_type": "linux_wtmp_login", "title": "Layout mismatch - not parsed", "url": "",
+        "value": reason, "timestamp": None,
+        "extra": {"layout_check_failed": True, "reason": reason, "wtmp_file": display_name},
+    }]
+
+
+def _read_utmp_records(path, display_name):
+    """Returns (raw records, total records in the file, None) or
+    (None, 0, reason). A file with more records than the cap gives its newest
+    ones: a btmp on an internet-facing server can hold millions."""
+    compressed = os.path.splitext(display_name)[1].lower() in _COMPRESSED_OPENERS
+    max_bytes = LINUX_WTMP_MAX_RECORDS_PER_FILE * UTMP_RECORD_STRUCT.size
+    if compressed:
+        with _open_maybe_compressed(path, display_name) as f:
+            data = f.read(max_bytes * 4 + 1)
+        if len(data) > max_bytes * 4:
+            return None, 0, "the decompressed file is too large to read here; decompress it and scan it on its own"
+        size = len(data)
+    else:
+        size = os.path.getsize(path)
+    layouts = [st for st in _UTMP_LAYOUTS if size and size % st.size == 0]
+    if not layouts:
+        return None, 0, "file size is not a multiple of 384 or 400 bytes"
+    for layout in layouts:
+        total = size // layout.size
+        kept = min(total, LINUX_WTMP_MAX_RECORDS_PER_FILE)
+        start = (total - kept) * layout.size
+        if compressed:
+            chunk = data[start:]
+        else:
+            with open(path, 'rb') as f:
+                f.seek(start)
+                chunk = f.read(kept * layout.size)
+        raw_records = list(layout.iter_unpack(chunk[:len(chunk) - len(chunk) % layout.size]))
+        if raw_records and _wtmp_layout_plausible(raw_records):
+            return raw_records, total, None
+    return None, 0, "decoded fields did not look like real utmp records under either known layout"
+
+
+def _utmp_text(raw):
+    return raw.split(b'\x00', 1)[0].decode('utf-8', errors='replace').strip()
+
+
 def parse_linux_wtmp_file(path, filename=None):
-    """wtmp/btmp - fixed-size 400-byte records (this exact system's real,
-    live-verified layout - see the module-level comment above). Only
-    ut_type == USER_PROCESS (7, a real login) records are emitted as
-    forensic events; boot/runlevel/init housekeeping record types are
-    walked (for the layout self-check) but not surfaced individually,
-    matching this app's 'curated, not exhaustive' output philosophy.
+    """wtmp/btmp (rotated and compressed ones too) and wtmp.db. From wtmp:
+    logins with their logout time where one was recorded, boots and
+    shutdowns. From btmp: failed logins.
     filename - see parse_linux_shell_history_file()'s own docstring."""
     display_name = filename or os.path.basename(path)
+    if display_name.lower() == WTMPDB_FILENAME:
+        return _parse_wtmpdb(path, display_name)
+    is_btmp = display_name.lower().startswith('btmp')
     try:
-        with open(path, 'rb') as f:
-            data = f.read()
-    except Exception as e:
+        raw_records, total, problem = _read_utmp_records(path, display_name)
+    except (OSError, EOFError, lzma.LZMAError, zlib.error) as e:
         print(f"Warning: could not read wtmp file {path}: {e}")
         return []
-
-    if len(data) % UTMP_RECORD_STRUCT.size != 0 or len(data) == 0:
-        return [{
-            "artifact_type": "linux_wtmp_login", "title": "Layout mismatch - not parsed", "url": "",
-            "value": "", "timestamp": None,
-            "extra": {"layout_check_failed": True, "reason": "file size is not a multiple of 400 bytes",
-                      "wtmp_file": display_name},
-        }]
-
-    n_records = len(data) // UTMP_RECORD_STRUCT.size
-    n_records = min(n_records, LINUX_WTMP_MAX_RECORDS_PER_FILE)
-    raw_records = [UTMP_RECORD_STRUCT.unpack_from(data, i * UTMP_RECORD_STRUCT.size) for i in range(n_records)]
-
-    if not _wtmp_layout_plausible(raw_records):
-        return [{
-            "artifact_type": "linux_wtmp_login", "title": "Layout mismatch - not parsed", "url": "",
-            "value": "", "timestamp": None,
-            "extra": {"layout_check_failed": True,
-                      "reason": "decoded fields did not look like real utmp records under this app's verified 400-byte layout",
-                      "wtmp_file": display_name},
-        }]
+    if problem:
+        # An empty wtmp/btmp is normal (just rotated), not a layout problem.
+        if os.path.getsize(path) == 0:
+            return []
+        return _wtmp_not_parsed(problem, display_name)
 
     records = []
+    open_sessions = {}  # tty -> its login record, until a logout or reboot ends it
+
+    def _add(title, value, ts, **extra):
+        records.append({"artifact_type": "linux_wtmp_login", "title": title, "url": "", "value": value,
+                        "timestamp": float(ts) if ts else None, "extra": {**extra, "wtmp_file": display_name}})
+        return records[-1]
+
     for raw in raw_records:
         ut_type, _pid, ut_line, _id, ut_user, ut_host, _e0, _e1, _session, sec, _usec, *_addr = raw
-        if ut_type != UTMP_TYPE_USER_PROCESS:
-            continue
-        user = ut_user.split(b'\x00', 1)[0].decode('utf-8', errors='replace').strip()
-        line = ut_line.split(b'\x00', 1)[0].decode('utf-8', errors='replace').strip()
-        host = ut_host.split(b'\x00', 1)[0].decode('utf-8', errors='replace').strip()
-        if not user:
-            continue
-        records.append({
-            "artifact_type": "linux_wtmp_login", "title": f"Login: {user}", "url": "",
-            "value": f"{line}{' from ' + host if host else ''}",
-            "timestamp": float(sec) if sec else None,
-            "extra": {"tty": line, "host": host, "wtmp_file": display_name},
-        })
+        user, line, host = _utmp_text(ut_user), _utmp_text(ut_line), _utmp_text(ut_host)
+        where = f"{line}{' from ' + host if host else ''}"
+        if is_btmp:
+            if ut_type in (UTMP_TYPE_LOGIN_PROCESS, UTMP_TYPE_USER_PROCESS):
+                _add(f"Failed login: {user or '(no user name)'}", where, sec, event="failed_login", tty=line, host=host)
+        elif ut_type == UTMP_TYPE_USER_PROCESS and user:
+            open_sessions[line] = _add(f"Login: {user}", where, sec, event="login", tty=line, host=host)
+        elif ut_type == UTMP_TYPE_DEAD_PROCESS:
+            login = open_sessions.pop(line, None)
+            if login and sec and login["timestamp"] and sec >= login["timestamp"]:
+                login["extra"]["logout_time"] = float(sec)
+                login["extra"]["session_seconds"] = int(sec - login["timestamp"])
+        elif ut_type == UTMP_TYPE_BOOT_TIME:
+            open_sessions.clear()
+            _add("System boot", f"kernel {host}" if host else '', sec, event="boot")
+        elif ut_type == UTMP_TYPE_RUN_LVL and user == 'shutdown':
+            open_sessions.clear()
+            _add("System shutdown", f"kernel {host}" if host else '', sec, event="shutdown")
+    if total > len(raw_records):
+        _add("Older records not listed", f"{total} records in this file; the newest {len(raw_records)} were read.",
+             None, incomplete=True)
     return records
+
+
+def _parse_wtmpdb(path, display_name):
+    """/var/lib/wtmpdb/wtmp.db - SQLite, times in microseconds (wtmpdb's own
+    lib/sqlite.c and include/wtmpdb.h)."""
+    records = []
+    try:
+        conn, cleanup = _open_sqlite_readonly(path)
+        try:
+            rows = conn.execute("SELECT Type, User, Login, Logout, TTY, RemoteHost, Service FROM wtmp "
+                                "ORDER BY Login DESC LIMIT ?", (LINUX_WTMP_MAX_RECORDS_PER_FILE,)).fetchall()
+        finally:
+            conn.close()
+            cleanup()
+    except (sqlite3.Error, UnicodeDecodeError) as e:
+        print(f"Warning: could not read {path}: {e}")
+        return []
+    for rec_type, user, login, logout, tty, host, service in reversed(rows):
+        if rec_type not in (_WTMPDB_BOOT, _WTMPDB_USER) or not isinstance(login, int):
+            continue
+        is_boot = rec_type == _WTMPDB_BOOT
+        extra = {"event": "boot" if is_boot else "login", "tty": tty or '', "host": host or '', "wtmp_file": display_name}
+        if service:
+            extra["service"] = service
+        if isinstance(logout, int) and logout >= login:
+            extra["shutdown_time" if is_boot else "logout_time"] = logout / 1_000_000
+            extra["session_seconds"] = (logout - login) // 1_000_000
+        value = (f"kernel {host}" if host else '') if is_boot else f"{tty or ''}{' from ' + host if host else ''}"
+        records.append({"artifact_type": "linux_wtmp_login", "title": "System boot" if is_boot else f"Login: {user}",
+                        "url": "", "value": value, "timestamp": login / 1_000_000, "extra": extra})
+    return records
+
+
+# --- systemd units and timers ---
+# Persistence: a service or timer dropped in a unit directory runs at boot or
+# on a schedule without touching cron. Units from the vendor directories
+# (/usr/lib/systemd) are kept and marked rather than left out, the same choice
+# macos_launchd_utils.py makes for Apple's own launch items: root can write
+# there, so leaving them out would hide exactly the ones trying to blend in.
+
+SYSTEMD_UNIT_MAX_CANDIDATES = 2_000  # a desktop install ships several hundred
+SYSTEMD_UNIT_MAX_WALKED = LINUX_SCAN_MAX_WALKED
+SYSTEMD_UNIT_MAX_BYTES = 256 * 1024
+_SYSTEMD_UNIT_EXTENSIONS = ('.service', '.timer')
+_SYSTEMD_DROPIN_DIR_RE = re.compile(r'\.(service|timer)\.d$')
+_SYSTEMD_EXEC_KEYS = ('ExecStart', 'ExecStartPre', 'ExecStartPost', 'ExecReload', 'ExecStop', 'ExecStopPost')
+_SYSTEMD_TIMER_KEYS = ('OnCalendar', 'OnBootSec', 'OnStartupSec', 'OnActiveSec', 'OnUnitActiveSec', 'OnUnitInactiveSec')
+
+
+def is_systemd_unit_candidate(name, containing_dir):
+    parts = [p.lower() for p in (containing_dir or '').replace('\\', '/').split('/') if p]
+    if name.endswith('.conf'):  # a drop-in can override ExecStart
+        if not parts or not _SYSTEMD_DROPIN_DIR_RE.search(parts[-1]):
+            return False
+        parts = parts[:-1]
+    elif not name.endswith(_SYSTEMD_UNIT_EXTENSIONS):
+        return False
+    return len(parts) >= 2 and parts[-2] == 'systemd' and parts[-1] in ('system', 'user')
+
+
+def find_linux_systemd_unit_files(root_dir):
+    return _walk_matching(root_dir, lambda dirpath, fname: is_systemd_unit_candidate(fname, dirpath),
+                           SYSTEMD_UNIT_MAX_CANDIDATES, SYSTEMD_UNIT_MAX_WALKED)
+
+
+def _parse_unit_ini(text):
+    """systemd's unit syntax: repeated keys are kept in order, a trailing
+    backslash continues the line. Returns {key: [values]}, or None when the
+    text has no [Section] at all (not a unit file)."""
+    values, has_section, pending = {}, False, ''
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(('#', ';')) or (not stripped and not pending):
+            continue
+        pending += stripped
+        if pending.endswith('\\'):
+            pending = pending[:-1].rstrip() + ' '
+            continue
+        statement, pending = pending, ''
+        if statement.startswith('[') and statement.endswith(']'):
+            has_section = True
+        elif has_section and '=' in statement:
+            key, value = statement.split('=', 1)
+            values.setdefault(key.strip(), []).append(value.strip())
+    return values if has_section else None
+
+
+def parse_linux_systemd_unit_file(path, filename=None, evidence_path=None):
+    """One record per .service, .timer or drop-in. evidence_path is where the
+    file sits in the evidence (path is a temp file for an in-image caller); it
+    decides vendor_unit."""
+    display_name = filename or os.path.basename(path)
+    where = (evidence_path or path).replace('\\', '/')
+    try:
+        with open(path, 'rb') as f:
+            unit = _parse_unit_ini(f.read(SYSTEMD_UNIT_MAX_BYTES).decode('utf-8', errors='replace'))
+    except OSError as e:
+        print(f"Warning: could not read systemd unit {path}: {e}")
+        return []
+    if not unit:
+        return []
+    commands = [c for key in _SYSTEMD_EXEC_KEYS for c in unit.get(key, []) if c]
+    schedule = [f"{key}={v}" for key in _SYSTEMD_TIMER_KEYS for v in unit.get(key, []) if v]
+    is_dropin = display_name.endswith('.conf')
+    if is_dropin and not commands and not schedule:
+        return []  # a resource limit or dependency tweak, nothing that runs
+    title = display_name
+    if is_dropin:
+        title = f"{os.path.basename(_parent_dir(where))[:-2]} (drop-in {display_name})"
+    value = '; '.join(commands or schedule) or '(no command or schedule)'
+    extra = {
+        "description": (unit.get('Description') or [None])[-1],
+        "commands": commands, "schedule": schedule,
+        "activates": (unit.get('Unit') or [None])[-1],
+        "run_as_user": (unit.get('User') or [None])[-1],
+        "restart": (unit.get('Restart') or [None])[-1],
+        "wanted_by": unit.get('WantedBy') or [],
+        "vendor_unit": '/lib/systemd/' in where and '/usr/local/' not in where,
+        "timestamp_is_file_mtime": True, "unit_file": display_name,
+    }
+    return [{
+        "artifact_type": "linux_systemd_unit", "title": title, "url": "", "value": value[:500],
+        "timestamp": _mtime_epoch(path), "extra": {k: v for k, v in extra.items() if v not in (None, [])},
+    }]
+
+
+# --- SSH keys and known hosts ---
+# authorized_keys: who can log in without a password (a common way to keep
+# access). known_hosts: which machines this user connected out to.
+
+SSH_KEYS_MAX_CANDIDATES = 200
+SSH_KEYS_MAX_WALKED = LINUX_SCAN_MAX_WALKED
+SSH_KEYS_MAX_LINES_PER_FILE = 5_000
+_SSH_AUTHORIZED_KEYS_NAMES = {'authorized_keys', 'authorized_keys2'}
+_SSH_KNOWN_HOSTS_NAMES = {'known_hosts', 'known_hosts.old', 'ssh_known_hosts'}
+_SSH_KEY_RE = re.compile(
+    r'(?:^|\s)(?P<type>(?:sk-)?(?:ssh|ecdsa)-[A-Za-z0-9@.\-]+)\s+(?P<blob>[A-Za-z0-9+/]{16,}={0,2})(?:\s+(?P<comment>.*))?$')
+
+
+def is_ssh_keys_candidate(name, containing_dir):
+    parent = os.path.basename((containing_dir or '').rstrip('/\\')).lower()
+    if parent == 'authorized_keys.d':
+        return True
+    return parent in ('.ssh', 'ssh') and name in (_SSH_AUTHORIZED_KEYS_NAMES | _SSH_KNOWN_HOSTS_NAMES)
+
+
+def find_linux_ssh_key_files(root_dir):
+    return _walk_matching(root_dir, lambda dirpath, fname: is_ssh_keys_candidate(fname, dirpath),
+                           SSH_KEYS_MAX_CANDIDATES, SSH_KEYS_MAX_WALKED)
+
+
+def _ssh_fingerprint(blob):
+    """The SHA256:... form ssh-keygen -l and sshd's own log lines use, so a
+    key here can be matched to an "Accepted publickey" event."""
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return 'SHA256:' + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip('=')
+
+
+def parse_linux_ssh_keys_file(path, filename=None):
+    """filename - see parse_linux_shell_history_file()'s own docstring."""
+    display_name = filename or os.path.basename(path)
+    is_known_hosts = display_name in _SSH_KNOWN_HOSTS_NAMES
+    mtime = _mtime_epoch(path)
+    records = []
+    try:
+        for i, line in enumerate(_read_text_lines(path, display_name)):
+            if i >= SSH_KEYS_MAX_LINES_PER_FILE:
+                break
+            line = line.strip()
+            m = None if line.startswith('#') else _SSH_KEY_RE.search(line)
+            if not m:
+                continue
+            fingerprint = _ssh_fingerprint(m.group('blob'))
+            if not fingerprint:
+                continue
+            before, comment = line[:m.start()].strip(), (m.group('comment') or '').strip()
+            extra = {"key_type": m.group('type'), "fingerprint": fingerprint, "comment": comment,
+                     "timestamp_is_file_mtime": True, "key_file": display_name}
+            if is_known_hosts:
+                hashed = '|1|' in before
+                extra.update(host=before, host_is_hashed=hashed)
+                artifact_type, title = "linux_ssh_known_host", '(hashed host name)' if hashed else before
+            else:
+                if before:
+                    extra["options"] = before
+                artifact_type, title = "linux_ssh_authorized_key", comment or '(key with no comment)'
+            value = f"{m.group('type')} {fingerprint}"
+            if before and not is_known_hosts:
+                value += f" options: {before}"
+            records.append({"artifact_type": artifact_type, "title": title, "url": "", "value": value[:500],
+                            "timestamp": mtime, "extra": extra})
+    except OSError as e:
+        print(f"Warning: could not read {path}: {e}")
+    return records
+
+
+# --- /etc/ld.so.preload ---
+# Absent or empty on nearly every real system. A library listed here is loaded
+# into every program, which is how userland rootkits hide files and processes.
+
+LD_PRELOAD_MAX_CANDIDATES = 20
+LD_PRELOAD_MAX_WALKED = LINUX_SCAN_MAX_WALKED
+
+
+def is_ld_preload_candidate(name, containing_dir):
+    return name == 'ld.so.preload' and os.path.basename((containing_dir or '').rstrip('/\\')).lower() == 'etc'
+
+
+def find_linux_ld_preload_files(root_dir):
+    return _walk_matching(root_dir, lambda dirpath, fname: is_ld_preload_candidate(fname, dirpath),
+                           LD_PRELOAD_MAX_CANDIDATES, LD_PRELOAD_MAX_WALKED)
+
+
+def parse_linux_ld_preload_file(path, filename=None):
+    mtime = _mtime_epoch(path)
+    try:
+        with open(path, 'rb') as f:
+            text = f.read(65_536).decode('utf-8', errors='replace')
+    except OSError as e:
+        print(f"Warning: could not read {path}: {e}")
+        return []
+    libraries = [lib for line in text.splitlines() for lib in re.split(r'[\s:]+', line.split('#', 1)[0]) if lib]
+    return [{
+        "artifact_type": "linux_ld_preload", "title": lib, "url": "", "value": "Loaded into every program on this system",
+        "timestamp": mtime, "extra": {"timestamp_is_file_mtime": True},
+    } for lib in libraries]
 
 
 # Shared dispatcher for the in-image route (routes/image_browser.py) -
@@ -650,12 +1050,81 @@ def parse_linux_wtmp_file(path, filename=None):
 # already walks a real directory tree directly - this one exists because
 # the in-image route instead drives _image_scan_candidate_files() with a
 # single (name, in_image_path) matcher callback per type.
+def _on_parent_dir(is_candidate):
+    return lambda name, path: is_candidate(name, _parent_dir(path))
+
+
 LINUX_ARTIFACT_IMAGE_MATCHERS = {
     "shell_history": (lambda name, path: is_shell_history_candidate(name), parse_linux_shell_history_file),
-    "passwd_account": (lambda name, path: is_passwd_candidate(name, path.rsplit('/', 1)[0] if '/' in path else ''), parse_linux_passwd_file),
-    "cron_job": (lambda name, path: is_cron_candidate(name, path.rsplit('/', 1)[0] if '/' in path else ''), parse_linux_cron_file),
-    "auth_log": (lambda name, path: is_auth_log_candidate(name, path.rsplit('/', 1)[0] if '/' in path else ''), parse_linux_auth_log_file),
-    "journald_log": (lambda name, path: is_journald_candidate(name, path.rsplit('/', 1)[0] if '/' in path else ''), parse_linux_journald_file),
-    "wtmp_login": (lambda name, path: is_wtmp_candidate(name, path.rsplit('/', 1)[0] if '/' in path else ''), parse_linux_wtmp_file),
+    "passwd_account": (_on_parent_dir(is_passwd_candidate), parse_linux_passwd_file),
+    "cron_job": (_on_parent_dir(is_cron_candidate), parse_linux_cron_file),
+    "systemd_unit": (_on_parent_dir(is_systemd_unit_candidate), parse_linux_systemd_unit_file),
+    "ssh_keys": (_on_parent_dir(is_ssh_keys_candidate), parse_linux_ssh_keys_file),
+    "ld_preload": (_on_parent_dir(is_ld_preload_candidate), parse_linux_ld_preload_file),
+    "auth_log": (_on_parent_dir(is_auth_log_candidate), parse_linux_auth_log_file),
+    "journald_log": (_on_parent_dir(is_journald_candidate), parse_linux_journald_file),
+    "wtmp_login": (_on_parent_dir(is_wtmp_candidate), parse_linux_wtmp_file),
 }
-LINUX_ARTIFACT_DEFAULT_TYPES = ["shell_history", "passwd_account", "cron_job", "auth_log", "journald_log"]
+LINUX_ARTIFACT_DEFAULT_TYPES = list(LINUX_ARTIFACT_IMAGE_MATCHERS)
+
+
+LINUX_ARTIFACT_MAX_CANDIDATES = {
+    "shell_history": LINUX_SHELL_HISTORY_MAX_CANDIDATES, "passwd_account": LINUX_PASSWD_MAX_CANDIDATES,
+    "cron_job": LINUX_CRON_MAX_CANDIDATES, "systemd_unit": SYSTEMD_UNIT_MAX_CANDIDATES,
+    "ssh_keys": SSH_KEYS_MAX_CANDIDATES, "ld_preload": LD_PRELOAD_MAX_CANDIDATES,
+    "auth_log": LINUX_AUTH_LOG_MAX_CANDIDATES, "journald_log": JOURNALD_MAX_CANDIDATES,
+    "wtmp_login": LINUX_WTMP_MAX_CANDIDATES,
+}
+
+
+class LinuxArtifactSelector:
+    """Sorts files into artifact types during ONE walk of the evidence, for
+    both the folder and the in-image scan. Each type used to get a walk of its
+    own, which on a whole image is most of the run time."""
+
+    def __init__(self, types):
+        self.types = list(types)
+        self.found = Counter()
+        self.capped = set()
+
+    def pick(self, name, path):
+        """The type `path` belongs to, or None (no type, or that type is full)."""
+        for key in self.types:
+            if LINUX_ARTIFACT_IMAGE_MATCHERS[key][0](name, path):
+                if self.found[key] >= LINUX_ARTIFACT_MAX_CANDIDATES[key]:
+                    self.capped.add(key)
+                    return None
+                self.found[key] += 1
+                return key
+        return None
+
+    def gaps(self):
+        return [f"only the first {LINUX_ARTIFACT_MAX_CANDIDATES[key]} {key.replace('_', ' ')} files were read."
+                for key in sorted(self.capped)]
+
+
+def find_linux_artifact_files(root_dir, types):
+    """Returns ([(type, path), ...], gaps) for a real folder."""
+    selector = LinuxArtifactSelector(types)
+    found, walked, gaps = [], 0, []
+    for root, dirs, files in walk_evidence(root_dir):
+        dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
+        walked += len(files)
+        for fname in files:
+            path = os.path.join(root, fname)
+            key = selector.pick(fname, path)
+            if key:
+                found.append((key, path))
+        if walked > LINUX_SCAN_MAX_WALKED:
+            gaps.append(f"the search stopped after {LINUX_SCAN_MAX_WALKED} files.")
+            break
+    return found, gaps + selector.gaps()
+
+
+def parse_linux_artifact(artifact_key, path, filename=None, evidence_path=None):
+    """Runs one type's parser. Only the systemd one needs to know where the
+    file sits in the evidence, not just its name."""
+    parse_fn = LINUX_ARTIFACT_IMAGE_MATCHERS[artifact_key][1]
+    if artifact_key == "systemd_unit":
+        return parse_fn(path, filename, evidence_path=evidence_path)
+    return parse_fn(path, filename)

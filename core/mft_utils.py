@@ -40,6 +40,8 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 
+from core.evidence_walk import walk_evidence
+
 MFT_TIMESTOMP_TOLERANCE_SECONDS = 60
 MFT_ANALYSIS_TIMEOUT_SECONDS = 900
 
@@ -87,7 +89,7 @@ def find_mft_files(root_dir):
     found = []
     walked = 0
     max_walked = 40_000
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

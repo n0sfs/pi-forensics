@@ -86,6 +86,17 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   report's technical terms (hash, write blocker, forensic image, IOC, YARA and so on) for a
   non-technical reader.
 
+- **Windows Scheduled Tasks.** File Explorer now reads the task definitions in a disk image or folder
+  (System32\Tasks): the command, triggers, account, author, and whether a task is hidden or disabled.
+  Before, tasks were only visible through a Live Collection from a running PC. Auto Analyze runs it on
+  Windows images by default.
+- **More Linux evidence.** The Linux scan also reads systemd services and timers, SSH authorized keys and
+  known hosts, ld.so.preload, fish/sh/ksh and database-prompt histories, account and password changes,
+  and logins, logouts, failed logins and boots (wtmp, btmp and Debian 13's wtmp.db). It walks the evidence
+  once instead of once per type.
+- **macOS download history.** The macOS scan also reads the system's own record of every downloaded file
+  (QuarantineEventsV2): when, by which app, and from which address.
+
 ### Changed
 
 - **Interface pass across every screen (desktop, 1024x600 touchscreen, phone).** The header's system
@@ -211,6 +222,31 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   "Keep running".
 
 ### Fixed
+
+**Re-run Parse Linux Artifacts and Parse Browser Artifacts on open cases that used them.** The fixes
+below add records those scans missed.
+
+- **SSH logins and sudo commands in a systemd journal are found.** The scan looked for them in the format
+  text logs use, which a real journal doesn't, so it only ever reported sessions.
+- **Login history from x86 PCs and servers is read.** Only the ARM64 format was recognised; every other
+  machine's was refused as a layout mismatch.
+- **auth.log from current distributions is read.** Debian 12, Ubuntu 24.04 and later write a different
+  timestamp and a different SSH program name, and neither was recognised. Rotated .gz/.xz/.bz2 logs are
+  read too; they were skipped.
+- **A flood of failed logins no longer hides the successful one.** The 5,000-event limit was shared by every
+  kind of event. Each kind now has its own, and what a limit leaves out is stated.
+- **Records from inside an image carry the evidence's time, not the time of the scan.** This affected cron
+  jobs, accounts, launch items and wallet files, and the year worked out for older logs.
+- **Databases inside an image include their newest rows.** A browser or phone database from a machine that
+  lost power keeps recent changes in a separate log file, which was left behind when it was extracted.
+- **One badly encoded value no longer drops the rest of a database.** Browser, phone, chat and notes parsers
+  stopped at the first such row without saying so.
+- **Folder scans never follow links.** A link in copied evidence, such as etc/passwd pointing to /etc/passwd,
+  made the scan read this station's own file as evidence.
+- **A damaged macOS launch item no longer stops the whole scan.**
+- **Up to 60,000 records are saved per file**, instead of 10,000 with the rest dropped silently.
+- **Image analysis menus have 44-pixel rows on a touchscreen**, like the other menus.
+
 - Non-admin page loads no longer fire 3 background requests the server always refused (update check, station audit log, user groups); the panels show the access message directly.
 
 - **Re-running the installer no longer asks for a dashboard password it won't use, or falsely warns

@@ -58,7 +58,8 @@ from core.windows_activity_utils import find_windows_activity_files, parse_windo
 from core.srum_utils import find_srum_files, parse_srum_file
 from core.powershell_history_utils import find_powershell_history_files, parse_powershell_history_file
 from core.firewall_log_utils import find_firewall_log_files, parse_firewall_log_file
-from core.macos_launchd_utils import find_launchd_plist_files, parse_launchd_plist_file
+from core.macos_launchd_utils import find_launchd_plist_files, parse_macos_artifact_file
+from core.scheduled_tasks_utils import find_scheduled_task_files, parse_scheduled_task_file
 from core.winsearch_utils import find_winsearch_files, parse_winsearch_file
 from core.webcache_utils import find_webcache_files, parse_webcache_file
 from core.bits_utils import find_bits_files, parse_bits_file
@@ -71,38 +72,13 @@ from core.usnjrnl_utils import find_usnjrnl_files, parse_usnjrnl_file
 from core.email_utils import find_email_files, parse_email_file
 from core.fuzzy_hash_utils import compute_tlsh_hash, compare_tlsh_hashes
 from core.linux_artifacts import (
-    find_linux_shell_history_files, parse_linux_shell_history_file,
-    find_linux_passwd_files, parse_linux_passwd_file,
-    find_linux_cron_files, parse_linux_cron_file,
-    find_linux_auth_log_files, parse_linux_auth_log_file,
-    find_linux_journald_files, parse_linux_journald_file,
-    find_linux_wtmp_files, parse_linux_wtmp_file,
-    LINUX_ARTIFACT_DEFAULT_TYPES,
+    LINUX_ARTIFACT_DEFAULT_TYPES, LINUX_ARTIFACT_IMAGE_MATCHERS, find_linux_artifact_files, parse_linux_artifact,
 )
 from core.android_backup_utils import (
     extract_parsed_artifact_records_from_backup, extract_backup_to_directory,
     AndroidBackupError, AndroidBackupPasswordError,
 )
 
-# Dispatcher for the real-fs Linux-artifact route below - keeps the scan
-# loop generic across all 5 types instead of 5 near-identical copy-pasted
-# routes, matching the "one dispatcher, not N copies" precedent already
-# used elsewhere in this app (e.g. EVENT_ID_ALLOWLIST). The in-image
-# counterpart (routes/image_browser.py) uses core.linux_artifacts.
-# LINUX_ARTIFACT_IMAGE_MATCHERS instead, since it drives a different
-# discovery mechanism (_image_scan_candidate_files' single-matcher-
-# callback shape, not a real os.walk). 'wtmp_login' is deliberately not
-# in LINUX_ARTIFACT_DEFAULT_TYPES - it's an Experimental, opt-in-only
-# type (see core/linux_artifacts.py's own module docstring for why),
-# only run when explicitly requested via the 'types' request field.
-LINUX_ARTIFACT_DISCOVERERS = {
-    "shell_history": (find_linux_shell_history_files, parse_linux_shell_history_file),
-    "passwd_account": (find_linux_passwd_files, parse_linux_passwd_file),
-    "cron_job": (find_linux_cron_files, parse_linux_cron_file),
-    "auth_log": (find_linux_auth_log_files, parse_linux_auth_log_file),
-    "journald_log": (find_linux_journald_files, parse_linux_journald_file),
-    "wtmp_login": (find_linux_wtmp_files, parse_linux_wtmp_file),
-}
 from core.evtx_utils import find_evtx_files, parse_evtx_file
 from core.lnk_utils import parse_lnk_file
 from core.sqlite_dissect_utils import run_sqlite_dissect
@@ -118,6 +94,7 @@ from core.jobs import (mark_job_slot_claimed,
     begin_suppress_active_false, end_suppress_active_false, _SERVICE_ACCOUNT_NAME,
 )
 from core.f2fs_utils import detect_f2fs
+from core.evidence_walk import walk_evidence
 
 file_explorer_bp = Blueprint('file_explorer', __name__)
 
@@ -1700,12 +1677,9 @@ def parse_firewall_log():
 @refuses_closed_case_work('case_folder')
 def parse_macos_launchd():
     """Whole-directory scan for macOS LaunchAgents/LaunchDaemons .plist
-    persistence items - same shape as parse_srum()/parse_prefetch() above,
-    just a different candidate-file matcher/dispatcher pair
-    (core/macos_launchd_utils.py). Works against a real, already-extracted
-    evidence folder regardless of whether this app's own in-image browsing
-    can open the source disk image at all (see core/macos_launchd_utils.py's
-    own docstring for the real, disclosed APFS gap)."""
+    persistence items and the QuarantineEventsV2 download history - same
+    shape as parse_srum()/parse_prefetch() above, just a different
+    candidate-file matcher/dispatcher pair (core/macos_launchd_utils.py)."""
     req = request.get_json() or {}
     target_dir = safe_path(req.get('path'))
     if not target_dir or not os.path.isdir(target_dir):
@@ -1719,7 +1693,7 @@ def parse_macos_launchd():
     counts = {}
     files_parsed = 0
     for path in candidate_paths:
-        records = parse_launchd_plist_file(path)
+        records = parse_macos_artifact_file(path)
         if not records:
             continue
         files_parsed += 1
@@ -1729,6 +1703,45 @@ def parse_macos_launchd():
             _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": path}, records)
 
     log_chain_of_custody("macos_launchd_parsed", {
+        "directory": target_dir, "candidates_found": len(candidate_paths),
+        "files_parsed": files_parsed, "counts": counts, "truncated": truncated,
+    })
+    return jsonify({
+        "success": True, "candidates_found": len(candidate_paths), "files_parsed": files_parsed,
+        "counts": counts, "truncated": truncated, "indexed": bool(case_folder),
+    })
+
+@file_explorer_bp.route('/api/files/parse_scheduled_tasks', methods=['POST'])
+@requires_auth
+@requires_permission('file_explorer')
+@refuses_closed_case_work('case_folder')
+def parse_scheduled_tasks():
+    """Whole-directory scan for Windows Task Scheduler definitions
+    (core/scheduled_tasks_utils.py). The folder must still contain
+    System32/Tasks: task files have no extension to go by."""
+    req = request.get_json() or {}
+    target_dir = safe_path(req.get('path'))
+    if not target_dir or not os.path.isdir(target_dir):
+        return jsonify({"success": False, "error": "Directory not found or outside the permitted evidence directory."}), 400
+
+    case_folder = safe_path(req.get('case_folder')) if req.get('case_folder') else None
+    if case_folder and not case_consolidated_path(case_folder):
+        case_folder = None
+
+    candidate_paths, truncated = find_scheduled_task_files(target_dir)
+    counts = {}
+    files_parsed = 0
+    for path in candidate_paths:
+        records = parse_scheduled_task_file(path)
+        if not records:
+            continue
+        files_parsed += 1
+        for r in records:
+            counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
+        if case_folder:
+            _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": path}, records)
+
+    log_chain_of_custody("scheduled_tasks_parsed", {
         "directory": target_dir, "candidates_found": len(candidate_paths),
         "files_parsed": files_parsed, "counts": counts, "truncated": truncated,
     })
@@ -2331,8 +2344,8 @@ def parse_usnjrnl():
 @refuses_closed_case_work('case_folder')
 def parse_linux_artifacts():
     """Whole-directory scan for Linux forensic artifacts (shell history,
-    /etc/passwd, cron jobs, auth.log, and - only if explicitly requested -
-    the Experimental wtmp/btmp login-record parser) - same shape as the
+    /etc/passwd, cron jobs, systemd units, SSH keys, auth.log, the systemd
+    journal and login records) - same shape as the
     other whole-directory scanners above (core/linux_artifacts.py)."""
     req = request.get_json() or {}
     target_dir = safe_path(req.get('path'))
@@ -2344,34 +2357,28 @@ def parse_linux_artifacts():
         case_folder = None
 
     requested_types = req.get('types') or LINUX_ARTIFACT_DEFAULT_TYPES
-    requested_types = [t for t in requested_types if t in LINUX_ARTIFACT_DISCOVERERS]
+    requested_types = [t for t in requested_types if t in LINUX_ARTIFACT_IMAGE_MATCHERS]
 
+    candidates, gaps = find_linux_artifact_files(target_dir, requested_types)
     counts = {}
     files_parsed = 0
-    candidates_found_total = 0
-    truncated = False
-    for artifact_key in requested_types:
-        find_fn, parse_fn = LINUX_ARTIFACT_DISCOVERERS[artifact_key]
-        candidate_paths, this_truncated = find_fn(target_dir)
-        truncated = truncated or this_truncated
-        candidates_found_total += len(candidate_paths)
-        for path in candidate_paths:
-            records = parse_fn(path)
-            if not records:
-                continue
-            files_parsed += 1
-            for r in records:
-                counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
-            if case_folder:
-                _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": path}, records)
+    for artifact_key, path in candidates:
+        records = parse_linux_artifact(artifact_key, path)
+        if not records:
+            continue
+        files_parsed += 1
+        for r in records:
+            counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
+        if case_folder:
+            _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": path}, records)
 
     log_chain_of_custody("linux_artifacts_parsed", {
-        "directory": target_dir, "types": requested_types, "candidates_found": candidates_found_total,
-        "files_parsed": files_parsed, "counts": counts, "truncated": truncated,
+        "directory": target_dir, "types": requested_types, "candidates_found": len(candidates),
+        "files_parsed": files_parsed, "counts": counts, "truncated": bool(gaps), "search_gaps": gaps,
     })
     return jsonify({
-        "success": True, "candidates_found": candidates_found_total, "files_parsed": files_parsed,
-        "counts": counts, "truncated": truncated, "indexed": bool(case_folder),
+        "success": True, "candidates_found": len(candidates), "files_parsed": files_parsed,
+        "counts": counts, "truncated": bool(gaps), "search_gaps": gaps, "indexed": bool(case_folder),
     })
 
 @file_explorer_bp.route('/api/files/parse_mobile_artifacts', methods=['POST'])
@@ -3680,7 +3687,7 @@ def _find_whatsapp_crypt_file(root_dir):
     context-menu action, capped the same way find_whatsapp_databases()
     already is (40,000 files) so a huge pull folder can't hang this step."""
     walked = 0
-    for root, _dirs, files in os.walk(root_dir):
+    for root, _dirs, files in walk_evidence(root_dir):
         for fname in files:
             walked += 1
             if walked > 40_000:
@@ -3703,7 +3710,7 @@ def _find_whatsapp_key_file(root_dir):
         return None
     walked = 0
     found = []
-    for root, _dirs, files in os.walk(root_dir):
+    for root, _dirs, files in walk_evidence(root_dir):
         for fname in files:
             walked += 1
             if walked > 40_000:

@@ -33,6 +33,8 @@ import datetime
 
 from Registry import Registry
 
+from core.evidence_walk import walk_evidence
+
 REGISTRY_HIVE_FILENAMES = {'NTUSER.DAT', 'SYSTEM', 'SOFTWARE', 'AMCACHE.HVE', 'USRCLASS.DAT'}
 _REGISTRY_HIVE_FILENAMES_UPPER = {n.upper() for n in REGISTRY_HIVE_FILENAMES}
 
@@ -54,7 +56,7 @@ def find_registry_hive_files(root_dir):
     under root_dir. Returns (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

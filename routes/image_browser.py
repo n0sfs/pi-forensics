@@ -15,6 +15,7 @@ with this block in the original app.py.
 Part of the app.py -> core/ + routes/ split. See the dated CLAUDE.md
 entry for this refactor.
 """
+import contextlib
 import os
 import io
 import re
@@ -96,7 +97,10 @@ from core.powershell_history_utils import (
 )
 from core.firewall_log_utils import FIREWALL_LOG_FILENAMES, FIREWALL_LOG_SCAN_MAX_CANDIDATES, parse_firewall_log_file
 from core.macos_launchd_utils import (
-    LAUNCHD_PLIST_EXTENSION, LAUNCHD_PARENT_DIR_NAMES, LAUNCHD_SCAN_MAX_CANDIDATES, parse_launchd_plist_file,
+    LAUNCHD_SCAN_MAX_CANDIDATES, is_macos_artifact_candidate, parse_macos_artifact_file,
+)
+from core.scheduled_tasks_utils import (
+    SCHEDULED_TASKS_MAX_CANDIDATES, is_scheduled_task_candidate, parse_scheduled_task_file,
 )
 from core.jumplist_utils import (
     JUMPLIST_AUTOMATIC_EXTENSION, JUMPLIST_CUSTOM_EXTENSION, JUMPLIST_SCAN_MAX_CANDIDATES, parse_jumplist_file,
@@ -107,12 +111,14 @@ from core.usnjrnl_utils import parse_usnjrnl_stream
 from core.email_utils import parse_email_file
 from core.fuzzy_hash_utils import compute_tlsh_hash
 from core.vshadow_utils import list_shadow_copies, materialize_shadow_copy
-from core.linux_artifacts import LINUX_ARTIFACT_IMAGE_MATCHERS, LINUX_ARTIFACT_DEFAULT_TYPES
+from core.linux_artifacts import (
+    LINUX_ARTIFACT_IMAGE_MATCHERS, LINUX_ARTIFACT_DEFAULT_TYPES, LinuxArtifactSelector, parse_linux_artifact,
+)
 from core.android_artifacts import (
     ANDROID_ARTIFACT_DB_FILENAMES, ANDROID_SCAN_MAX_CANDIDATES, parse_android_artifact_file,
 )
 
-LINUX_ARTIFACT_IMAGE_MAX_CANDIDATES = 100  # combined across whichever types are requested per run
+LINUX_ARTIFACT_IMAGE_MAX_CANDIDATES = 3_000  # all types together; each type also has its own cap
 from core.lnk_utils import parse_lnk_file
 from core.android_backup_utils import (
     extract_parsed_artifact_records_from_backup, AndroidBackupError, AndroidBackupPasswordError,
@@ -1926,7 +1932,7 @@ def image_parse_browser_artifacts():
             continue
         walk_stats = {}
         for entry, path in _tsk_walk(fs, stats=walk_stats):
-            if entry['is_dir'] or entry['deleted'] or entry['is_virtual']:
+            if entry['is_dir'] or entry['deleted'] or entry['is_virtual'] or entry.get('is_special'):
                 continue  # deleted-file data may already be partially overwritten - same exclusion every other in-image analysis tool in this app already applies
             if time.time() - start_time > IMAGE_BROWSER_ARTIFACT_MAX_WALKED_SECONDS:
                 coverage.note(f"the search stopped at its {IMAGE_BROWSER_ARTIFACT_MAX_WALKED_SECONDS}-second time "
@@ -1949,18 +1955,11 @@ def image_parse_browser_artifacts():
     counts = {}
     files_parsed = 0
     for fs, fsinfo, entry, path in candidates:
-        tmp_path = None
         try:
-            tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
-            records = parse_browser_profile_file(tmp_path, entry['name'], url_list_sets=url_list_sets)
+            with _extracted_candidate(fs, entry, path) as tmp_path:
+                records = parse_browser_profile_file(tmp_path, entry['name'], url_list_sets=url_list_sets)
         except Exception:
             records = []
-        finally:
-            if tmp_path:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
         if not records:
             continue
         files_parsed += 1
@@ -2013,7 +2012,7 @@ def _image_scan_candidate_files(image_path, matcher, max_candidates):
             continue
         walk_stats = {}
         for entry, path in _tsk_walk(fs, stats=walk_stats):
-            if entry['is_dir'] or entry['deleted'] or entry['is_virtual']:
+            if entry['is_dir'] or entry['deleted'] or entry['is_virtual'] or entry.get('is_special'):
                 continue
             if time.time() - start_time > IMAGE_REGISTRY_EVTX_MAX_WALKED_SECONDS:
                 coverage.note(f"the search stopped at its {IMAGE_REGISTRY_EVTX_MAX_WALKED_SECONDS}-second time "
@@ -2119,18 +2118,11 @@ def image_parse_android_artifacts():
     counts = {}
     files_parsed = 0
     for fs, fsinfo, entry, path in candidates:
-        tmp_path = None
         try:
-            tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
-            records = parse_android_artifact_file(tmp_path, entry['name'])
+            with _extracted_candidate(fs, entry, path) as tmp_path:
+                records = parse_android_artifact_file(tmp_path, entry['name'])
         except Exception:
             records = []
-        finally:
-            if tmp_path:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
         if not records:
             continue
         files_parsed += 1
@@ -3277,74 +3269,41 @@ def image_parse_firewall_log():
         "counts": counts, "truncated": truncated, **coverage, "indexed": bool(case_folder),
     })
 
+def _image_artifact_scan_response(matcher_fn, parse_fn, max_candidates, coc_action):
+    """The whole request for a one-parser in-image scan: validate, scan with
+    the same loop Auto Analyze uses, answer."""
+    req = request.get_json() or {}
+    image_path = _resolve_browsable_source(req.get('image_path'))
+    if not image_path:
+        return jsonify({"success": False, "error": "Image file not found or outside the permitted evidence directory."}), 400
+    case_folder = safe_path(req.get('case_folder')) if req.get('case_folder') else None
+    if case_folder and not case_consolidated_path(case_folder):
+        case_folder = None
+    result = _auto_analyze_run_generic_artifact_scan(
+        image_path, case_folder, matcher_fn, parse_fn, max_candidates, coc_action, pass_evidence_path=True)
+    if not result["success"]:
+        return jsonify(result), 500
+    return jsonify({**result, "indexed": bool(case_folder)})
+
 @image_browser_bp.route('/api/image/parse_macos_launchd', methods=['POST'])
 @requires_auth
 @requires_permission('file_explorer')
 @refuses_closed_case_work('case_folder')
 def image_parse_macos_launchd():
-    """In-image counterpart to parse_macos_launchd() (routes/file_explorer.py).
-    Only ever finds anything against an HFS+-formatted image - this app's
-    pytsk3 pipeline cannot currently open an APFS container at all (a real,
-    disclosed gap, see core/macos_launchd_utils.py's own docstring), which
-    covers virtually every Mac sold since ~2017-2018. Included anyway since
-    it's free once the underlying image IS browsable (an older Intel Mac,
-    a Time Machine/backup volume) and correctly, gracefully finds zero
-    candidates rather than erroring against an image whose filesystem this
-    app can't read at all."""
-    req = request.get_json() or {}
-    image_path = _resolve_browsable_source(req.get('image_path'))
-    if not image_path:
-        return jsonify({"success": False, "error": "Image file not found or outside the permitted evidence directory."}), 400
+    """In-image counterpart to parse_macos_launchd() (routes/file_explorer.py)."""
+    return _image_artifact_scan_response(
+        lambda name, path: is_macos_artifact_candidate(name, path.rsplit('/', 1)[0]),
+        parse_macos_artifact_file, LAUNCHD_SCAN_MAX_CANDIDATES, "macos_launchd_parsed_image")
 
-    case_folder = safe_path(req.get('case_folder')) if req.get('case_folder') else None
-    if case_folder and not case_consolidated_path(case_folder):
-        case_folder = None
-
-    def _is_launchd_candidate(name, path):
-        if not name.lower().endswith(LAUNCHD_PLIST_EXTENSION):
-            return False
-        parts = path.split('/')
-        return len(parts) >= 2 and parts[-2].lower() in LAUNCHD_PARENT_DIR_NAMES
-
-    candidates, truncated, coverage = _image_scan_candidate_files(
-        image_path, _is_launchd_candidate, LAUNCHD_SCAN_MAX_CANDIDATES)
-    if candidates is None:
-        return jsonify({"success": False, "error": "No recognized filesystem found in this image."}), 500
-
-    counts = {}
-    files_parsed = 0
-    for fs, fsinfo, entry, path in candidates:
-        tmp_path = None
-        try:
-            tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']), suffix='.plist')
-            records = parse_launchd_plist_file(tmp_path, entry['name'])
-        except Exception:
-            records = []
-        finally:
-            if tmp_path:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-        if not records:
-            continue
-        files_parsed += 1
-        for r in records:
-            counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
-        if case_folder:
-            _record_parsed_artifacts(case_folder, {
-                "source_type": "image", "image_path": image_path, "fs_offset": fsinfo['offset'],
-                "inode": entry['inode'], "path": path,
-            }, records)
-
-    log_chain_of_custody("macos_launchd_parsed_image", {
-        "image_path": image_path, "candidates_found": len(candidates),
-        "files_parsed": files_parsed, "counts": counts, "truncated": truncated, **coverage,
-    })
-    return jsonify({
-        "success": True, "candidates_found": len(candidates), "files_parsed": files_parsed,
-        "counts": counts, "truncated": truncated, **coverage, "indexed": bool(case_folder),
-    })
+@image_browser_bp.route('/api/image/parse_scheduled_tasks', methods=['POST'])
+@requires_auth
+@requires_permission('file_explorer')
+@refuses_closed_case_work('case_folder')
+def image_parse_scheduled_tasks():
+    """In-image counterpart to parse_scheduled_tasks() (routes/file_explorer.py)."""
+    return _image_artifact_scan_response(
+        is_scheduled_task_candidate, parse_scheduled_task_file, SCHEDULED_TASKS_MAX_CANDIDATES,
+        "scheduled_tasks_parsed_image")
 
 @image_browser_bp.route('/api/image/parse_recyclebin', methods=['POST'])
 @requires_auth
@@ -3639,17 +3598,60 @@ def image_parse_email():
         "counts": counts, "truncated": truncated, **coverage, "indexed": bool(case_folder),
     })
 
+def _run_linux_artifacts_scan(image_path, case_folder, types, source_ip=None, user=None):
+    """The in-image Linux artifact scan, shared by its route and by Auto
+    Analyze (which passes source_ip/user, having no request context)."""
+    selector = LinuxArtifactSelector(types)
+    picked_types = []
+
+    def _matcher(name, path):
+        key = selector.pick(name, path)
+        if key:
+            picked_types.append(key)
+        return bool(key)
+
+    candidates, truncated, coverage = _image_scan_candidate_files(
+        image_path, _matcher, LINUX_ARTIFACT_IMAGE_MAX_CANDIDATES)
+    if candidates is None:
+        return {"success": False, "error": "No recognized filesystem found in this image."}
+    coverage["search_gaps"] = list(coverage.get("search_gaps") or []) + selector.gaps()
+    truncated = truncated or bool(selector.capped)
+
+    counts = {}
+    files_parsed = 0
+    # The matcher accepts candidates in the order they are returned.
+    for artifact_key, (fs, fsinfo, entry, path) in zip(picked_types, candidates):
+        try:
+            with _extracted_candidate(fs, entry, path) as tmp_path:
+                records = parse_linux_artifact(artifact_key, tmp_path, entry['name'], evidence_path=path)
+        except Exception:
+            records = []
+        if not records:
+            continue
+        files_parsed += 1
+        for r in records:
+            counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
+        if case_folder:
+            _record_parsed_artifacts(case_folder, {
+                "source_type": "image", "image_path": image_path, "fs_offset": fsinfo['offset'],
+                "inode": entry['inode'], "path": path,
+            }, records)
+
+    log_chain_of_custody("linux_artifacts_parsed_image", {
+        "image_path": image_path, "types": types, "candidates_found": len(candidates),
+        "files_parsed": files_parsed, "counts": counts, "truncated": truncated, **coverage,
+    }, source_ip=source_ip, user=user)
+    return {"success": True, "candidates_found": len(candidates), "files_parsed": files_parsed,
+            "counts": counts, "truncated": truncated, **coverage}
+
+
 @image_browser_bp.route('/api/image/parse_linux_artifacts', methods=['POST'])
 @requires_auth
 @requires_permission('file_explorer')
 @refuses_closed_case_work('case_folder')
 def image_parse_linux_artifacts():
     """In-image counterpart to parse_linux_artifacts() (routes/
-    file_explorer.py). Loops once per requested artifact type (mirroring
-    the real-fs route's own per-type find_fn() loop) rather than one
-    combined walk with post-hoc type dispatch - each type gets its own
-    _image_scan_candidate_files() call with that type's own specific
-    matcher, keeping "which type did this candidate match" unambiguous."""
+    file_explorer.py)."""
     req = request.get_json() or {}
     image_path = _resolve_browsable_source(req.get('image_path'))
     if not image_path:
@@ -3662,57 +3664,10 @@ def image_parse_linux_artifacts():
     requested_types = req.get('types') or LINUX_ARTIFACT_DEFAULT_TYPES
     requested_types = [t for t in requested_types if t in LINUX_ARTIFACT_IMAGE_MATCHERS]
 
-    counts = {}
-    files_parsed = 0
-    candidates_found_total = 0
-    truncated = False
-    coverage = {"search_gaps": [], "partitions_skipped": []}
-    filesystem_found = False
-    for artifact_key in requested_types:
-        matcher_fn, parse_fn = LINUX_ARTIFACT_IMAGE_MATCHERS[artifact_key]
-        candidates, this_truncated, this_coverage = _image_scan_candidate_files(
-            image_path, matcher_fn, LINUX_ARTIFACT_IMAGE_MAX_CANDIDATES)
-        if candidates is None:
-            continue  # no recognized filesystem - handled once, below, after the loop
-        filesystem_found = True
-        truncated = truncated or this_truncated
-        _merge_search_coverage(coverage, this_coverage)
-        candidates_found_total += len(candidates)
-        for fs, fsinfo, entry, path in candidates:
-            tmp_path = None
-            try:
-                tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
-                records = parse_fn(tmp_path, entry['name'])
-            except Exception:
-                records = []
-            finally:
-                if tmp_path:
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-            if not records:
-                continue
-            files_parsed += 1
-            for r in records:
-                counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
-            if case_folder:
-                _record_parsed_artifacts(case_folder, {
-                    "source_type": "image", "image_path": image_path, "fs_offset": fsinfo['offset'],
-                    "inode": entry['inode'], "path": path,
-                }, records)
-
-    if not filesystem_found:
-        return jsonify({"success": False, "error": "No recognized filesystem found in this image."}), 500
-
-    log_chain_of_custody("linux_artifacts_parsed_image", {
-        "image_path": image_path, "types": requested_types, "candidates_found": candidates_found_total,
-        "files_parsed": files_parsed, "counts": counts, "truncated": truncated, **coverage,
-    })
-    return jsonify({
-        "success": True, "candidates_found": candidates_found_total, "files_parsed": files_parsed,
-        "counts": counts, "truncated": truncated, **coverage, "indexed": bool(case_folder),
-    })
+    result = _run_linux_artifacts_scan(image_path, case_folder, requested_types)
+    if not result["success"]:
+        return jsonify(result), 500
+    return jsonify({**result, "indexed": bool(case_folder)})
 
 @image_browser_bp.route('/api/image/parse_lnk', methods=['POST'])
 @requires_auth
@@ -4303,13 +4258,21 @@ def _tsk_extract_to_temp(fs, inode_num, suffix=''):
     strings (like exiftool for geolocation) need a real file path on disk,
     not raw bytes. Caller must remove the returned path when done. A read
     that fails - including a short one (TskShortRead) - removes the temp
-    file before raising: no caller ever saw its path to remove it."""
+    file before raising: no caller ever saw its path to remove it.
+
+    The temp file gets the evidence file's own modified time. Several parsers
+    (cron, /etc/passwd, launchd, ...) date their records by it, and without
+    this they were dated to the moment of the scan. 0 when the image holds no
+    time, which those parsers read as unknown."""
     tsk_file = fs.open_meta(inode=inode_num)
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     os.close(tmp_fd)
     try:
         with open(tmp_path, 'wb') as out:
             _tsk_stream_file(tsk_file, out.write)
+        meta = tsk_file.info.meta
+        mtime = max(0, (getattr(meta, 'mtime', None) or 0) if meta else 0)
+        os.utime(tmp_path, (mtime, mtime))
     except BaseException:
         try:
             os.remove(tmp_path)
@@ -4317,6 +4280,46 @@ def _tsk_extract_to_temp(fs, inode_num, suffix=''):
             pass
         raise
     return tmp_path
+
+def _tsk_add_sqlite_wal(fs, path, tmp_path):
+    """If the file just extracted from `path` is a SQLite database with a
+    write-ahead log beside it, extracts that too, as <tmp_path>-wal where the
+    parsers look for it. A phone or PC that lost power has its newest rows
+    only there. The -shm index is left out: SQLite rebuilds it from the log,
+    and the one on disk may not match."""
+    with open(tmp_path, 'rb') as f:
+        if f.read(16) != b'SQLite format 3\x00':
+            return
+    *folders, name = [p for p in path.split('/') if p]
+    entries = _tsk_list_dir(fs, None)
+    for folder in folders:
+        inode = next((e['inode'] for e in entries if e['name'] == folder and e['is_dir'] and not e['deleted']), None)
+        if inode is None:
+            return
+        entries = _tsk_list_dir(fs, _tsk_parse_inode(inode))
+    wal = next((e for e in entries if e['name'] == name + '-wal' and not e['deleted'] and not e['is_dir']), None)
+    if wal and wal['size']:
+        wal_tmp = _tsk_extract_to_temp(fs, _tsk_parse_inode(wal['inode']))
+        os.replace(wal_tmp, tmp_path + '-wal')
+
+
+@contextlib.contextmanager
+def _extracted_candidate(fs, entry, path):
+    """An in-image scan candidate as a real file for a parser to open, removed
+    afterwards together with its write-ahead log."""
+    tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
+    try:
+        try:
+            _tsk_add_sqlite_wal(fs, path, tmp_path)
+        except Exception as e:
+            print(f"Warning: {path} is read without its write-ahead log, which could not be extracted: {e}")
+        yield tmp_path
+    finally:
+        for leftover in (tmp_path, tmp_path + '-wal'):
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
 
 @image_browser_bp.route('/api/image/binwalk', methods=['POST'])
 @requires_auth
@@ -4952,7 +4955,7 @@ AUTO_ANALYZE_STEP_LABELS = {
     "recyclebin": "Recycle Bin",
     "browser_artifacts": "Browser Artifacts (Chrome/Firefox/Safari)",
     "jumplists": "Jump Lists (Automatic + Custom Destinations)",
-    "linux_artifacts": "Linux Artifacts (shell history/passwd/cron/auth log)",
+    "linux_artifacts": "Linux Artifacts (logins, shell history, cron, systemd, SSH keys, accounts)",
     "recover_deleted": "Recover Deleted Files (Filesystem-Aware)",
     "android_artifacts": "Android SMS/Contacts/Call Log (rooted physical images only)",
     "srum": "SRUM (Application/Network Usage History)",
@@ -4961,6 +4964,7 @@ AUTO_ANALYZE_STEP_LABELS = {
     "winsearch": "Windows Search Index (Windows.edb)",
     "webcache": "Legacy IE/Edge WebCache (WebCacheV01/V24.dat)",
     "bits": "BITS Job Queue (qmgr.db)",
+    "scheduled_tasks": "Scheduled Tasks",
     "rdp_bitmap_cache": "RDP Bitmap Cache (metadata only, off by default)",
     "yara_sweep": "YARA Rule Sweep (Whole Image)",
     "keyword_scan": "Structured-Data Keyword Scan (emails/URLs/IPs/card numbers/phone numbers)",
@@ -4978,7 +4982,8 @@ AUTO_ANALYZE_STEP_LABELS = {
 # all - it always runs the 5 built-in TRIAGE_PATTERNS categories (never a
 # station's own custom keyword lists, which stay opt-in-only via a manual
 # Triage Scan - see _run_keyword_scan_body()'s own comment for why).
-AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS = ["hash_manifest", "registry", "evtx", "prefetch", "recyclebin", "browser_artifacts", "jumplists", "yara_sweep", "keyword_scan"]
+AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS = ["hash_manifest", "registry", "evtx", "prefetch", "recyclebin", "browser_artifacts", "jumplists",
+                                       "scheduled_tasks", "yara_sweep", "keyword_scan"]
 AUTO_ANALYZE_LINUX_DEFAULT_STEPS = ["hash_manifest", "linux_artifacts", "yara_sweep", "keyword_scan"]
 # Opt-in, either profile - recover_deleted for cost/risk reasons (a bulk
 # write action, not just read-only parsing); android_artifacts because it's
@@ -5002,7 +5007,7 @@ AUTO_ANALYZE_ALL_VALID_STEPS = set(AUTO_ANALYZE_STEP_LABELS.keys())
 
 
 def _auto_analyze_run_generic_artifact_scan(image_path, case_folder, matcher_fn, parse_fn, max_candidates, coc_action,
-                                             source_ip=None, user=None):
+                                             source_ip=None, user=None, pass_evidence_path=False):
     """Shared whole-image discovery+extract+parse+record loop - the exact
     same shape every existing image_parse_X() route in this file already
     has (_image_scan_candidate_files + extract-to-temp + parse + tally +
@@ -5027,21 +5032,17 @@ def _auto_analyze_run_generic_artifact_scan(image_path, case_folder, matcher_fn,
     counts = {}
     files_parsed = 0
     for fs, fsinfo, entry, path in candidates:
-        tmp_path = None
         try:
-            tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
-            try:
-                records = parse_fn(tmp_path, entry['name'])
-            except TypeError:
-                records = parse_fn(tmp_path)  # a couple of the older parsers take no filename arg at all
+            with _extracted_candidate(fs, entry, path) as tmp_path:
+                if pass_evidence_path:
+                    records = parse_fn(tmp_path, entry['name'], evidence_path=path)
+                else:
+                    try:
+                        records = parse_fn(tmp_path, entry['name'])
+                    except TypeError:
+                        records = parse_fn(tmp_path)  # a couple of the older parsers take no filename arg at all
         except Exception:
             records = []
-        finally:
-            if tmp_path:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
         if not records:
             continue
         files_parsed += 1
@@ -5110,6 +5111,13 @@ def _auto_analyze_step_bits(image_path, case_folder, source_ip=None, user=None):
         source_ip=source_ip, user=user)
 
 
+def _auto_analyze_step_scheduled_tasks(image_path, case_folder, source_ip=None, user=None):
+    return _auto_analyze_run_generic_artifact_scan(
+        image_path, case_folder, is_scheduled_task_candidate, parse_scheduled_task_file,
+        SCHEDULED_TASKS_MAX_CANDIDATES, "scheduled_tasks_parsed_image",
+        source_ip=source_ip, user=user, pass_evidence_path=True)
+
+
 def _auto_analyze_step_rdp_bitmap_cache(image_path, case_folder, source_ip=None, user=None):
     return _auto_analyze_run_generic_artifact_scan(
         image_path, case_folder, _is_rdp_bitmap_cache_candidate,
@@ -5166,58 +5174,8 @@ def _auto_analyze_step_browser_artifacts(image_path, case_folder, source_ip=None
 
 
 def _auto_analyze_step_linux_artifacts(image_path, case_folder, source_ip=None, user=None):
-    """Unlike the 5 Windows-artifact steps above (5 separate parser types,
-    5 separate scan passes), core.linux_artifacts's own LINUX_ARTIFACT_
-    DEFAULT_TYPES already bundles shell history/passwd/cron/auth log into
-    one logical unit (matching /api/image/parse_linux_artifacts' own
-    default behavior) - one combined result dict covering all 4, not 4
-    separate calls."""
-    counts = {}
-    files_parsed = 0
-    candidates_found_total = 0
-    truncated = False
-    coverage = {"search_gaps": [], "partitions_skipped": []}
-    filesystem_found = False
-    for artifact_key in LINUX_ARTIFACT_DEFAULT_TYPES:
-        matcher_fn, parse_fn = LINUX_ARTIFACT_IMAGE_MATCHERS[artifact_key]
-        candidates, this_truncated, this_coverage = _image_scan_candidate_files(image_path, matcher_fn, LINUX_ARTIFACT_IMAGE_MAX_CANDIDATES)
-        if candidates is None:
-            continue
-        filesystem_found = True
-        truncated = truncated or this_truncated
-        _merge_search_coverage(coverage, this_coverage)
-        candidates_found_total += len(candidates)
-        for fs, fsinfo, entry, path in candidates:
-            tmp_path = None
-            try:
-                tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
-                records = parse_fn(tmp_path, entry['name'])
-            except Exception:
-                records = []
-            finally:
-                if tmp_path:
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-            if not records:
-                continue
-            files_parsed += 1
-            for r in records:
-                counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
-            if case_folder:
-                _record_parsed_artifacts(case_folder, {
-                    "source_type": "image", "image_path": image_path, "fs_offset": fsinfo['offset'],
-                    "inode": entry['inode'], "path": path,
-                }, records)
-    if not filesystem_found:
-        return {"success": False, "error": "No recognized filesystem found in this image."}
-    log_chain_of_custody("linux_artifacts_parsed_image", {
-        "image_path": image_path, "types": LINUX_ARTIFACT_DEFAULT_TYPES, "candidates_found": candidates_found_total,
-        "files_parsed": files_parsed, "counts": counts, "truncated": truncated, **coverage,
-    }, source_ip=source_ip, user=user)
-    return {"success": True, "candidates_found": candidates_found_total, "files_parsed": files_parsed,
-            "counts": counts, "truncated": truncated, **coverage}
+    return _run_linux_artifacts_scan(image_path, case_folder, LINUX_ARTIFACT_DEFAULT_TYPES,
+                                     source_ip=source_ip, user=user)
 
 
 def _auto_analyze_step_hash_manifest(image_path, case_folder, source_ip=None, user=None):
@@ -5319,6 +5277,7 @@ _AUTO_ANALYZE_STEP_FUNCTIONS = {
     "winsearch": _auto_analyze_step_winsearch,
     "webcache": _auto_analyze_step_webcache,
     "bits": _auto_analyze_step_bits,
+    "scheduled_tasks": _auto_analyze_step_scheduled_tasks,
     "rdp_bitmap_cache": _auto_analyze_step_rdp_bitmap_cache,
     "yara_sweep": _auto_analyze_step_yara_sweep,
     "keyword_scan": _auto_analyze_step_keyword_scan,

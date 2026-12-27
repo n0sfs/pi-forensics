@@ -49,6 +49,8 @@ Grounded via real research (2026-09-01) before any code was written:
 import datetime
 import os
 
+from core.evidence_walk import walk_evidence
+
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
@@ -65,7 +67,7 @@ def find_firewall_log_files(root_dir):
     lower_names = {n.lower() for n in FIREWALL_LOG_FILENAMES}
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

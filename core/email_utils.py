@@ -31,6 +31,8 @@ import email.policy
 import mailbox
 from datetime import datetime, timezone
 
+from core.evidence_walk import walk_evidence
+
 EMAIL_SCAN_MAX_CANDIDATES = 500
 EMAIL_MBOX_MAX_MESSAGES_PER_FILE = 5_000
 EMAIL_PST_MAX_MESSAGES = 10_000
@@ -55,7 +57,7 @@ def find_email_files(root_dir):
     walked = 0
     max_walked = 40_000
     all_ext = _EML_EXTENSIONS + _MBOX_EXTENSIONS + _PST_EXTENSIONS
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

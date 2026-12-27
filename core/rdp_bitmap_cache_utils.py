@@ -71,6 +71,8 @@ import os
 import re
 import struct
 
+from core.evidence_walk import walk_evidence
+
 RDP_BITMAP_CACHE_SCAN_MAX_CANDIDATES = 20
 RDP_BITMAP_CACHE_SCAN_MAX_WALKED = 20_000
 RDP_BITMAP_CACHE_MAX_TILES_PER_FILE = 20_000
@@ -100,7 +102,7 @@ def find_rdp_bitmap_cache_files(root_dir):
     Returns (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         if RDP_BITMAP_CACHE_PARENT_DIR_HINT not in root.lower():
             continue

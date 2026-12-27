@@ -1059,3 +1059,23 @@ def test_open_sqlite_readonly_missing_source_file_raises_same_as_before_the_fix(
     missing_path = str(tmp_path / "History")
     with pytest.raises(sqlite3.OperationalError):
         ba._open_sqlite_readonly(missing_path)
+
+
+def test_one_badly_encoded_row_does_not_drop_the_rest(tmp_path):
+    """sqlite3 raises on text that isn't valid UTF-8, and the parsers read an
+    error as the end of the data, so every row after it was lost."""
+    import sqlite3
+    import core.browser_artifacts as ba
+    p = tmp_path / "places.sqlite"
+    conn = sqlite3.connect(p)
+    conn.executescript(
+        "CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);"
+        "CREATE TABLE moz_historyvisits(id INTEGER PRIMARY KEY, place_id INTEGER, visit_date INTEGER);")
+    for i in range(3):
+        title = "CAST(x'62ff64' AS TEXT)" if i == 1 else f"'t{i}'"
+        conn.execute(f"INSERT INTO moz_places VALUES ({i + 1},'https://e{i}.example/',{title},1,170000000000000{i})")
+        conn.execute(f"INSERT INTO moz_historyvisits VALUES ({i + 1},{i + 1},170000000000000{i})")
+    conn.commit()
+    conn.close()
+    titles = {r["title"] for r in ba.parse_browser_profile_file(str(p), "places.sqlite") if r["artifact_type"] == "firefox_history"}
+    assert titles == {"t0", "b\ufffdd", "t2"}

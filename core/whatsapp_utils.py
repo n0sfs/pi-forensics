@@ -92,6 +92,7 @@ import subprocess
 
 from core.config import MVT_BIN_DIR
 from core.browser_artifacts import _open_sqlite_readonly
+from core.evidence_walk import walk_evidence
 
 WHATSAPP_KEY_PULL_TIMEOUT_SECONDS = 20
 WHATSAPP_KEY_MAX_BYTES = 4096  # a real key file is a few hundred bytes at
@@ -149,7 +150,7 @@ def find_whatsapp_databases(root_dir):
     several case-folder test artifacts)."""
     msgstore_paths, wa_db_paths = [], []
     walked = 0
-    for root, _dirs, files in os.walk(root_dir):
+    for root, _dirs, files in walk_evidence(root_dir):
         for fname in files:
             walked += 1
             if walked > 40_000:
@@ -183,7 +184,7 @@ def _open_msgstore_with_optional_wa_db(msgstore_path):
         try:
             conn.execute(f"ATTACH DATABASE 'file:{wa_candidate}?mode=ro&immutable=1' AS wadb")
             wa_attached = True
-        except sqlite3.Error:
+        except (sqlite3.Error, UnicodeDecodeError):
             pass
     return conn, wa_attached, cleanup
 
@@ -198,7 +199,7 @@ def parse_whatsapp_messages(msgstore_path):
     records = []
     try:
         conn, wa_attached, _sqlite_cleanup = _open_msgstore_with_optional_wa_db(msgstore_path)
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         return records
     try:
         # A real bug caught live (2026-09-04, deployed-station verification):
@@ -239,7 +240,7 @@ def parse_whatsapp_messages(msgstore_path):
             ORDER BY message.timestamp DESC
             LIMIT ?
         ''', (WHATSAPP_MSG_MAX_ROWS,)).fetchall()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         conn.close()
         _sqlite_cleanup()
         return records
@@ -280,7 +281,7 @@ def parse_whatsapp_call_log(msgstore_path):
     records = []
     try:
         conn, wa_attached, _sqlite_cleanup = _open_msgstore_with_optional_wa_db(msgstore_path)
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         return records
     try:
         caller_name_expr = "wadb.wa_contacts.wa_name" if wa_attached else "NULL"
@@ -298,7 +299,7 @@ def parse_whatsapp_call_log(msgstore_path):
             ORDER BY call_log.timestamp DESC
             LIMIT ?
         ''', (WHATSAPP_CALL_LOG_MAX_ROWS,)).fetchall()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         conn.close()
         _sqlite_cleanup()
         return records
@@ -341,7 +342,7 @@ def parse_whatsapp_contacts(wa_db_path):
     records = []
     try:
         conn, _sqlite_cleanup = _open_sqlite_readonly(wa_db_path)
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         return records
     try:
         rows = conn.execute('''
@@ -358,7 +359,7 @@ def parse_whatsapp_contacts(wa_db_path):
             FROM wa_contacts
             LIMIT ?
         ''', (WHATSAPP_CONTACTS_MAX_ROWS,)).fetchall()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         conn.close()
         _sqlite_cleanup()
         return records

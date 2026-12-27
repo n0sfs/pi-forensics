@@ -56,6 +56,8 @@ import os
 import re
 from datetime import datetime, timezone
 
+from core.evidence_walk import walk_evidence
+
 APPLE_MAX_RECORDS_PER_PRODUCT = 10_000
 
 _VCF_EXT = '.vcf'
@@ -166,7 +168,7 @@ def parse_vcard_file(path, artifact_type="apple_contact"):
 
 def find_apple_vcard_contacts(root):
     records = []
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, _dirs, files in walk_evidence(root):
         for fname in files:
             if fname.lower().endswith(_VCF_EXT):
                 records.extend(parse_vcard_file(os.path.join(dirpath, fname)))
@@ -214,7 +216,7 @@ def parse_icalendar_file(path, event_type="apple_calendar_event", reminder_type=
 
 def find_apple_icalendar_events(root):
     records = []
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, _dirs, files in walk_evidence(root):
         for fname in files:
             if fname.lower().endswith(_ICS_EXT):
                 records.extend(parse_icalendar_file(os.path.join(dirpath, fname)))
@@ -252,7 +254,7 @@ def parse_safari_bookmarks_html(path):
 
 def find_apple_safari_bookmarks(root):
     records = []
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, _dirs, files in walk_evidence(root):
         for fname in files:
             if 'bookmark' in fname.lower() and fname.lower().endswith(('.html', '.htm')):
                 records.extend(parse_safari_bookmarks_html(os.path.join(dirpath, fname)))
@@ -291,7 +293,7 @@ def find_apple_photos_metadata(root):
     (photos_dir_or_None, metadata_records)."""
     photos_dir = None
     records = []
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, _dirs, files in walk_evidence(root):
         for fname in files:
             lower = fname.lower()
             if lower.startswith('photo details') and lower.endswith('.csv'):

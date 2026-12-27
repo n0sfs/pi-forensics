@@ -66,6 +66,7 @@ import sqlite3
 import tempfile
 
 from core.registry_utils import filetime_to_unix
+from core.evidence_walk import walk_evidence
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
@@ -94,7 +95,7 @@ def find_windows_activity_files(root_dir):
     lower_names = {n.lower() for n in WINDOWS_ACTIVITY_FILENAMES}
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1
@@ -172,8 +173,9 @@ def _copy_with_sidecars_and_open(main_src, canonical_name):
                 pass
     try:
         conn = sqlite3.connect(tmp_main)
+        conn.text_factory = lambda raw: raw.decode('utf-8', errors='replace')
         return conn, tmp_dir
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return None, None
 
@@ -186,7 +188,7 @@ def _existing_columns(conn, table, candidates):
     could crash against a build missing one of them."""
     try:
         present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):
         return []
     return [c for c in candidates if c in present]
 
@@ -238,7 +240,7 @@ def parse_wpndatabase_file(path, filename=None):
             try:
                 for record_id, primary_id in conn.execute("SELECT RecordId, PrimaryId FROM NotificationHandler"):
                     handler_names[record_id] = primary_id
-            except sqlite3.Error:
+            except (sqlite3.Error, UnicodeDecodeError):
                 pass
 
         records = []
@@ -269,7 +271,7 @@ def parse_wpndatabase_file(path, filename=None):
                         "expiry_timestamp": filetime_to_unix(expiry_raw) if expiry_raw else None,
                     },
                 })
-        except sqlite3.Error:
+        except (sqlite3.Error, UnicodeDecodeError):
             pass
         return records
     finally:
@@ -398,7 +400,7 @@ def parse_activitiescache_file(path, filename=None):
                         "last_modified_timestamp": _activity_timestamp(row_dict.get('LastModifiedTime')),
                     },
                 })
-        except sqlite3.Error:
+        except (sqlite3.Error, UnicodeDecodeError):
             pass
         return records
     finally:

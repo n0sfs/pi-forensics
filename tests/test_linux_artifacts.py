@@ -9,10 +9,16 @@ needed. wtmp is the one binary format, built from the same verified
 No skip guard needed - this module is pure stdlib, no optional pip
 dependency.
 """
+import bz2
+import gzip
+import lzma
+import sqlite3
 import json
 import struct
 import time
 from unittest.mock import patch, MagicMock
+
+import pytest
 
 import core.linux_artifacts as la
 
@@ -183,7 +189,7 @@ def test_parse_cron_skips_comments_blank_and_env_assignments(tmp_path):
 
 # --- auth.log ---
 
-def test_find_auth_log_requires_log_parent_and_skips_compressed(tmp_path):
+def test_find_auth_log_requires_log_parent(tmp_path):
     logdir = tmp_path / "var" / "log"
     logdir.mkdir(parents=True)
     (logdir / "auth.log").write_text("x\n")
@@ -195,14 +201,10 @@ def test_find_auth_log_requires_log_parent_and_skips_compressed(tmp_path):
     (other / "auth.log").write_text("x\n")
     found, truncated = la.find_linux_auth_log_files(str(tmp_path))
     names = {p.split('/')[-1].split('\\')[-1] for p in found}
-    # both compressed and uncompressed are discovered (the compressed skip
-    # happens inside parse_linux_auth_log_file, not the discovery step) -
-    # find_* here should still surface auth.log/auth.log.1/auth.log.2.gz/secure,
-    # never the one outside a 'log' directory.
     assert names == {"auth.log", "auth.log.1", "auth.log.2.gz", "secure"}
 
 
-def test_parse_auth_log_skips_compressed_file_gracefully(tmp_path):
+def test_parse_auth_log_damaged_compressed_file_returns_nothing(tmp_path):
     p = tmp_path / "auth.log.1.gz"
     p.write_bytes(b"\x1f\x8b\x08\x00fake gzip bytes")
     assert la.parse_linux_auth_log_file(str(p)) == []
@@ -279,18 +281,20 @@ def test_build_utmp_record_matches_verified_400_byte_size():
     assert len(raw) == 400
 
 
-def test_parse_wtmp_extracts_real_login_and_skips_non_login_types(tmp_path):
+def test_parse_wtmp_extracts_boot_login_and_logout(tmp_path):
     p = tmp_path / "wtmp"
     data = b""
-    data += _build_utmp_record(2, 0, "~", "~", "reboot", "", 0, 1699999000, 0)  # BOOT_TIME - skipped
+    data += _build_utmp_record(2, 0, "~", "~", "reboot", "6.1.0-18", 0, 1699999000, 0)  # BOOT_TIME
     data += _build_utmp_record(7, 1234, "pts/0", "ts/0", "suspect", "10.0.0.5", 1, 1700000000, 0)  # real login
-    data += _build_utmp_record(8, 1234, "pts/0", "ts/0", "", "", 1, 1700003600, 0)  # DEAD_PROCESS - skipped
+    data += _build_utmp_record(8, 1234, "pts/0", "ts/0", "", "", 1, 1700003600, 0)  # DEAD_PROCESS: ends pts/0
     p.write_bytes(data)
-    records = la.parse_linux_wtmp_file(str(p))
-    assert len(records) == 1
-    assert "suspect" in records[0]["title"]
-    assert records[0]["extra"]["host"] == "10.0.0.5"
-    assert records[0]["timestamp"] == 1700000000.0
+    boot, login = la.parse_linux_wtmp_file(str(p))
+    assert (boot["title"], boot["value"], boot["timestamp"]) == ("System boot", "kernel 6.1.0-18", 1699999000.0)
+    assert login["title"] == "Login: suspect"
+    assert login["extra"]["host"] == "10.0.0.5"
+    assert login["timestamp"] == 1700000000.0
+    assert login["extra"]["logout_time"] == 1700003600.0
+    assert login["extra"]["session_seconds"] == 3600
 
 
 def test_parse_wtmp_rejects_wrong_size_file_without_guessing(tmp_path):
@@ -367,7 +371,7 @@ def test_parse_journald_extracts_curated_event_kinds_and_real_timestamp(tmp_path
     p = tmp_path / "system.journal"
     p.write_bytes(b"")
     entries = [
-        {"MESSAGE": "sshd[1234]: Accepted publickey for testuser from 10.0.2.15 port 21662 ssh2",
+        {"MESSAGE": "Accepted publickey for testuser from 10.0.2.15 port 21662 ssh2",
          "__REALTIME_TIMESTAMP": "1787708799712997", "_SYSTEMD_UNIT": "ssh.service",
          "_HOSTNAME": "testhost", "SYSLOG_IDENTIFIER": "sshd"},
         {"MESSAGE": "some unrelated kernel message with no curated pattern match",
@@ -392,11 +396,12 @@ def test_parse_journald_caps_matches_and_stops_at_the_limit(tmp_path, monkeypatc
     monkeypatch.setattr(la, "JOURNALD_MAX_MATCHES_PER_FILE", 2)
     p = tmp_path / "system.journal"
     p.write_bytes(b"")
-    entries = [{"MESSAGE": f"sudo: testuser : TTY=pts/0 ; PWD=/home ; USER=root ; COMMAND=/bin/ls{i}",
+    entries = [{"SYSLOG_IDENTIFIER": "sudo", "MESSAGE": f"testuser : TTY=pts/0 ; PWD=/home ; USER=root ; COMMAND=/bin/ls{i}",
                 "__REALTIME_TIMESTAMP": "1787708799712997"} for i in range(5)]
     with patch("core.linux_artifacts.subprocess.run", return_value=_mock_journalctl_result(entries)):
         records = la.parse_linux_journald_file(str(p))
-    assert len(records) == 2
+    assert len(records) == 3  # 2 events, then what the cap left out
+    assert records[-1]["title"] == "3 more sudo command event(s) not listed"
 
 
 def test_parse_journald_returns_empty_list_on_journalctl_nonzero_exit(tmp_path):
@@ -421,8 +426,202 @@ def test_parse_journald_skips_unparseable_json_lines_without_crashing(tmp_path):
     p.write_bytes(b"")
     res = MagicMock(returncode=0, stderr="")
     res.stdout = "not valid json\n" + json.dumps({
-        "MESSAGE": "sudo: admin : COMMAND=/usr/bin/whoami", "__REALTIME_TIMESTAMP": "1787708799712997"})
+        "SYSLOG_IDENTIFIER": "sudo", "MESSAGE": "admin : COMMAND=/usr/bin/whoami", "__REALTIME_TIMESTAMP": "1787708799712997"})
     with patch("core.linux_artifacts.subprocess.run", return_value=res):
         records = la.parse_linux_journald_file(str(p))
     assert len(records) == 1
     assert records[0]["extra"]["event_kind"] == "sudo_command"
+
+
+# --- 2026-12-27: gaps found against real files ---
+
+def test_journald_ssh_and_sudo_events_match_without_a_tag_in_message(tmp_path):
+    """journald keeps "sshd[123]" out of MESSAGE. The patterns required it, so
+    every SSH login and sudo command in a real journal was dropped."""
+    entries = [
+        {"SYSLOG_IDENTIFIER": "sshd-session", "_PID": "812", "MESSAGE": "Accepted password for bob from 203.0.113.7 port 22 ssh2"},
+        {"SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Failed password for invalid user admin from 203.0.113.7 port 22 ssh2"},
+        {"SYSLOG_IDENTIFIER": "sudo", "MESSAGE": "    bob : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/sh"},
+        {"SYSLOG_IDENTIFIER": "useradd", "MESSAGE": "new user: name=backdoor, UID=1001, GID=1001, home=/home/backdoor"},
+        {"SYSLOG_IDENTIFIER": "myapp", "MESSAGE": "Accepted connection for bob from cache"},
+        {"MESSAGE": [1, 2, 3]},
+    ]
+    with patch("core.linux_artifacts.subprocess.run", return_value=_mock_journalctl_result(entries)):
+        records = la.parse_linux_journald_file(str(tmp_path / "system.journal"))
+    assert [r["extra"]["event_kind"] for r in records] == [
+        "ssh_login_success", "ssh_login_failure", "sudo_command", "user_created"]
+    assert records[0]["extra"]["pid"] == "812"
+    assert records[2]["value"].startswith("bob : TTY")
+
+
+def test_auth_log_reads_rfc3339_timestamps_and_sshd_session(tmp_path):
+    p = tmp_path / "auth.log"
+    p.write_text(
+        "2026-03-01T10:15:30.123456+02:00 web sshd-session[99]: Accepted publickey for bob from 203.0.113.7 port 5 ssh2\n"
+        "2026-03-01T08:15:31Z web sudo:      bob : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/sh\n"
+        "2026-03-01T08:15:32Z web usermod[5]: add 'bob' to group 'sudo'\n"
+        "2026-03-01T08:15:33Z web passwd[6]: pam_unix(passwd:chauthtok): password changed for bob\n")
+    records = la.parse_linux_auth_log_file(str(p))
+    assert [r["extra"]["event_kind"] for r in records] == [
+        "ssh_login_success", "sudo_command", "user_added_to_group", "password_changed"]
+    assert records[0]["timestamp"] == 1772352930.123456
+    assert records[1]["timestamp"] == 1772352931.0
+    assert records[0]["extra"]["year_inferred"] is False
+
+
+@pytest.mark.parametrize("ext,opener", [(".gz", gzip.open), (".xz", lzma.open), (".bz2", bz2.open)])
+def test_auth_log_reads_rotated_compressed_logs(tmp_path, ext, opener):
+    p = tmp_path / "extracted-temp-name"
+    with opener(p, "wb") as f:
+        f.write(b"2026-03-01T08:15:31Z web sshd[1]: Accepted password for bob from 203.0.113.7 port 5 ssh2\n")
+    assert len(la.parse_linux_auth_log_file(str(p), "auth.log.2" + ext)) == 1
+    assert la.is_auth_log_candidate("secure-20260301" + ext, "/var/log")
+
+
+def test_failed_login_flood_does_not_hide_the_successful_login(tmp_path, monkeypatch):
+    monkeypatch.setattr(la, "LINUX_AUTH_LOG_MAX_MATCHES_PER_FILE", 3)
+    p = tmp_path / "auth.log"
+    fail = "2026-03-01T08:15:31Z web sshd[1]: Failed password for root from 203.0.113.7 port 5 ssh2\n"
+    p.write_text(fail * 10 + "2026-03-01T08:20:00Z web sshd[1]: Accepted password for root from 203.0.113.7 port 5 ssh2\n")
+    records = la.parse_linux_auth_log_file(str(p))
+    kinds = [r["extra"].get("event_kind") for r in records]
+    assert kinds.count("ssh_login_failure") == 3 and kinds.count("ssh_login_success") == 1
+    assert records[-1]["title"] == "7 more ssh login failure event(s) not listed"
+
+
+def test_infer_syslog_year_uses_the_day_too():
+    mtime = time.mktime((2026, 3, 10, 12, 0, 0, 0, 0, -1))
+    assert la._infer_syslog_year(3, mtime, 9) == 2026
+    assert la._infer_syslog_year(3, mtime, 20) == 2025  # a year-old line in the same month
+
+
+def _utmp_x86(ut_type, line, user, host, sec):
+    return la.UTMP_RECORD_STRUCT_X86.pack(ut_type, 1, line.encode(), b"ts/0", user.encode(), host.encode(),
+                                          0, 0, 0, sec, 0, 0, 0, 0, 0)
+
+
+def test_wtmp_reads_the_384_byte_x86_layout(tmp_path):
+    """x86_64 glibc writes 384-byte records. Only aarch64's 400 was known, so
+    every x86_64 machine's login history was refused."""
+    p = tmp_path / "wtmp"
+    p.write_bytes(_utmp_x86(2, "~", "reboot", "6.8.0-45", 1700000000) + _utmp_x86(7, "pts/0", "bob", "203.0.113.7", 1700000100)
+                  + _utmp_x86(8, "pts/0", "", "", 1700000160))
+    boot, login = la.parse_linux_wtmp_file(str(p))
+    assert boot["title"] == "System boot"
+    assert (login["title"], login["value"], login["timestamp"]) == ("Login: bob", "pts/0 from 203.0.113.7", 1700000100.0)
+    assert login["extra"]["session_seconds"] == 60
+
+
+@pytest.mark.parametrize("build,count", [
+    (lambda i: _utmp_x86(7, "pts/0", f"u{i}", "h", 1700000000 + i), 25),
+    (lambda i: _build_utmp_record(7, 1, "pts/0", "ts/0", f"u{i}", "h", 1, 1700000000 + i, 0), 24),
+])
+def test_wtmp_layout_is_told_apart_when_the_size_fits_both(tmp_path, build, count):
+    p = tmp_path / "wtmp"
+    p.write_bytes(b"".join(build(i) for i in range(count)))
+    assert p.stat().st_size == 9600
+    records = la.parse_linux_wtmp_file(str(p))
+    assert [r["title"] for r in records] == [f"Login: u{i}" for i in range(count)]
+
+
+def test_btmp_records_are_failed_logins(tmp_path):
+    p = tmp_path / "btmp"
+    p.write_bytes(_utmp_x86(6, "ssh:notty", "root", "203.0.113.7", 1700000000))
+    records = la.parse_linux_wtmp_file(str(p))
+    assert [r["title"] for r in records] == ["Failed login: root"]
+    assert la.parse_linux_wtmp_file(str(p), "btmp.1")[0]["extra"]["event"] == "failed_login"
+
+
+def test_wtmp_over_the_cap_keeps_the_newest_and_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(la, "LINUX_WTMP_MAX_RECORDS_PER_FILE", 2)
+    p = tmp_path / "wtmp"
+    p.write_bytes(b"".join(_utmp_x86(7, "pts/0", f"u{i}", "", 1700000000 + i) for i in range(5)))
+    records = la.parse_linux_wtmp_file(str(p))
+    assert [r["title"] for r in records] == ["Login: u3", "Login: u4", "Older records not listed"]
+
+
+def test_empty_wtmp_is_not_a_layout_problem(tmp_path):
+    p = tmp_path / "btmp"
+    p.write_bytes(b"")
+    assert la.parse_linux_wtmp_file(str(p)) == []
+
+
+def test_wtmpdb_sqlite_logins(tmp_path):
+    d = tmp_path / "var" / "lib" / "wtmpdb"
+    d.mkdir(parents=True)
+    p = d / "wtmp.db"
+    conn = sqlite3.connect(p)
+    conn.execute("CREATE TABLE wtmp(ID INTEGER PRIMARY KEY, Type INTEGER NOT NULL, User TEXT NOT NULL, "
+                 "Login INTEGER NOT NULL, Logout INTEGER, TTY TEXT, RemoteHost TEXT, Service TEXT) STRICT")
+    conn.executemany("INSERT INTO wtmp(Type,User,Login,Logout,TTY,RemoteHost,Service) VALUES (?,?,?,?,?,?,?)", [
+        (1, "reboot", 1700000000_000000, None, "~", "6.12.0", None),
+        (3, "bob", 1700000100_500000, 1700000160_500000, "pts/0", "203.0.113.7", "sshd")])
+    conn.commit()
+    conn.close()
+    assert la.is_wtmp_candidate("wtmp.db", str(d))
+    boot, login = la.parse_linux_wtmp_file(str(p))
+    assert boot["title"] == "System boot"
+    assert login["timestamp"] == 1700000100.5 and login["extra"]["session_seconds"] == 60
+    assert sorted(x.name for x in d.iterdir()) == ["wtmp.db"]  # nothing written beside the evidence
+
+
+def test_fish_history(tmp_path):
+    p = tmp_path / "fish_history"
+    p.write_text("- cmd: ls\n  when: 1700000000\n- cmd: echo a\\nb\n  when: 1700000005\n  paths:\n    - /tmp\n")
+    records = la.parse_linux_shell_history_file(str(p))
+    assert [(r["value"], r["timestamp"]) for r in records] == [("ls", 1700000000.0), ("echo a\nb", 1700000005.0)]
+
+
+def test_systemd_service_timer_and_dropin(tmp_path):
+    d = tmp_path / "etc" / "systemd" / "system"
+    (d / "ssh.service.d").mkdir(parents=True)
+    (d / "evil.service").write_text("[Unit]\nDescription=Updater\n[Service]\nExecStart=\nExecStart=/tmp/.x \\\n  --quiet\n"
+                                    "User=root\nRestart=always\n[Install]\nWantedBy=multi-user.target\n")
+    (d / "evil.timer").write_text("[Timer]\nOnCalendar=*:0/5\nUnit=evil.service\n")
+    (d / "ssh.service.d" / "override.conf").write_text("[Service]\nExecStartPost=/usr/bin/curl http://198.51.100.1\n")
+    (d / "ssh.service.d" / "limits.conf").write_text("[Service]\nLimitNOFILE=100\n")
+    (d / "not-a-unit.service").write_text("/lib/systemd/system/other.service")
+    found, _ = la.find_linux_systemd_unit_files(str(tmp_path))
+    records = {r["title"]: r for p in found for r in la.parse_linux_systemd_unit_file(p)}
+    assert set(records) == {"evil.service", "evil.timer", "ssh.service (drop-in override.conf)"}
+    service = records["evil.service"]
+    assert service["value"] == "/tmp/.x --quiet"
+    assert service["extra"]["run_as_user"] == "root" and service["extra"]["vendor_unit"] is False
+    assert records["evil.timer"]["value"] == "OnCalendar=*:0/5"
+    vendor = la.parse_linux_systemd_unit_file(str(d / "evil.service"), "evil.service",
+                                              evidence_path="/usr/lib/systemd/system/evil.service")
+    assert vendor[0]["extra"]["vendor_unit"] is True
+
+
+def test_ssh_authorized_keys_and_known_hosts(tmp_path):
+    blob = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    d = tmp_path / ".ssh"
+    d.mkdir()
+    (d / "authorized_keys").write_text(
+        f"# comment\nssh-ed25519 {blob} attacker@box\ncommand=\"/bin/sh -i\",no-pty ssh-ed25519 {blob}\nnot a key\n")
+    (d / "known_hosts").write_text(f"198.51.100.4,db1 ssh-ed25519 {blob}\n|1|abc=|def= ssh-ed25519 {blob}\n")
+    keys = la.parse_linux_ssh_keys_file(str(d / "authorized_keys"))
+    # github.com's published ed25519 fingerprint, for its published key above.
+    assert keys[0]["extra"]["fingerprint"] == "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+    assert [k["title"] for k in keys] == ["attacker@box", "(key with no comment)"]
+    assert keys[1]["extra"]["options"] == 'command="/bin/sh -i",no-pty'
+    hosts = la.parse_linux_ssh_keys_file(str(d / "known_hosts"))
+    assert [h["title"] for h in hosts] == ["198.51.100.4,db1", "(hashed host name)"]
+
+
+def test_ld_so_preload(tmp_path):
+    p = tmp_path / "ld.so.preload"
+    p.write_text("# x\n/usr/lib/libhide.so:/lib/b.so\n")
+    assert [r["title"] for r in la.parse_linux_ld_preload_file(str(p))] == ["/usr/lib/libhide.so", "/lib/b.so"]
+
+
+def test_folder_scan_sorts_types_in_one_walk_and_reports_a_full_type(tmp_path, monkeypatch):
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "passwd").write_text("x")
+    for user in "abc":
+        (tmp_path / "home" / user).mkdir(parents=True)
+        (tmp_path / "home" / user / ".bash_history").write_text("ls\n")
+    monkeypatch.setitem(la.LINUX_ARTIFACT_MAX_CANDIDATES, "shell_history", 2)
+    found, gaps = la.find_linux_artifact_files(str(tmp_path), la.LINUX_ARTIFACT_DEFAULT_TYPES)
+    assert sorted(k for k, _ in found) == ["passwd_account", "shell_history", "shell_history"]
+    assert gaps == ["only the first 2 shell history files were read."]

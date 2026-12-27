@@ -39,6 +39,7 @@ _THUMBCACHE_ARTIFACT_TYPES = {"thumbcache_thumbnail"}
 _LINUX_ARTIFACT_TYPES = {
     "linux_shell_history", "linux_passwd_account", "linux_cron_job",
     "linux_auth_log", "linux_journald_log", "linux_wtmp_login",
+    "linux_systemd_unit", "linux_ssh_authorized_key", "linux_ssh_known_host", "linux_ld_preload",
 }
 _URL_IOC_ARTIFACT_TYPES = {"browser_url_ioc_match"}
 _CRYPTO_ARTIFACT_TYPES = {"crypto_wallet_file"}
@@ -140,7 +141,8 @@ _SRUM_ARTIFACT_TYPES = {"srum_app_usage", "srum_network_usage"}
 _POWERSHELL_HISTORY_ARTIFACT_TYPES = {"powershell_console_history"}
 _FIREWALL_LOG_ARTIFACT_TYPES = {"firewall_connection_log"}
 # macOS LaunchAgents/LaunchDaemons, 2026-09-01 - core/macos_launchd_utils.py.
-_MACOS_LAUNCHD_ARTIFACT_TYPES = {"macos_launchd_item"}
+_MACOS_LAUNCHD_ARTIFACT_TYPES = {"macos_launchd_item", "macos_quarantine_event"}
+_SCHEDULED_TASK_ARTIFACT_TYPES = {"windows_scheduled_task"}
 # Windows Search Index / legacy IE-Edge WebCache / BITS job queue,
 # 2026-09-01 - core/winsearch_utils.py / core/webcache_utils.py /
 # core/bits_utils.py.
@@ -173,7 +175,7 @@ def test_parsed_artifact_type_labels_covers_every_known_producer():
                 | _LEAPP_TSV_ARTIFACT_TYPES | _TAKEOUT_ARTIFACT_TYPES
                 | _APPLE_EXPORT_ARTIFACT_TYPES | _WINDOWS_ACTIVITY_ARTIFACT_TYPES | _SRUM_ARTIFACT_TYPES
                 | _POWERSHELL_HISTORY_ARTIFACT_TYPES | _FIREWALL_LOG_ARTIFACT_TYPES
-                | _MACOS_LAUNCHD_ARTIFACT_TYPES | _WINSEARCH_ARTIFACT_TYPES | _WEBCACHE_ARTIFACT_TYPES
+                | _MACOS_LAUNCHD_ARTIFACT_TYPES | _SCHEDULED_TASK_ARTIFACT_TYPES | _WINSEARCH_ARTIFACT_TYPES | _WEBCACHE_ARTIFACT_TYPES
                 | _BITS_ARTIFACT_TYPES | _RDP_BITMAP_CACHE_ARTIFACT_TYPES | _ANDROID_BUGREPORT_ARTIFACT_TYPES)
     actual = set(case_index.PARSED_ARTIFACT_TYPE_LABELS.keys())
     missing = expected - actual

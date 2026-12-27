@@ -24,6 +24,8 @@ import xml.etree.ElementTree as ET
 
 import Evtx.Evtx as evtx
 
+from core.evidence_walk import walk_evidence
+
 EVTX_EXTENSION = '.evtx'
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
@@ -85,7 +87,7 @@ def find_evtx_files(root_dir):
     channel name, etc.). Returns (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

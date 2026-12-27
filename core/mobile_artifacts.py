@@ -197,13 +197,13 @@ def _resolve_manifest_files_query_only(manifest_dir, domain, relative_path):
     manifest_db = os.path.join(manifest_dir, 'Manifest.db')
     try:
         conn, _sqlite_cleanup = _open_sqlite_readonly(manifest_db)
-    except sqlite3.Error as e:
+    except (sqlite3.Error, UnicodeDecodeError) as e:
         raise MobileArtifactUnreadable(f"Manifest.db could not be opened: {e}") from e
     try:
         row = conn.execute(
             "SELECT fileID FROM Files WHERE domain=? AND relativePath=? LIMIT 1",
             (domain, relative_path)).fetchone()
-    except sqlite3.Error as e:
+    except (sqlite3.Error, UnicodeDecodeError) as e:
         raise MobileArtifactUnreadable(f"Manifest.db could not be read: {e}") from e
     finally:
         conn.close()
@@ -268,7 +268,7 @@ def parse_mobile_sms(manifest_dir):
                 "url": "", "value": text, "timestamp": cocoa_time_to_unix(date),
                 "extra": {"row_id": row_id, "direction": direction, "counterpart": counterpart},
             })
-    except sqlite3.Error as e:
+    except (sqlite3.Error, UnicodeDecodeError) as e:
         raise MobileArtifactUnreadable(f"sms.db could not be read: {e}") from e
     finally:
         if conn is not None:
@@ -313,7 +313,7 @@ def parse_mobile_contacts(manifest_dir):
             for record_id, prop, value in cur:
                 bucket = phones_by_person if prop == 3 else emails_by_person
                 bucket.setdefault(record_id, []).append(value)
-        except sqlite3.Error:
+        except (sqlite3.Error, UnicodeDecodeError):
             pass  # ABMultiValue may not exist on every backup variant - contact names alone still have value
         cur = conn.execute("SELECT ROWID, First, Last, Organization FROM ABPerson LIMIT 20000")
         for row_id, first, last, org in cur:
@@ -327,7 +327,7 @@ def parse_mobile_contacts(manifest_dir):
                 "timestamp": None,
                 "extra": {"row_id": row_id, "organization": org, "phones": phones, "emails": emails},
             })
-    except sqlite3.Error as e:
+    except (sqlite3.Error, UnicodeDecodeError) as e:
         raise MobileArtifactUnreadable(f"AddressBook.sqlitedb could not be read: {e}") from e
     finally:
         if conn is not None:
@@ -366,7 +366,7 @@ def parse_mobile_call_history(manifest_dir):
                 "extra": {"row_id": row_id, "address": address, "direction": direction,
                           "duration_seconds": duration, "answered": bool(answered)},
             })
-    except sqlite3.Error as e:
+    except (sqlite3.Error, UnicodeDecodeError) as e:
         raise MobileArtifactUnreadable(f"CallHistory.storedata could not be read: {e}") from e
     finally:
         if conn is not None:

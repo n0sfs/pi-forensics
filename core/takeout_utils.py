@@ -70,6 +70,7 @@ import zlib
 
 from core.email_utils import parse_mbox_file
 from core.apple_export_utils import parse_vcard_file, parse_icalendar_file
+from core.evidence_walk import walk_evidence
 
 TAKEOUT_MAX_RECORDS_PER_PRODUCT = 10_000
 TAKEOUT_MAX_PHOTO_SIDECARS = 5_000
@@ -248,7 +249,7 @@ def parse_takeout_search_history(folder):
     MyActivity.json under the given folder, since Takeout can produce one
     per selected product under 'My Activity/'."""
     records = []
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             if fname == 'MyActivity.json':
                 records.extend(_parse_my_activity_json(os.path.join(root, fname), "takeout_search_history"))
@@ -259,7 +260,7 @@ def parse_takeout_youtube_history(folder):
     """YouTube and YouTube Music/history/{watch-history,search-history}.json
     - same My Activity schema."""
     records = []
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             if fname.endswith('-history.json'):
                 records.extend(_parse_my_activity_json(os.path.join(root, fname), "takeout_youtube_history"))
@@ -369,7 +370,7 @@ def parse_takeout_location_history(folder):
     Records.json format and the new on-device Timeline.json format,
     wherever found under the given folder."""
     records = []
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             full = os.path.join(root, fname)
             if fname == 'Records.json':
@@ -432,7 +433,7 @@ def parse_takeout_maps_places(folder):
     'Labeled Places.json', or a per-list CSV) depending on which Takeout
     export path was used - see module docstring."""
     records = []
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             full = os.path.join(root, fname)
             if fname.endswith('.json') and ('saved' in fname.lower() or 'labeled' in fname.lower()):
@@ -452,7 +453,7 @@ def parse_takeout_photos_sidecars(folder):
     tens of thousands of files."""
     records = []
     count = 0
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             if not fname.lower().endswith('.json') or count >= TAKEOUT_MAX_PHOTO_SIDECARS:
                 continue
@@ -496,7 +497,7 @@ def parse_takeout_gmail(folder):
     specific labels (rather than "All Mail") were selected at export
     time - a real, confirmed behavior, not a hypothetical edge case."""
     records = []
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             if fname.lower().endswith('.mbox'):
                 records.extend(parse_mbox_file(os.path.join(root, fname)))
@@ -518,7 +519,7 @@ def parse_takeout_contacts(folder):
     per account - recursive-by-extension discovery makes that variation
     irrelevant to this parser."""
     records = []
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             if fname.lower().endswith('.vcf'):
                 records.extend(parse_vcard_file(os.path.join(root, fname), artifact_type="takeout_contact"))
@@ -540,7 +541,7 @@ def parse_takeout_calendar(folder):
     included in a Takeout export at all, a real limitation of the source
     data itself, not of this parser."""
     records = []
-    for root, _dirs, files in os.walk(folder):
+    for root, _dirs, files in walk_evidence(folder):
         for fname in files:
             if fname.lower().endswith('.ics'):
                 records.extend(parse_icalendar_file(

@@ -384,8 +384,8 @@ grouped into collapsible sections so the menu stays manageable:
 - **Triage Scan (Whole Image)** — the same pattern matching as Quick Triage Scan, but filesystem-aware
   (results are tied to real file paths, not raw byte offsets) and run as a background job so it can
   handle a much larger scan.
-- **Parse Browser Artifacts / Registry Hives / Event Logs / Prefetch Files / Recycle Bin / Linux
-  Artifacts / Mobile Chat-App Artifacts (Whole Image)**, and **Find Crypto Wallet Files (Whole
+- **Parse Browser Artifacts / Registry Hives / Event Logs / Prefetch Files / Scheduled Tasks / Recycle
+  Bin / Linux Artifacts / macOS Launch Items & Downloads / Mobile Chat-App Artifacts (Whole Image)**, and **Find Crypto Wallet Files (Whole
   Image)** — the whole-image versions of the artifact parsers described in [Artifact
   parsing](#artifact-parsing) below, so you don't need to extract anything first.
 - **Recover Deleted (Filesystem-Aware)** — recovers every deleted file the filesystem still has a
@@ -412,7 +412,8 @@ grouped into collapsible sections so the menu stays manageable:
 **Artifact Parsers** (each one recursively finds and parses its artifact type anywhere under the
 selected folder — see [Artifact parsing](#artifact-parsing) below for what each recovers)
 - **Parse Browser Artifacts (Chrome/Firefox)**, **Parse Registry Hives**, **Parse Event Logs**,
-  **Parse Prefetch Files**, **Parse Recycle Bin**, **Parse Linux Artifacts**, **Find Crypto Wallet
+  **Parse Prefetch Files**, **Parse Scheduled Tasks**, **Parse Recycle Bin**, **Parse Linux
+  Artifacts**, **Parse macOS Launch Items & Downloads**, **Find Crypto Wallet
   Files**, **Parse Mobile Chat/App Artifacts**, **Parse LNK Shortcut** (this last one parses a
   single selected `.lnk` file directly, rather than scanning a folder).
 
@@ -438,8 +439,8 @@ running each one by hand:
 
 | Detected profile | Runs by default | Available as an extra |
 |---|---|---|
-| Windows disk image | Hash Manifest, Registry (incl. Amcache), Event Logs, Prefetch, Recycle Bin, Browser Artifacts | Recover Deleted (Filesystem-Aware) |
-| Linux disk image | Hash Manifest, Linux Artifacts | Recover Deleted (Filesystem-Aware) |
+| Windows disk image | Hash Manifest, Registry (incl. Amcache), Event Logs, Prefetch, Recycle Bin, Browser Artifacts, Jump Lists, Scheduled Tasks, YARA Rule Sweep, Keyword Scan | Recover Deleted (Filesystem-Aware) |
+| Linux disk image | Hash Manifest, Linux Artifacts, YARA Rule Sweep, Keyword Scan | Recover Deleted (Filesystem-Aware) |
 | Memory image | A curated subset of Volatility 3/`mquire` plugins (info, process list, network connections, and more) | The remaining plugins |
 | Mobile backup (iOS/Android) | Hands off to the matching MVT scan, pre-selected | — |
 
@@ -486,6 +487,9 @@ a real folder or from inside an unmounted image — no extraction step required 
   failed logons, process creation, account creation, service installation, and audit-log-cleared (a
   classic anti-forensic indicator).
 - **Prefetch** (`.pf`) — which executables ran, how many times, and when.
+- **Scheduled Tasks** (`System32\Tasks`) — each task's command, triggers, account, author, and whether it
+  is hidden or disabled. Dated by the task file's modified time; the creation date written inside the task
+  is shown separately, since whoever creates the task can set it to anything.
 - **Jump Lists** (`.automaticDestinations-ms`/`.customDestinations-ms`) — recently/frequently
   accessed files per application, with pin status and last-access time where available.
 - **Recycle Bin** (`$I*` metadata files) — a deleted file's original name, path, size, and
@@ -534,28 +538,39 @@ a real folder or from inside an unmounted image — no extraction step required 
 
 **Linux**
 
-- **Shell history** (`.bash_history`/`.zsh_history`/`.python_history`) — a per-command timestamp is
-  captured automatically whenever the shell was configured to record one (bash's `HISTTIMEFORMAT`
-  marker convention, or zsh's `EXTENDED_HISTORY` format, including its own multi-line continuation
-  scheme) — a genuinely untimestamped file (the common case for either shell, and macOS's own real
-  default) still parses correctly, just without a timestamp.
-- **`/etc/passwd`**, **cron jobs**, and **`auth.log`**/`secure` authentication events (SSH
-  login/logout, `sudo` usage).
-- An experimental, opt-in-only `wtmp`/`utmp` login-history parser is also available (offered
-  specifically through the Auto Analyze picker for a Linux image, not the default set) — login-record
-  binary layout genuinely varies by system, so it includes a built-in sanity check that refuses to
-  produce results rather than guess wrong against an unfamiliar layout.
+- **Shell history** (bash, zsh, fish, sh/ash/ksh, plus the Python, MySQL, PostgreSQL and SQLite
+  prompts) — each command's own time is captured whenever the shell recorded one (bash's
+  `HISTTIMEFORMAT`, zsh's `EXTENDED_HISTORY`, and fish always). A history without times still parses,
+  just without a timestamp.
+- **`auth.log`/`secure` and the systemd journal** — SSH logins and failures, `sudo` commands, sessions,
+  accounts created or deleted, group and password changes. Rotated and compressed logs are read too.
+  Each kind of event has its own limit of 5,000 per file, so a flood of failed logins can't hide the
+  successful one; anything past a limit is stated in the results.
+- **Login history** (`wtmp`, `btmp`, and Debian 13's `wtmp.db`) — logins with their logout time and
+  session length, failed logins, boots and shutdowns. Works for x86/x86_64 and ARM64 systems. A file
+  whose records don't look right in either format is reported as not parsed rather than guessed at.
+- **`/etc/passwd`** accounts and **cron jobs**.
+- **systemd services and timers** — what each one runs, as which user, and on what schedule. Units from
+  the distribution's own folders are included and marked `vendor_unit`.
+- **SSH keys** — `authorized_keys` (who can log in without a password) and `known_hosts` (where this user
+  connected to). Fingerprints are in the same `SHA256:` form SSH logs use, so a key can be matched to a
+  login.
+- **`/etc/ld.so.preload`** — normally absent. A library listed here is loaded into every program, a common
+  rootkit technique.
+
+Artifacts with no time of their own (accounts, cron jobs, units, keys) are dated by the file's modified
+time in the evidence.
 
 **macOS**
 
 - **LaunchAgents/LaunchDaemons** (`~/Library/LaunchAgents`, `/Library/LaunchAgents`,
   `/Library/LaunchDaemons`, `/System/Library/LaunchDaemons`) — one of the most common real
-  techniques Mac malware uses to survive a reboot. Works fully against an already-extracted evidence
-  folder (for example, a direct file copy from a connected Mac) regardless of the disk-image
-  question below. **A real, disclosed limitation**: this station cannot currently browse *inside* a
-  modern Mac's own disk image at all — virtually every Mac sold since 2017-2018 uses a filesystem
-  format (APFS) this station's underlying image-browsing library doesn't yet support. The whole-image
-  version of this tool still works against an older, pre-APFS Mac's disk image.
+  techniques Mac malware uses to survive a reboot.
+- **Download history** (`QuarantineEventsV2`) — every file macOS marked as downloaded: when, by which
+  app, and from which address. It survives the browser history being cleared.
+
+Both work on an extracted folder and inside a disk image (HFS+ and APFS). A FileVault-encrypted volume
+can't be read.
 
 **Cross-platform / mobile**
 

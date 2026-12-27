@@ -68,6 +68,7 @@ import olefile
 
 from core.registry_utils import filetime_to_unix
 from core.lnk_utils import parse_lnk_from_filelike
+from core.evidence_walk import walk_evidence
 
 JUMPLIST_AUTOMATIC_EXTENSION = '.automaticdestinations-ms'
 JUMPLIST_CUSTOM_EXTENSION = '.customdestinations-ms'
@@ -344,7 +345,7 @@ def find_jumplist_files(root_dir):
     find_prefetch_files() already documents). Returns (paths, truncated)."""
     found = []
     walked = 0
-    for root, dirs, files in os.walk(root_dir):
+    for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
         for fname in files:
             walked += 1

@@ -76,6 +76,9 @@ def _tsk_open_fs(image_path, offset_sectors):
             return ApfsFsAdapter(image_path, offset_bytes)
         raise tsk_error
 
+_TSK_SPECIAL_NAME_TYPES = (pytsk3.TSK_FS_NAME_TYPE_LNK, pytsk3.TSK_FS_NAME_TYPE_FIFO, pytsk3.TSK_FS_NAME_TYPE_CHR,
+                           pytsk3.TSK_FS_NAME_TYPE_BLK, pytsk3.TSK_FS_NAME_TYPE_SOCK)
+
 def _tsk_entry_dict(entry):
     name = entry.info.name.name.decode('utf-8', errors='replace')
     meta = entry.info.meta
@@ -83,6 +86,9 @@ def _tsk_entry_dict(entry):
         "name": name,
         "inode": str(entry.info.name.meta_addr),
         "is_dir": entry.info.name.type == pytsk3.TSK_FS_NAME_TYPE_DIR,
+        # A symbolic link, device, FIFO or socket. The Sleuth Kit gives a link's
+        # target path as its content, which is not the file's data.
+        "is_special": entry.info.name.type in _TSK_SPECIAL_NAME_TYPES,
         "deleted": bool(entry.info.name.flags & pytsk3.TSK_FS_NAME_FLAG_UNALLOC),
         # TSK synthesizes its own pseudo-entries for filesystem-metadata regions -
         # $MBR/$FAT1/$FAT2 (TSK_FS_NAME_TYPE_VIRT) and $OrphanFiles (a virtual

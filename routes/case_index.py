@@ -257,16 +257,17 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     # NULL-timestamp filtering) needed zero special-casing for that.
     "thumbcache_thumbnail": "Thumbcache: Extracted Thumbnail",
     # Linux Artifact Parsing (2026-08-25) - this app's first Linux-specific
-    # artifact parsers (core/linux_artifacts.py). wtmp is deliberately
-    # labeled "Experimental" - see that module's own docstring for why
-    # (an architecture/glibc-build-dependent raw struct layout, not a
-    # stable OS-defined wire format like every other binary artifact here).
+    # artifact parsers (core/linux_artifacts.py).
     "linux_shell_history": "Linux: Shell History",
     "linux_passwd_account": "Linux: /etc/passwd Accounts",
     "linux_cron_job": "Linux: Cron Jobs",
     "linux_auth_log": "Linux: Auth Log (SSH/sudo/session)",
     "linux_journald_log": "Linux: Journal Log (SSH/sudo/session)",
-    "linux_wtmp_login": "Linux: Login History (wtmp, Experimental)",
+    "linux_wtmp_login": "Linux: Login History (wtmp/btmp)",
+    "linux_systemd_unit": "Linux: systemd Service/Timer (Persistence)",
+    "linux_ssh_authorized_key": "Linux: SSH Authorized Key",
+    "linux_ssh_known_host": "Linux: SSH Known Host",
+    "linux_ld_preload": "Linux: ld.so.preload Library",
     # URL Lists (2026-08-26) - a flagged match between a parsed browser
     # history/bookmark/download URL and a station-wide known-bad URL list
     # (e.g. an imported URLhaus feed).
@@ -440,6 +441,8 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     "powershell_console_history": "PowerShell Console History",
     "firewall_connection_log": "Windows Firewall Connection Log",
     "macos_launchd_item": "macOS: LaunchAgent/LaunchDaemon (Persistence)",
+    "macos_quarantine_event": "macOS: Downloaded File (Quarantine Event)",
+    "windows_scheduled_task": "Windows Scheduled Task",
     # Windows Search/WebCache/BITS (2026-09-01, tool-survey reconsidered +
     # newly-identified items) - all three are ESE-format (pyesedb-backed)
     # single-well-known-filename parsers, riding real-fs+in-image routes
