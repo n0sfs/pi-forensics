@@ -11714,7 +11714,12 @@ async function renderReportFilesGallery() {
         cb.checked = checked;
         cb.disabled = locked;
         cb.addEventListener('change', () => toggleAttachmentFile(filePath, cb.checked));
-        row.appendChild(cb);
+        cb.setAttribute('aria-label', `Exhibit: ${name}`);
+        // The label is the finger-sized target; the box alone was 22px on a touchscreen.
+        const cbHit = document.createElement('label');
+        cbHit.className = 'exhibit-check flex-shrink-0';
+        cbHit.appendChild(cb);
+        row.appendChild(cbHit);
 
         if (isPhotoImagePath(filePath)) {
             const thumb = document.createElement('img');
@@ -11727,6 +11732,7 @@ async function renderReportFilesGallery() {
 
         const textWrap = document.createElement('div');
         textWrap.className = 'flex-grow-1';
+        textWrap.style.minWidth = '0';
 
         const line1 = document.createElement('div');
         line1.className = 'small text-break d-flex align-items-center flex-wrap gap-1';
@@ -11797,7 +11803,7 @@ async function renderReportFilesGallery() {
             const capInput = document.createElement('input');
             capInput.type = 'text';
             capInput.className = 'form-control form-control-sm mt-1';
-            capInput.placeholder = 'Caption (optional)';
+            capInput.placeholder = 'Caption';
             capInput.title = 'Optional caption for the exported report';
             capInput.setAttribute('aria-label', 'Optional caption for the exported report');
             capInput.value = currentAttachmentCaptions[filePath] || '';
@@ -17257,7 +17263,7 @@ async function loadAnalysisCoverage() {
             outstanding.forEach(s => {
                 const b = document.createElement('button');
                 b.type = 'button';
-                b.className = 'badge bg-secondary bg-opacity-25 text-subtle border border-secondary me-1 mb-1';
+                b.className = 'badge bg-secondary bg-opacity-25 text-subtle border border-secondary me-1 mb-1 coverage-step';
                 b.style.cursor = item.target_path ? 'pointer' : 'default';
                 b.textContent = 'Not yet run: ' + (labels[s] || s);
                 if (item.target_path) {

@@ -884,6 +884,17 @@
         /* Saved narrative opens at its full length instead of behind a 2-3 line slot. */
         #repNarrativePane textarea { field-sizing: content; min-height: 4.5rem; max-height: 50vh; }
         #stationLostBanner:not([hidden]) + .toast-container { margin-bottom: 3.75rem; }
+        /* Controls that only appear once a case has data (2026-12-29): the earlier size
+           checks ran on near-empty cases and never saw them. */
+        .exhibit-check { min-width: 24px; min-height: 24px; cursor: pointer; }
+        .coverage-step { min-height: 24px; }
+        #caseTimelineNotes { min-height: 24px; }
+        .leaflet-control-attribution a { text-decoration: underline; }
+        @media (pointer: coarse) {
+            .exhibit-check { min-width: 44px; min-height: 44px; margin: -.5rem 0 -.5rem -.5rem; padding: .5rem 0 0 .5rem; }
+            .coverage-step, #caseTimelineNotes, #relationshipGraphVolumeSlider { min-height: 44px; }
+            .leaflet-touch .leaflet-bar a { width: 44px; height: 44px; line-height: 44px; }
+        }
     </style>
 </head>
 <body>
