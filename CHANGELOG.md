@@ -248,6 +248,13 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 **Re-run Parse Registry Hives, Event Logs, SRUM, Windows Search, IE/Edge WebCache and Browser
 Artifacts on every open Windows case.** See the next entries.
 
+- **One wrong clock no longer ruins the timeline chart.** A few records dated 1970, 1980 or 2098 used to
+  stretch the chart over a century and squeeze the whole case into one bar. Records dated before 1990 or
+  in the future are left off the chart and listed after everything else.
+- **The timeline fits the touchscreen.** Filters wait behind one button, categories are one row of chips
+  with counts, and a full-screen button gives the whole display to the chart and the list.
+- **Pick any period on the timeline:** drag across the chart, or type From and To. Bars go down to one
+  minute. An hour repeated by an autumn clock change now has its own bar.
 - **The Evidence Timeline shows what people did.** Program runs, logons and opened files have their own
   filters and chart colours instead of sharing "Device & System" with service events. Picking a period or
   searching loads every matching record, also past the 20,000-event limit. Repeats within one second fold

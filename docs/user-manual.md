@@ -841,9 +841,10 @@ changes still pending, so nothing gets lost silently.
 - **Evidence Timeline** — every acquired image's filesystem (MACB) timeline (plus real file
   timestamps from a mobile pull/backup or Logical Acquisition folder — anything with no walkable
   disk image still gets a timeline from its own copied files) merged with parsed artifact
-  timestamps, shown as a stacked density chart by category (click a bar to filter the table
-  below it) plus a filterable, exportable table, with **Year** and **Month** drop-downs to narrow
-  a case spanning years down to one period. A case with more than 20,000 events first loads the
+  timestamps, shown as a stacked density chart by category plus a filterable, exportable table.
+  Click a bar to see that period in the table, drag across the chart to zoom into a period, or
+  use **Year**, **Month**, **From** and **To** under **Filters**. Records dated before 1990 or in
+  the future come from a wrong clock: they are left off the chart and listed last. A case with more than 20,000 events first loads the
   newest of its largest record types; picking a period or searching fetches everything for that
   choice. **Flagged** shows records that say something is wrong (a cleared log, a clock moved by a
   minute or more, malware, PsExec), each with its reason. **Station copy times** are file times set

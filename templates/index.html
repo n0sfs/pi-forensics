@@ -257,8 +257,38 @@
         /* Evidence Timeline (2026-11-21): fixed-layout table so Detail wraps instead of
            pushing columns off the right edge, sticky header, and a shorter chart/table on
            the 600px-tall kiosk so both sit above the fold. */
-        .case-timeline-search { flex: 1 1 220px; max-width: 560px; width: auto; }
+        .case-timeline-search { flex: 1 1 180px; width: auto; }
         .case-timeline-chart-box { position: relative; height: 180px; }
+        /* A sideways drag selects a period; an up-down swipe still scrolls the page. */
+        #caseTimelineChart { touch-action: pan-y; }
+        .case-timeline-filters { display: flex; flex-wrap: wrap; gap: .5rem; }
+        .ctl-field { flex: 1 1 8rem; display: flex; flex-direction: column; gap: .15rem; min-width: 0; color: var(--text-subtle); font-size: .75rem; }
+        .ctl-field .form-select, .ctl-field .form-control { width: 100%; min-width: 0; }
+        /* Wide enough that the AM/PM is never cut off. */
+        .ctl-field:has(> [type=datetime-local]) { flex-basis: 13.5rem; }
+        #caseTimelineFiltersBtn { display: none; }
+        /* Where the filters would push the events off the screen they wait behind a button. */
+        @media (max-width: 1199.98px), (max-height: 700px) {
+            #caseTimelineFiltersBtn { display: inline-block; }
+            .case-timeline-filters:not(.open) { display: none; }
+        }
+        .case-timeline-chiprow { overflow-x: auto; scrollbar-width: thin; padding-bottom: 2px; }
+        .case-timeline-chiprow > *, .case-timeline-chip { flex: 0 0 auto; }
+        .case-timeline-chiprow > .btn { border-radius: 999px; }
+        @media (min-width: 1200px) and (min-height: 701px) { .case-timeline-chiprow { flex-wrap: wrap; overflow: visible; } .case-timeline-chiprow .ctl-divider { display: none; } }
+        .case-timeline-chip { display: inline-flex; align-items: center; gap: .35rem; padding: .15rem .55rem; border: 1px solid var(--border-color); border-radius: 999px; color: var(--text-subtle); cursor: pointer; white-space: nowrap; }
+        .case-timeline-chip:has(:checked) { color: var(--text-bright); border-color: #64748b; background-color: #1b1f27; }
+        .case-timeline-chip:focus-within { outline: 2px solid var(--accent-cyan); outline-offset: 1px; }
+        .case-timeline-chip .form-check-input { margin: 0; }
+        .case-timeline-chip .ctl-swatch { margin-right: 0; }
+        .ctl-count { color: var(--text-subtle); font-variant-numeric: tabular-nums; }
+        .ctl-divider { width: 1px; align-self: stretch; background-color: var(--border-color); }
+        .ctl-period { color: var(--text-bright); font-weight: 600; }
+        /* Full screen: the timeline alone, the table taking whatever height is left. */
+        #repTimelinePane.timeline-full { position: fixed; inset: 0; z-index: 1045; display: flex; flex-direction: column; padding: .5rem .75rem; background-color: var(--bg-dark); overflow-y: auto; }
+        #repTimelinePane.timeline-full > * { flex: 0 0 auto; }
+        #repTimelinePane.timeline-full > .case-timeline-scroll { flex: 1 1 180px; min-height: 180px; max-height: none; }
+        body:has(#repTimelinePane.timeline-full) { overflow: hidden; }
         .case-timeline-scroll { max-height: min(460px, 70vh); overflow-y: auto; overflow-x: hidden; }
         .case-timeline-table { table-layout: fixed; width: 100%; }
         .case-timeline-table .ctl-col-time { width: 11rem; }
@@ -280,7 +310,7 @@
         .ctl-swatch { display: inline-block; width: .7em; height: .7em; border-radius: 2px; margin-right: .35em; vertical-align: baseline; }
         mark.case-timeline-hit { background-color: rgba(251, 191, 36, .35); color: inherit; padding: 0 1px; border-radius: 2px; }
         @media (max-height: 700px) {
-            .case-timeline-chart-box { height: 150px; }
+            .case-timeline-chart-box { height: 125px; }
         }
         /* Phone: each event is a card (time and type on one line, then activity, then detail),
            so nothing has to be scrolled sideways to be read. */
@@ -857,16 +887,9 @@
             .case-label-prefix { display: none; }
             #btnCaseAction { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
             /* Evidence Timeline filters: five selects of five different widths in a ragged
-               stack. Search full width, then two even columns. */
-            .case-timeline-toolbar .case-timeline-search { flex: 1 1 100%; max-width: none; }
-            .case-timeline-toolbar > select { flex: 1 1 calc(50% - .5rem); width: auto !important; min-width: 0; }
-            .case-timeline-toolbar > .ms-auto { margin-left: 0 !important; flex: 1 1 100%; }
-            .case-timeline-toolbar > .ms-auto > .btn { flex: 1 1 auto; }
-            /* Category chips: a ragged one-to-two-per-line stack with a stray divider. Two even
-               columns; the two preset buttons share the last row. */
-            .case-timeline-chiprow { display: grid !important; grid-template-columns: 1.15fr 1fr; column-gap: .5rem !important; row-gap: 0 !important; }
-            .case-timeline-chip { min-width: 0; font-size: .8rem; line-height: 1.2; }
-            .case-timeline-presets > .btn { flex: 1 1 calc(50% - .5rem); }
+               stack. Search full width, then the buttons. */
+            .case-timeline-toolbar .case-timeline-search { flex: 1 1 100%; }
+            .case-timeline-toolbar > .btn { flex: 1 1 auto; }
             #explorerBatchCount { flex-basis: 100%; }
             #explorerBatchToolbar > .d-flex { flex: 1 1 100%; }
             #explorerBatchToolbar > .d-flex > .btn { flex: 1 1 calc(50% - .25rem); }

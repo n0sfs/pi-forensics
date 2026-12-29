@@ -764,66 +764,67 @@
                                                     </div>
                                                 </div>
                                                 <div class="tab-pane fade" id="repTimelinePane" role="tabpanel">
-                                                    <!-- Toolbar/summary/paging redesign 2026-11-21 (thread "Modernize the
-                                                         activity timeline"): the 5-line intro paragraph moved into the (i)
-                                                         tooltip so the chart and table fit above the fold at 1024x600; a
-                                                         search box, sort toggle, reset, chart zoom and a live match count
-                                                         were added; the table renders in pages of CASE_TIMELINE_PAGE_SIZE
-                                                         rows instead of all 6,000 at once. -->
-                                                    <div class="d-flex align-items-center gap-2 mb-2 small text-subtle">
-                                                        <span>File times and parsed records from every evidence item in this case, in one list.</span>
-                                                        <i class="bi bi-info-circle" style="cursor:help;" data-bs-toggle="tooltip" data-bs-placement="bottom" tabindex="0" role="button"
-                                                           title="Every acquired image's MACB filesystem timeline (plus real file timestamps from a mobile pull/backup or Logical Acquisition folder), merged with parsed browser/registry/event-log/mobile-app artifacts - evidence pulled from the drive/phone itself, not examiner workflow entries (see the Case Notes &amp; Custody Log tab for those). A large image's MACB data can run to thousands of rows: search, or narrow by category, evidence item, year/month or contact. Click a bar in the chart to filter the table to that period, then Zoom In to re-plot the chart at a finer scale."></i>
-                                                    </div>
+                                                    <!-- One toolbar row, one row of category chips, then the chart and the table
+                                                         (2026-12-29): the filters used to fill the 600px kiosk screen on their own.
+                                                         The filter panel is always open where there is room and behind the
+                                                         Filters button where there is not. -->
                                                     <div class="case-timeline-toolbar d-flex flex-wrap align-items-center gap-2 mb-2 small">
                                                         <div class="input-group input-group-sm case-timeline-search">
                                                             <span class="input-group-text bg-app-dark border-secondary text-subtle"><i class="bi bi-search"></i></span>
                                                             <input type="search" id="caseTimelineSearchInput" class="form-control form-control-sm" placeholder="Search timeline" title="Search path, activity, contact, message text" oninput="onCaseTimelineSearchInput()" aria-label="Search the timeline" autocomplete="off" spellcheck="false">
                                                         </div>
-                                                        <select id="caseTimelineEvidenceSelect" class="form-select form-select-sm w-auto" onchange="renderCaseTimeline()" aria-label="Evidence item">
-                                                            <option value="__all__">All Evidence Items</option>
-                                                        </select>
-                                                        <select id="caseTimelineYearSelect" class="form-select form-select-sm w-auto" onchange="onCaseTimelineYearChange()" aria-label="Year">
-                                                            <option value="__all__">All Years</option>
-                                                        </select>
-                                                        <select id="caseTimelineMonthSelect" class="form-select form-select-sm w-auto" onchange="onCaseTimelineMonthChange()" disabled aria-label="Month">
-                                                            <option value="__all__">All Months</option>
-                                                        </select>
-                                                        <select id="caseTimelineContactSelect" class="form-select form-select-sm w-auto" style="max-width: 220px;" onchange="renderCaseTimeline()" aria-label="Contact" title="Filter to only the rows involving a specific correlated contact (from the Pattern of Life tab's Contact Correlation) - a person's SMS/calls/emails/calendar invites all resolve to the same entry here, even when they used more than one identity (phone + email).">
-                                                            <option value="__all__">All Contacts</option>
-                                                        </select>
-                                                        <div class="ms-auto d-flex align-items-center gap-2">
-                                                            <button type="button" id="caseTimelineSortBtn" class="btn btn-sm btn-outline-light text-nowrap" onclick="toggleCaseTimelineSort()" title="Toggle newest-first / oldest-first"><i class="bi bi-sort-down me-1"></i>Newest first</button>
-                                                            <button type="button" class="btn btn-sm btn-outline-light text-nowrap" onclick="resetCaseTimelineFilters()" title="Clear search, filters and zoom"><i class="bi bi-arrow-counterclockwise me-1"></i>Reset</button>
-                                                            <button type="button" class="btn btn-sm btn-outline-info text-nowrap" onclick="exportCaseTimelineCsv()" title="Download every row matching the current filters (not just the rows rendered so far)"><i class="bi bi-download me-1"></i>CSV</button>
-                                                        </div>
+                                                        <button type="button" id="caseTimelineFiltersBtn" class="btn btn-sm btn-outline-light text-nowrap" aria-expanded="false" aria-controls="caseTimelineFilters" onclick="toggleCaseTimelineFilters()"><i class="bi bi-funnel me-1"></i>Filters<span class="timeline-filter-count"></span></button>
+                                                        <button type="button" id="caseTimelineSortBtn" class="btn btn-sm btn-outline-light text-nowrap" onclick="toggleCaseTimelineSort()" title="Toggle newest-first / oldest-first"><i class="bi bi-sort-down me-1"></i>Newest first</button>
+                                                        <button type="button" class="btn btn-sm btn-outline-light text-nowrap" onclick="resetCaseTimelineFilters()" title="Clear search, filters and zoom"><i class="bi bi-arrow-counterclockwise me-1"></i>Reset</button>
+                                                        <button type="button" class="btn btn-sm btn-outline-info text-nowrap" onclick="exportCaseTimelineCsv()" title="Download every row matching the current filters (not just the rows rendered so far)"><i class="bi bi-download me-1"></i>CSV</button>
+                                                        <button type="button" id="caseTimelineFullBtn" class="btn btn-sm btn-outline-light" aria-pressed="false" onclick="toggleCaseTimelineFull()" title="Fill the screen with the timeline" aria-label="Fill the screen with the timeline"><i class="bi bi-arrows-fullscreen"></i></button>
+                                                        <i class="bi bi-info-circle text-subtle" style="cursor:help;" data-bs-toggle="tooltip" data-bs-placement="bottom" tabindex="0" role="button"
+                                                           title="Every acquired image's MACB filesystem timeline (plus real file timestamps from a mobile pull/backup or Logical Acquisition folder), merged with parsed browser/registry/event-log/mobile-app artifacts - evidence pulled from the drive/phone itself, not examiner workflow entries (see the Case Notes &amp; Custody Log tab for those). A large image's MACB data can run to thousands of rows: search, or narrow by category, evidence item, year/month or contact. Click a bar in the chart to see that period in the table, or drag across the chart to zoom into it."></i>
                                                     </div>
-                                                    <div class="case-timeline-chiprow d-flex flex-wrap align-items-center gap-2 mb-2 small">
+                                                    <div id="caseTimelineFilters" class="case-timeline-filters mb-2 small">
+                                                        <label class="ctl-field"><span>Evidence</span>
+                                                            <select id="caseTimelineEvidenceSelect" class="form-select form-select-sm" onchange="renderCaseTimeline()">
+                                                                <option value="__all__">All items</option>
+                                                            </select></label>
+                                                        <label class="ctl-field"><span>Contact</span>
+                                                            <select id="caseTimelineContactSelect" class="form-select form-select-sm" onchange="renderCaseTimeline()" title="Filter to only the rows involving a specific correlated contact (from the Pattern of Life tab's Contact Correlation) - a person's SMS/calls/emails/calendar invites all resolve to the same entry here, even when they used more than one identity (phone + email).">
+                                                                <option value="__all__">All Contacts</option>
+                                                            </select></label>
+                                                        <label class="ctl-field"><span>Year</span>
+                                                            <select id="caseTimelineYearSelect" class="form-select form-select-sm" onchange="onCaseTimelineYearChange()">
+                                                                <option value="__all__">All Years</option>
+                                                            </select></label>
+                                                        <label class="ctl-field"><span>Month</span>
+                                                            <select id="caseTimelineMonthSelect" class="form-select form-select-sm" onchange="onCaseTimelineMonthChange()" disabled>
+                                                                <option value="__all__">All Months</option>
+                                                            </select></label>
+                                                        <label class="ctl-field"><span>From</span>
+                                                            <input type="datetime-local" id="caseTimelineFrom" class="form-control form-control-sm" onchange="onCaseTimelineRangeChange('caseTimelineFrom')"></label>
+                                                        <label class="ctl-field"><span>To</span>
+                                                            <input type="datetime-local" id="caseTimelineTo" class="form-control form-control-sm" onchange="onCaseTimelineRangeChange('caseTimelineTo')"></label>
+                                                    </div>
+                                                    <div class="case-timeline-chiprow d-flex align-items-center gap-2 mb-2 small" tabindex="0" role="group" aria-label="What to show">
+                                                        <button type="button" id="caseTimelineFlaggedBtn" class="btn btn-xs btn-outline-danger text-nowrap" style="display:none;" aria-pressed="false" onclick="toggleCaseTimelineFlagged()" title="Records that say something is wrong: a cleared log, a moved clock, malware, a watch list match"><i class="bi bi-flag me-1"></i>Flagged <span class="timeline-flag-count"></span></button>
                                                         <!-- Category checkboxes are built from the timeline response's own
                                                              `categories` list by renderCaseTimelineCategoryFilters() (2026-09-15),
                                                              never hardcoded here - a second copy of routes/reporting.py's
                                                              CASE_TIMELINE_CATEGORIES is the two-copies trap CLAUDE.md warns about. -->
                                                         <span id="caseTimelineCategoryFilters" style="display:contents;"></span>
+                                                        <span class="ctl-divider" aria-hidden="true"></span>
+                                                        <button type="button" class="btn btn-xs btn-outline-light text-nowrap" onclick="setCaseTimelineCategoryFilter(null)">All</button>
+                                                        <button type="button" class="btn btn-xs btn-outline-light text-nowrap" onclick="setCaseTimelineCategoryFilter(['Communications','Web Activity','Social Media'])">Phone activity</button>
+                                                        <button type="button" class="btn btn-xs btn-outline-light text-nowrap" onclick="setCaseTimelineCategoryFilter(['Web Activity','Programs','Logons &amp; Accounts','Files Opened'])">Computer activity</button>
+                                                        <label id="caseTimelineCopyTimesWrap" class="case-timeline-chip" style="display:none;" title="Accessed and changed times set when this station copied or read the files. They say nothing about the evidence, so they start hidden."><input type="checkbox" id="caseTimelineCopyTimes" class="form-check-input" onchange="renderCaseTimeline()">Station copy times <span class="timeline-copy-count ctl-count"></span></label>
                                                     </div>
-                                                    <div class="case-timeline-presets d-flex flex-wrap align-items-center gap-2 mb-2 small">
-                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(null)">All</button>
-                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(['Communications','Web Activity','Social Media'])">Phone activity</button>
-                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(['Web Activity','Programs','Logons &amp; Accounts','Files Opened'])">Computer activity</button>
-                                                        <button type="button" id="caseTimelineFlaggedBtn" class="btn btn-xs btn-outline-danger text-nowrap" style="display:none;" aria-pressed="false" onclick="toggleCaseTimelineFlagged()" title="Records that say something is wrong: a cleared log, a moved clock, malware, a watch list match"><i class="bi bi-flag me-1"></i>Flagged <span class="timeline-flag-count"></span></button>
-                                                        <label id="caseTimelineCopyTimesWrap" class="text-subtle" style="display:none;" title="Accessed and changed times set when this station copied or read the files. They say nothing about the evidence, so they start hidden."><input type="checkbox" id="caseTimelineCopyTimes" class="form-check-input me-1" onchange="renderCaseTimeline()">Station copy times (<span class="timeline-copy-count"></span>)</label>
-                                                    </div>
-                                                    <div class="case-timeline-chart-box border border-secondary rounded-2 mb-2 p-2 bg-app-dark"><canvas id="caseTimelineChart"></canvas></div>
-                                                    <div id="caseTimelineZoomIndicator" class="small mb-2 d-none align-items-center flex-wrap gap-2">
-                                                        <span class="badge bg-primary"><i class="bi bi-zoom-in me-1"></i>Chart zoomed to <span class="timeline-zoom-label"></span></span>
-                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="zoomOutCaseTimeline()"><i class="bi bi-zoom-out me-1"></i>Zoom Out</button>
-                                                    </div>
-                                                    <div id="caseTimelineFilterIndicator" class="small mb-2 d-none align-items-center flex-wrap gap-2">
-                                                        <span class="badge bg-info text-dark">Table filtered to <span class="timeline-filter-label"></span></span>
-                                                        <button type="button" id="caseTimelineZoomInBtn" class="btn btn-xs btn-outline-info" onclick="zoomIntoCaseTimelineBucket()"><i class="bi bi-zoom-in me-1"></i>Zoom In</button>
-                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="clearCaseTimelineBucketFilter()">Clear</button>
-                                                    </div>
+                                                    <div class="case-timeline-chart-box border border-secondary rounded-2 mb-2 p-2 bg-app-dark"><canvas id="caseTimelineChart" role="img" aria-label="Events over time. The table below lists the same events."></canvas></div>
                                                     <div id="caseTimelineNotes" class="small text-warning mb-2 collapsed" style="display:none;" role="button" tabindex="0" title="Tap to show or hide the full note" onclick="this.classList.toggle('collapsed')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.classList.toggle('collapsed');}"></div>
                                                     <div class="d-flex align-items-center flex-wrap gap-2 small mb-1">
+                                                        <div id="caseTimelinePeriod" class="d-none align-items-center flex-wrap gap-2">
+                                                            <span class="ctl-period"><i class="bi bi-calendar-range me-1"></i><span class="timeline-period-label"></span></span>
+                                                            <button type="button" id="caseTimelineZoomInBtn" class="btn btn-xs btn-outline-info text-nowrap" onclick="zoomIntoCaseTimelineBucket()"><i class="bi bi-zoom-in me-1"></i>Zoom in</button>
+                                                            <button type="button" id="caseTimelineZoomOutBtn" class="btn btn-xs btn-outline-light text-nowrap" onclick="zoomOutCaseTimeline()"><i class="bi bi-zoom-out me-1"></i>Back</button>
+                                                            <button type="button" class="btn btn-xs btn-outline-light text-nowrap" onclick="clearCaseTimelinePeriod()"><i class="bi bi-x-lg me-1"></i>Whole case</button>
+                                                        </div>
                                                         <span id="caseTimelineSummary" class="text-subtle" aria-live="polite"></span>
                                                         <span class="ms-auto d-flex align-items-center gap-2">
                                                             <span id="caseTimelineBuiltAt" class="text-subtle"></span>

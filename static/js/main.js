@@ -17996,16 +17996,19 @@ function renderCaseTimelineCategoryFilters(categories) {
     host.innerHTML = '';
     (categories || []).forEach((category) => {
         const label = document.createElement('label');
-        label.className = 'text-subtle case-timeline-chip';
+        label.className = 'case-timeline-chip';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.className = 'form-check-input me-1 case-timeline-category-check';
+        cb.className = 'form-check-input case-timeline-category-check';
         cb.value = category;
         cb.checked = !previouslyUnchecked.has(category);
         cb.onchange = () => renderCaseTimeline();
         label.appendChild(cb);
         label.appendChild(_caseTimelineSwatch(category));
         label.appendChild(document.createTextNode(category));  // server-supplied label - text node only
+        const count = document.createElement('span');
+        count.className = 'ctl-count';
+        label.appendChild(count);
         host.appendChild(label);
     });
 }
@@ -18041,7 +18044,7 @@ function populateCaseTimelineEvidenceFilter(events) {
     sel.innerHTML = '';
     const allOpt = document.createElement('option');
     allOpt.value = '__all__';
-    allOpt.textContent = 'All Evidence Items';
+    allOpt.textContent = 'All items';
     sel.appendChild(allOpt);
     ids.forEach((id) => {
         const opt = document.createElement('option');
@@ -18132,6 +18135,8 @@ let caseTimelineBuckets = [];        // the chart's current bucket list, index-a
 function pickTimelineGranularity(minTs, maxTs) {
     const spanSeconds = maxTs - minTs;
     const DAY = 86400;
+    if (spanSeconds <= 7200) return 'minute';
+    if (spanSeconds <= 43200) return 'tenmin';
     if (spanSeconds <= 2 * DAY) return 'hour';
     if (spanSeconds <= 60 * DAY) return 'day';
     if (spanSeconds <= 2 * 365 * DAY) return 'week';
@@ -18143,7 +18148,10 @@ function pickTimelineGranularity(minTs, maxTs) {
 
 function timelineBucketStart(epochMs, granularity) {
     const d = new Date(epochMs);
-    if (granularity === 'hour') { d.setMinutes(0, 0, 0); return d; }
+    const minutes = { minute: 1, tenmin: 10, hour: 60 }[granularity];
+    // Counted back from the moment itself: setMinutes() puts the second 1 AM of
+    // an autumn clock change into the first one.
+    if (minutes) return new Date(epochMs - (d.getMinutes() % minutes) * 60000 - d.getSeconds() * 1000 - d.getMilliseconds());
     d.setHours(0, 0, 0, 0);
     if (granularity === 'day') return d;
     if (granularity === 'week') { d.setDate(d.getDate() - d.getDay()); return d; } // week starts Sunday
@@ -18154,8 +18162,10 @@ function timelineBucketStart(epochMs, granularity) {
 
 function timelineBucketEnd(start, granularity) {
     const d = new Date(start);
-    if (granularity === 'hour') d.setHours(d.getHours() + 1);
-    else if (granularity === 'day') d.setDate(d.getDate() + 1);
+    if (granularity === 'minute') return new Date(d.getTime() + 60000);
+    if (granularity === 'tenmin') return new Date(d.getTime() + 600000);
+    if (granularity === 'hour') return new Date(d.getTime() + 3600000); // not setHours(): that skips or repeats an hour on a clock change
+    if (granularity === 'day') d.setDate(d.getDate() + 1);
     else if (granularity === 'week') d.setDate(d.getDate() + 7);
     else if (granularity === 'year') d.setFullYear(d.getFullYear() + 1);
     else d.setMonth(d.getMonth() + 1);
@@ -18163,11 +18173,31 @@ function timelineBucketEnd(start, granularity) {
 }
 
 function timelineBucketLabel(start, granularity) {
+    if (granularity === 'minute' || granularity === 'tenmin') return start.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
     if (granularity === 'hour') return start.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric' });
     if (granularity === 'day') return start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
     if (granularity === 'week') return `Wk of ${start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
     if (granularity === 'year') return String(start.getFullYear());
     return start.toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+}
+
+// The same period in full, for the tooltip and the period bar: an axis label
+// has no year, and two weeks a year apart read the same.
+function timelineBucketFullLabel(start, granularity) {
+    const day = { year: 'numeric', month: 'short', day: 'numeric' };
+    if (granularity === 'month' || granularity === 'year') return timelineBucketLabel(start, granularity);
+    if (granularity === 'week') return `Week of ${start.toLocaleDateString(undefined, day)}`;
+    if (granularity === 'day') return start.toLocaleDateString(undefined, { ...day, weekday: 'short' });
+    return start.toLocaleString(undefined, { ...day, hour: 'numeric', minute: '2-digit' });
+}
+
+// A dead clock battery stamps 1970 or 1980 and a wrong clock can stamp 2098.
+// A handful of those stretched the axis over a century and squeezed the whole
+// case into one bar, and put a 2098 record at the top of the list. They stay
+// in the table and the export, after everything else.
+const CASE_TIMELINE_EARLIEST = Date.UTC(1990, 0, 1) / 1000;
+function _caseTimelineImpossibleDate(e) {
+    return e.timestamp < CASE_TIMELINE_EARLIEST || e.timestamp > Date.now() / 1000 + 2 * 86400;
 }
 
 function renderCaseTimelineChart(rows) {
@@ -18197,7 +18227,7 @@ function renderCaseTimelineChart(rows) {
         const start = timelineBucketStart(e.timestamp * 1000, granularity);
         const key = start.getTime();
         if (!bucketMap.has(key)) {
-            bucketMap.set(key, { start, end: timelineBucketEnd(start, granularity), label: timelineBucketLabel(start, granularity), counts: {}, suspiciousCount: 0 });
+            bucketMap.set(key, { start, end: timelineBucketEnd(start, granularity), label: timelineBucketLabel(start, granularity), full: timelineBucketFullLabel(start, granularity), counts: {}, suspiciousCount: 0 });
         }
         const bucket = bucketMap.get(key);
         bucket.counts[e.category] = (bucket.counts[e.category] || 0) + 1;
@@ -18227,7 +18257,8 @@ function renderCaseTimelineChart(rows) {
             const key = cursor.getTime();
             filled.push(byStart.get(key) || {
                 start: new Date(cursor), end: timelineBucketEnd(cursor, granularity),
-                label: timelineBucketLabel(cursor, granularity), counts: {}, suspiciousCount: 0,
+                label: timelineBucketLabel(cursor, granularity), full: timelineBucketFullLabel(cursor, granularity),
+                counts: {}, suspiciousCount: 0,
             });
             cursor = timelineBucketEnd(cursor, granularity);
         }
@@ -18238,7 +18269,11 @@ function renderCaseTimelineChart(rows) {
         caseTimelineBuckets = present;
     }
 
-    const labels = caseTimelineBuckets.map((b) => b.label);
+    // Over a year end, "Wk of Feb 23" does not say which February.
+    const crossesYear = granularity === 'week' && caseTimelineBuckets.length
+        && caseTimelineBuckets[0].start.getFullYear() !== caseTimelineBuckets[caseTimelineBuckets.length - 1].start.getFullYear();
+    const labels = caseTimelineBuckets.map((b) => (crossesYear
+        ? b.start.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : b.label));
     // The bar the table is filtered to stays full colour and the rest dim,
     // so the chart shows which period the table below is showing.
     const sel = caseTimelineBucketFilter;
@@ -18304,7 +18339,8 @@ function renderCaseTimelineChart(rows) {
                     filter: (item) => item.raw > 0,
                     itemSort: (a, b) => b.raw - a.raw,
                     callbacks: {
-                        title: (items) => (items[0] ? caseTimelineBuckets[items[0].dataIndex]?.label : '') || '',
+                        title: (items) => (items[0] ? caseTimelineBuckets[items[0].dataIndex]?.full : '') || '',
+                        footer: (items) => (items.length > 1 ? `Total: ${items.reduce((n, i) => n + i.raw, 0).toLocaleString()}` : ''),
                         afterBody: (items) => {
                             const b = items[0] ? caseTimelineBuckets[items[0].dataIndex] : null;
                             return b && b.suspiciousCount ? [`⚠ ${b.suspiciousCount} flagged event(s) here`] : [];
@@ -18314,12 +18350,13 @@ function renderCaseTimelineChart(rows) {
             },
             onClick: (evt, elements) => {
                 if (!elements.length) return;
+                if (caseTimelineDrag.justSelected) return; // the click that ends a drag
                 const bucket = caseTimelineBuckets[elements[0].index];
                 if (!bucket) return;
                 const start = bucket.start.getTime() / 1000;
                 // Tapping the selected bar again clears the selection.
                 caseTimelineBucketFilter = (caseTimelineBucketFilter && caseTimelineBucketFilter.start === start)
-                    ? null : { start, end: bucket.end.getTime() / 1000, label: bucket.label };
+                    ? null : { start, end: bucket.end.getTime() / 1000, label: bucket.full };
                 renderCaseTimeline();
             },
         },
@@ -18351,9 +18388,137 @@ function renderCaseTimelineChart(rows) {
                 });
                 ctx.restore();
             },
+        }, {
+            id: 'caseTimelineDragBand',
+            afterDraw(chart) {
+                if (!caseTimelineDrag.active) return;
+                const { top, height } = chart.chartArea;
+                const x = Math.min(caseTimelineDrag.from, caseTimelineDrag.to);
+                chart.ctx.save();
+                chart.ctx.fillStyle = 'rgba(34, 211, 238, 0.22)';
+                chart.ctx.fillRect(x, top, Math.abs(caseTimelineDrag.to - caseTimelineDrag.from), height);
+                chart.ctx.restore();
+            },
         }],
     });
+    _bindCaseTimelineDrag(canvas);
 }
+
+// Drag across the chart to zoom to that period.
+const CASE_TIMELINE_DRAG_MIN_PX = 10; // less is a tap that wobbled
+const caseTimelineDrag = { active: false, from: 0, to: 0, pointer: null, justSelected: false };
+let caseTimelineDragBound = false;
+function _bindCaseTimelineDrag(canvas) {
+    if (caseTimelineDragBound) return;
+    caseTimelineDragBound = true;
+    const at = (ev) => {
+        const area = caseTimelineChart.chartArea;
+        return Math.max(area.left, Math.min(area.right, ev.clientX - canvas.getBoundingClientRect().left));
+    };
+    const stop = () => {
+        caseTimelineDrag.pointer = null;
+        if (!caseTimelineDrag.active) return;
+        caseTimelineDrag.active = false;
+        if (caseTimelineChart) caseTimelineChart.draw();
+    };
+    canvas.addEventListener('pointerdown', (ev) => {
+        if (!caseTimelineChart || ev.button !== 0) return;
+        caseTimelineDrag.pointer = ev.pointerId;
+        caseTimelineDrag.justSelected = false;
+        caseTimelineDrag.from = caseTimelineDrag.to = at(ev);
+    });
+    canvas.addEventListener('pointermove', (ev) => {
+        if (caseTimelineDrag.pointer !== ev.pointerId || !caseTimelineChart) return;
+        caseTimelineDrag.to = at(ev);
+        if (!caseTimelineDrag.active && Math.abs(caseTimelineDrag.to - caseTimelineDrag.from) >= CASE_TIMELINE_DRAG_MIN_PX) {
+            caseTimelineDrag.active = true;
+            canvas.setPointerCapture(ev.pointerId);
+        }
+        if (caseTimelineDrag.active) caseTimelineChart.draw();
+    });
+    canvas.addEventListener('pointerup', (ev) => {
+        if (caseTimelineDrag.pointer !== ev.pointerId || !caseTimelineChart) return;
+        const wasDrag = caseTimelineDrag.active;
+        const scale = caseTimelineChart.scales.x;
+        const [a, b] = [caseTimelineDrag.from, caseTimelineDrag.to].sort((x, y) => x - y)
+            .map((x) => caseTimelineBuckets[Math.max(0, Math.min(caseTimelineBuckets.length - 1, scale.getValueForPixel(x)))]);
+        stop();
+        if (!wasDrag || !a || !b) return;
+        caseTimelineDrag.justSelected = true;
+        setTimeout(() => { caseTimelineDrag.justSelected = false; }, 50);
+        caseTimelineZoomTo(a.start.getTime() / 1000, b.end.getTime() / 1000);
+    });
+    canvas.addEventListener('pointercancel', stop);
+}
+
+function _caseTimelineRangeLabel(start, end) {
+    const text = (t) => _caseTimelineFormatTs(t).slice(0, 16);
+    if (start === null) return `before ${text(end)}`;
+    if (end === null) return `from ${text(start)}`;
+    return `${text(start)} to ${text(end)}`;
+}
+
+function caseTimelineZoomTo(start, end, label) {
+    caseTimelineZoomStack.push({ start, end, label: label || _caseTimelineRangeLabel(start, end) });
+    caseTimelineBucketFilter = null;
+    renderCaseTimeline();
+}
+
+// From / To. Either can stand alone. They show whatever period is on screen,
+// so a zoom made on the chart can be corrected to the minute here.
+function onCaseTimelineRangeChange(changed) {
+    const read = (id) => {
+        const v = document.getElementById(id).value;
+        const t = v ? new Date(v).getTime() / 1000 : null;
+        return Number.isFinite(t) ? t : null;
+    };
+    const start = read('caseTimelineFrom');
+    let end = read('caseTimelineTo');
+    if (start !== null && end !== null && end <= start) {
+        // Moving to another period one field at a time passes through this.
+        // The field just changed wins and the other one opens up.
+        if (changed === 'caseTimelineTo') { _setCaseTimelineRange(null, end); return; }
+        end = null;
+    }
+    _setCaseTimelineRange(start, end);
+}
+
+function _setCaseTimelineRange(start, end) {
+    const yearSel = document.getElementById('caseTimelineYearSelect');
+    if (yearSel) yearSel.value = '__all__';
+    populateCaseTimelineMonthFilter();
+    caseTimelineBucketFilter = null;
+    caseTimelineZoomStack = start === null && end === null ? []
+        : [{ start, end, label: _caseTimelineRangeLabel(start, end) }];
+    renderCaseTimeline();
+}
+
+function _caseTimelineInRange(e, range) {
+    return (range.start === null || e.timestamp >= range.start) && (range.end === null || e.timestamp < range.end);
+}
+
+function toggleCaseTimelineFilters() {
+    const open = document.getElementById('caseTimelineFilters').classList.toggle('open');
+    const btn = document.getElementById('caseTimelineFiltersBtn');
+    btn.setAttribute('aria-expanded', String(open));
+    btn.classList.toggle('active', open);
+}
+
+function toggleCaseTimelineFull(on) {
+    const pane = document.getElementById('repTimelinePane');
+    const btn = document.getElementById('caseTimelineFullBtn');
+    const full = pane.classList.toggle('timeline-full', on);
+    btn.setAttribute('aria-pressed', String(full));
+    const label = full ? 'Leave full screen' : 'Fill the screen with the timeline';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.firstElementChild.className = full ? 'bi bi-fullscreen-exit' : 'bi bi-arrows-fullscreen';
+    document.getElementById('caseTimelineScroll').scrollTop = 0;
+}
+document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !document.querySelector('.modal.show')
+        && document.getElementById('repTimelinePane')?.classList.contains('timeline-full')) toggleCaseTimelineFull(false);
+});
 
 // Describes the filters currently narrowing the table, for the CSV export's
 // own note (2026-09-15). The export writes caseTimelineFilteredRows - the
@@ -18400,8 +18565,12 @@ function _caseTimelineActiveFilterSummary() {
     return 'This export is FILTERED and is not the case\'s full timeline. Active filters - ' + parts.join('; ') + '.';
 }
 
-function clearCaseTimelineBucketFilter() {
+function clearCaseTimelinePeriod() {
     caseTimelineBucketFilter = null;
+    caseTimelineZoomStack = [];
+    const yearSel = document.getElementById('caseTimelineYearSelect');
+    if (yearSel) yearSel.value = '__all__';
+    populateCaseTimelineMonthFilter();
     renderCaseTimeline();
 }
 
@@ -18471,9 +18640,10 @@ function _caseTimelineScopeParams(zoom) {
     }
     const range = caseTimelineBucketFilter || zoom;
     if (range) { from = range.start; to = range.end; }
-    if (from === null && !caseTimelineSearchTerms.length) return null;
+    if (from === null && to === null && !caseTimelineSearchTerms.length) return null;
     const params = new URLSearchParams({ case_folder: activeCase.case_folder, file_times: '0' });
-    if (from !== null) { params.set('from', from); params.set('to', to); }
+    if (from !== null) params.set('from', from);
+    if (to !== null) params.set('to', to);
     caseTimelineSearchTerms.forEach((t) => params.append('q', t));
     return params.toString();
 }
@@ -18506,11 +18676,11 @@ function _caseTimelineEvents() {
 
 // What is missing from the view on screen: the period's own record caps once
 // they are loaded, plus whatever the file-time walk left out.
-function _caseTimelineScopeData() {
+function _caseTimelineScopeData(allCategories) {
     const base = (caseTimelineCache && caseTimelineCache.truncation_reasons) || {};
     const loaded = caseTimelineScope && caseTimelineScope.data ? caseTimelineScope.data.truncation_reasons : base;
     const hidden = new Set([...document.querySelectorAll('.case-timeline-category-check:not(:checked)')].map((el) => el.value));
-    return { truncation_reasons: { ...base, capped_types: (loaded.capped_types || []).filter((c) => !hidden.has(c.category)) } };
+    return { truncation_reasons: { ...base, capped_types: (loaded.capped_types || []).filter((c) => allCategories || !hidden.has(c.category)) } };
 }
 
 function _caseTimelineIncomplete() {
@@ -18649,7 +18819,7 @@ function zoomIntoCaseTimelineBucket() {
 }
 
 function zoomOutCaseTimeline() {
-    caseTimelineZoomStack.pop();
+    if (!caseTimelineBucketFilter) caseTimelineZoomStack.pop();
     caseTimelineBucketFilter = null;
     renderCaseTimeline();
 }
@@ -18821,12 +18991,14 @@ function _caseTimelineUpdateSummary() {
     const total = caseTimelineFilteredRows.length;
     const loaded = caseTimelineCache ? caseTimelineCache.events.length : 0;
     const day = (e) => _caseTimelineFormatTs(e.timestamp).slice(0, 10).replace(/-/g, '\u2011'); // no wrap inside a date
-    const [first, last] = total ? [caseTimelineFilteredRows[0], caseTimelineFilteredRows[total - 1]].map(day).sort() : [];
+    const dated = total - caseTimelineImpossibleCount;
+    const [first, last] = total ? [caseTimelineFilteredRows[0], caseTimelineFilteredRows[dated - 1]].map(day).sort() : [];
     const summary = document.getElementById('caseTimelineSummary');
     if (summary) {
         summary.textContent = loaded === 0 ? '' : total === 0 ? `0 of ${loaded.toLocaleString()} events match`
             : `${caseTimelineRenderedCount.toLocaleString()} of ${total.toLocaleString()} events, `
-              + (first === last ? first : `${first} to ${last}`);
+              + (first === last ? first : `${first} to ${last}`)
+              + (caseTimelineImpossibleCount ? `, and ${caseTimelineImpossibleCount.toLocaleString()} with an impossible date at the end` : '');
     }
     const more = document.getElementById('caseTimelineMore');
     if (more) {
@@ -18849,6 +19021,48 @@ function _bindCaseTimelineScroll() {
             appendCaseTimelinePage();
         }
     }, { passive: true });
+}
+
+let caseTimelineImpossibleCount = 0; // rows sorted to the end for their date
+
+function _renderCaseTimelineChipCounts(rows) {
+    const counts = {};
+    rows.forEach((e) => { counts[e.category] = (counts[e.category] || 0) + 1; });
+    const inCase = new Set(_caseTimelineEvents().map((e) => e.category));
+    const capped = new Set(_caseTimelineScopeData(true).truncation_reasons.capped_types.map((c) => c.category));
+    document.querySelectorAll('.case-timeline-category-check').forEach((cb) => {
+        const label = cb.closest('label');
+        // A phone case has no programs or logons: no chip for what is not there.
+        label.style.display = inCase.has(cb.value) ? '' : 'none';
+        label.querySelector('.ctl-count').textContent = (counts[cb.value] || 0).toLocaleString() + (capped.has(cb.value) ? '+' : '');
+        label.title = capped.has(cb.value) ? 'More records exist than are loaded. Pick a period or search to load them all.' : '';
+    });
+}
+
+function _renderCaseTimelinePeriod(zoom) {
+    const parts = [];
+    if (caseTimelineYearFilter !== '__all__') {
+        parts.push(caseTimelineMonthFilter === '__all__' ? caseTimelineYearFilter
+            : `${CASE_TIMELINE_MONTH_NAMES[Number(caseTimelineMonthFilter)]} ${caseTimelineYearFilter}`);
+    }
+    if (zoom) parts.push(zoom.label);
+    if (caseTimelineBucketFilter) parts.push(caseTimelineBucketFilter.label);
+    const bar = document.getElementById('caseTimelinePeriod');
+    _caseTimelineShow(bar, parts.length > 0);
+    if (bar) bar.querySelector('.timeline-period-label').textContent = parts.join(' \u203a ');
+    const show = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? '' : 'none'; };
+    // A one-minute bar is already the finest.
+    show('caseTimelineZoomInBtn', !!caseTimelineBucketFilter && caseTimelineGranularity !== 'minute');
+    show('caseTimelineZoomOutBtn', parts.length > 1 || caseTimelineZoomStack.length > 1);
+    const range = caseTimelineBucketFilter || zoom || {};
+    [['caseTimelineFrom', range.start], ['caseTimelineTo', range.end]].forEach(([id, t]) => {
+        const el = document.getElementById(id);
+        if (el) el.value = Number.isFinite(t) ? _caseTimelineFormatTs(t).slice(0, 16).replace(' ', 'T') : '';
+    });
+    const used = [caseTimelineEvidenceFilter, caseTimelineContactFilter, caseTimelineYearFilter, caseTimelineMonthFilter]
+        .filter((v) => v !== '__all__').length + (zoom ? 1 : 0);
+    const badge = document.querySelector('#caseTimelineFiltersBtn .timeline-filter-count');
+    if (badge) badge.textContent = used ? ` (${used})` : '';
 }
 
 function renderCaseTimeline() {
@@ -18877,8 +19091,7 @@ function renderCaseTimeline() {
     const all = _caseTimelineEvents();
     _renderCaseTimelineToggles(all);
     const showCopyTimes = !!document.getElementById('caseTimelineCopyTimes')?.checked;
-    let rows = all.filter((e) => enabledCategories.has(e.category) && (showCopyTimes || !e.station_time)
-        && (!caseTimelineFlaggedOnly || e.flag));
+    let rows = all.filter((e) => (showCopyTimes || !e.station_time) && (!caseTimelineFlaggedOnly || e.flag));
     if (caseTimelineEvidenceFilter !== '__all__') {
         rows = rows.filter((e) => e.evidence_id === caseTimelineEvidenceFilter);
     }
@@ -18896,28 +19109,19 @@ function renderCaseTimeline() {
     if (caseTimelineSearchTerms.length) {
         rows = rows.filter((e) => { const hay = _caseTimelineHay(e); return caseTimelineSearchTerms.every((t) => hay.includes(t)); });
     }
-    if (zoom) rows = rows.filter((e) => e.timestamp >= zoom.start && e.timestamp < zoom.end);
+    if (zoom) rows = rows.filter((e) => _caseTimelineInRange(e, zoom));
+    // Counted before the category filter, so a chip that is off still says how
+    // much it would add.
+    _renderCaseTimelineChipCounts(caseTimelineBucketFilter ? rows.filter((e) => _caseTimelineInRange(e, caseTimelineBucketFilter)) : rows);
+    rows = rows.filter((e) => enabledCategories.has(e.category));
     // The chart gets everything except the bar-click drill-down below, so
     // every bar stays clickable; pickTimelineGranularity() re-buckets from
     // whatever span it is handed, which is what makes year/month and zoom
     // "condense" the view.
-    renderCaseTimelineChart(rows);
-
-    const zoomIndicator = document.getElementById('caseTimelineZoomIndicator');
-    _caseTimelineShow(zoomIndicator, !!zoom);
-    if (zoom && zoomIndicator) {
-        zoomIndicator.querySelector('.timeline-zoom-label').textContent = caseTimelineZoomStack.map((z) => z.label).join(' › ');
-    }
-
-    const filterIndicator = document.getElementById('caseTimelineFilterIndicator');
-    if (caseTimelineBucketFilter) {
-        rows = rows.filter((e) => e.timestamp >= caseTimelineBucketFilter.start && e.timestamp < caseTimelineBucketFilter.end);
-        if (filterIndicator) filterIndicator.querySelector('.timeline-filter-label').textContent = caseTimelineBucketFilter.label;
-    }
-    _caseTimelineShow(filterIndicator, !!caseTimelineBucketFilter);
-    const zoomInBtn = document.getElementById('caseTimelineZoomInBtn');
-    // An hour bar is already the finest bucket - zooming would plot one bar.
-    if (zoomInBtn) zoomInBtn.style.display = caseTimelineGranularity === 'hour' ? 'none' : '';
+    const plausible = rows.filter((e) => !_caseTimelineImpossibleDate(e));
+    renderCaseTimelineChart(plausible.length ? plausible : rows);
+    if (caseTimelineBucketFilter) rows = rows.filter((e) => _caseTimelineInRange(e, caseTimelineBucketFilter));
+    _renderCaseTimelinePeriod(zoom);
 
     // Name the zone the Timestamp column is in (2026-09-15) - the kiosk and
     // a remote analyst's laptop render the same value in different zones.
@@ -18925,6 +19129,9 @@ function renderCaseTimeline() {
     if (tzLabelEl) tzLabelEl.textContent = `(${_browserTimeZoneLabel()})`;
 
     if (caseTimelineSortAsc) rows.reverse(); // rows is always a fresh array from .filter() above
+    const impossible = rows.filter(_caseTimelineImpossibleDate);
+    caseTimelineImpossibleCount = impossible.length < rows.length ? impossible.length : 0;
+    if (caseTimelineImpossibleCount) rows = [...rows.filter((e) => !_caseTimelineImpossibleDate(e)), ...impossible];
     caseTimelineFilteredRows = rows; // every matching row - CSV export reads this, paging only limits what is drawn
 
     if (notesEl) {
