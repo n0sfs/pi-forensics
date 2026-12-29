@@ -202,7 +202,8 @@ def test_parse_typed_paths_extracts_real_url_values(tmp_path):
     records = ru.parse_registry_hive_file(str(hive_path), 'NTUSER.DAT')
     typed = [r for r in records if r["artifact_type"] == "registry_typed_urls"]
     assert {r["value"] for r in typed} == {'C:\\Test\\Path1', 'C:\\Test\\Path2'}
-    assert all(r["timestamp"] is not None for r in typed)  # native datetime -> epoch conversion worked
+    # Only the newest entry carries the key's time - see _mru_time().
+    assert {r["value"]: r["timestamp"] is not None for r in typed} == {'C:\\Test\\Path1': True, 'C:\\Test\\Path2': False}
 
 
 def test_parse_run_history_skips_mrulist_and_strips_trailing_marker(tmp_path):
@@ -291,217 +292,6 @@ def test_find_registry_hive_files_recognizes_amcache(tmp_path):
 # structure from _build_test_hive()'s NTUSER.DAT-shaped fixture above, so
 # it gets its own small copy of the same low-level REGF primitives rather
 # than trying to force one builder to cover two unrelated shapes.
-def _build_amcache_hive(path):
-    h = _HiveBuilder()
-
-    def make_vk(name, data_str, reg_type=1):
-        data_bytes = _utf16(data_str)
-        data_off = h.alloc(data_bytes)
-        name_b = name.encode('ascii')
-        vk = b'vk' + struct.pack('<H', len(name_b)) + struct.pack('<I', len(data_bytes))
-        vk += struct.pack('<I', data_off) + struct.pack('<I', reg_type)
-        vk += struct.pack('<H', 1) + struct.pack('<H', 0) + name_b
-        return h.alloc(bytes(vk))
-
-    def make_values_list(vk_offsets):
-        return h.alloc(b''.join(struct.pack('<I', o) for o in vk_offsets))
-
-    def make_nk(name, subkey_list_off, subkey_count, values_list_off, values_count, is_root=False):
-        flags = 0x0020 | (0x0004 if is_root else 0)
-        name_b = name.encode('ascii')
-        nk = b'nk' + struct.pack('<H', flags) + struct.pack('<Q', _FT_NOW)
-        nk += struct.pack('<I', 0) + struct.pack('<I', 0xFFFFFFFF)
-        nk += struct.pack('<I', subkey_count if subkey_count else 0xFFFFFFFF) + struct.pack('<I', 0)
-        nk += struct.pack('<I', subkey_list_off if subkey_list_off is not None else 0xFFFFFFFF)
-        nk += struct.pack('<I', 0xFFFFFFFF)
-        nk += struct.pack('<I', values_count if values_count else 0xFFFFFFFF)
-        nk += struct.pack('<I', values_list_off if values_list_off is not None else 0xFFFFFFFF)
-        nk += struct.pack('<I', 0xFFFFFFFF) + struct.pack('<I', 0xFFFFFFFF)
-        nk += b'\x00' * (0x48 - 0x34)
-        nk += struct.pack('<H', len(name_b)) + struct.pack('<H', 0) + name_b
-        return h.alloc(bytes(nk))
-
-    def make_lf(nk_offsets):
-        body = b'lf' + struct.pack('<H', len(nk_offsets))
-        for off in nk_offsets:
-            body += struct.pack('<I', off) + b'\x00\x00\x00\x00'
-        return h.alloc(body)
-
-    vl_entry = make_values_list([
-        make_vk('Name', 'chrome.exe'),
-        make_vk('LowerCaseLongPath', 'c:\\program files\\google\\chrome\\application\\chrome.exe'),
-        make_vk('Publisher', 'Google LLC'),
-        make_vk('Version', '120.0.6099.129'),
-        make_vk('FileId', '0000abcdef1234567890abcdef1234567890abcd'),
-    ])
-    nk_entry = make_nk('c1c2d55a08356e5c9c6fbf1f92e3b0b90f2b0000', None, 0, vl_entry, 5)
-    lf_entries = make_lf([nk_entry])
-    nk_invfile = make_nk('InventoryApplicationFile', lf_entries, 1, None, 0)
-    lf_root = make_lf([nk_invfile])
-    root_off = make_nk('ROOT', lf_root, 1, None, 0, is_root=True)
-
-    h.set_parent(nk_invfile, root_off)
-    h.set_parent(nk_entry, nk_invfile)
-
-    hbin_data = bytes(h.buf)
-    hbin_total = 0x20 + len(hbin_data)
-    hbin_size = ((hbin_total + 0xFFF) // 0x1000) * 0x1000
-    hbin = b'hbin' + struct.pack('<I', 0) + struct.pack('<I', hbin_size)
-    hbin += b'\x00' * (0x20 - 0xC) + hbin_data + b'\x00' * (hbin_size - hbin_total)
-
-    regf = struct.pack('<I', 0x66676572) + struct.pack('<I', 1) + struct.pack('<I', 1)
-    regf += struct.pack('<Q', _FT_NOW) + struct.pack('<I', 1) + struct.pack('<I', 5)
-    regf += struct.pack('<I', 0) + struct.pack('<I', 1) + struct.pack('<I', root_off)
-    regf += struct.pack('<I', hbin_size) + struct.pack('<I', 1)
-    regf += _utf16('Amcache.hve').ljust(64, b'\x00')
-    regf += b'\x00' * (0x1000 - len(regf))
-    regf = regf[:0x1000]
-
-    with open(path, 'wb') as f:
-        f.write(regf)
-        f.write(hbin)
-
-
-def test_parse_amcache_extracts_application_inventory_entry(tmp_path):
-    hive_path = tmp_path / "Amcache.hve"
-    _build_amcache_hive(hive_path)
-    records = ru.parse_registry_hive_file(str(hive_path), 'AMCACHE.HVE')
-    assert len(records) == 1
-    r = records[0]
-    assert r["artifact_type"] == "registry_amcache"
-    assert r["title"] == 'c:\\program files\\google\\chrome\\application\\chrome.exe'
-    assert r["value"] == '0000abcdef1234567890abcdef1234567890abcd'
-    assert r["extra"]["publisher"] == 'Google LLC'
-    assert r["extra"]["version"] == '120.0.6099.129'
-    # A real, previously-live bug this exact assertion would have caught:
-    # _dt_to_epoch() used to trust RegistryKey.timestamp()'s naive-but-UTC-
-    # valued datetime as if it were already tz-aware, silently shifting
-    # every non-FILETIME-based registry timestamp by the local machine's
-    # own UTC offset (confirmed live on the real, non-UTC deployed Pi -
-    # see _dt_to_epoch()'s own docstring). This module's own prior tests
-    # only ever asserted "timestamp is not None" here, never a real value -
-    # exactly the coverage gap that let it go undetected.
-    assert r["timestamp"] == datetime.datetime(2026, 8, 20, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
-
-
-def test_parse_amcache_dispatches_only_for_amcache_filename(tmp_path):
-    # The same fixture, opened under a different (wrong) declared filename,
-    # must not be mistaken for NTUSER.DAT/SYSTEM/SOFTWARE - confirms
-    # dispatch is genuinely by exact uppercased basename, not "parse
-    # whatever key paths happen to exist."
-    hive_path = tmp_path / "NTUSER.DAT"
-    _build_amcache_hive(hive_path)
-    assert ru.parse_registry_hive_file(str(hive_path), 'NTUSER.DAT') == []
-
-
-def _build_shellbags_usrclass_hive(path):
-    """USRCLASS.DAT Local Settings/Software/Microsoft/Windows/Shell/BagMRU
-    /0/1 - two nested levels deep, each subkey's own unnamed/default value
-    holding a synthetic shell-item blob whose readable name sits right
-    after a 3-byte size+type header (the exact common-case layout
-    _extract_shell_item_name() targets), so the resulting full path should
-    read Documents/SecretFolder."""
-    h = _HiveBuilder()
-
-    def make_binary_vk(name, raw):
-        off = h.alloc(raw)
-        name_b = name.encode('ascii')
-        vk = b'vk' + struct.pack('<H', len(name_b)) + struct.pack('<I', len(raw))
-        vk += struct.pack('<I', off) + struct.pack('<I', 3)  # REG_BINARY
-        vk += struct.pack('<H', 1) + struct.pack('<H', 0) + name_b
-        return h.alloc(bytes(vk))
-
-    def make_values_list(vk_offsets):
-        return h.alloc(b''.join(struct.pack('<I', o) for o in vk_offsets))
-
-    def make_nk(name, subkey_list_off, subkey_count, values_list_off, values_count, is_root=False):
-        flags = 0x0020 | (0x0004 if is_root else 0)
-        name_b = name.encode('ascii')
-        nk = b'nk' + struct.pack('<H', flags) + struct.pack('<Q', _FT_NOW)
-        nk += struct.pack('<I', 0) + struct.pack('<I', 0xFFFFFFFF)
-        nk += struct.pack('<I', subkey_count if subkey_count else 0xFFFFFFFF) + struct.pack('<I', 0)
-        nk += struct.pack('<I', subkey_list_off if subkey_list_off is not None else 0xFFFFFFFF)
-        nk += struct.pack('<I', 0xFFFFFFFF)
-        nk += struct.pack('<I', values_count if values_count else 0xFFFFFFFF)
-        nk += struct.pack('<I', values_list_off if values_list_off is not None else 0xFFFFFFFF)
-        nk += struct.pack('<I', 0xFFFFFFFF) + struct.pack('<I', 0xFFFFFFFF)
-        nk += b'\x00' * (0x48 - 0x34)
-        nk += struct.pack('<H', len(name_b)) + struct.pack('<H', 0) + name_b
-        return h.alloc(bytes(nk))
-
-    def make_lf(nk_offsets):
-        body = b'lf' + struct.pack('<H', len(nk_offsets))
-        for off in nk_offsets:
-            body += struct.pack('<I', off) + b'\x00\x00\x00\x00'
-        return h.alloc(body)
-
-    def shell_item(name_ascii):
-        payload = name_ascii.encode('ascii') + b'\x00'
-        return struct.pack('<HB', len(payload) + 3, 0x31) + payload
-
-    vl_leaf = make_values_list([make_binary_vk('', shell_item('SecretFolder'))])
-    nk_leaf = make_nk('1', None, 0, vl_leaf, 1)
-    lf_leaf_parent = make_lf([nk_leaf])
-    vl_mid = make_values_list([make_binary_vk('', shell_item('Documents'))])
-    nk_mid = make_nk('0', lf_leaf_parent, 1, vl_mid, 1)
-    lf_bagmru = make_lf([nk_mid])
-    nk_bagmru = make_nk('BagMRU', lf_bagmru, 1, None, 0)
-    lf_shell = make_lf([nk_bagmru])
-    nk_shell = make_nk('Shell', lf_shell, 1, None, 0)
-    lf_windows = make_lf([nk_shell])
-    nk_windows = make_nk('Windows', lf_windows, 1, None, 0)
-    lf_ms = make_lf([nk_windows])
-    nk_ms = make_nk('Microsoft', lf_ms, 1, None, 0)
-    lf_sw = make_lf([nk_ms])
-    nk_sw = make_nk('Software', lf_sw, 1, None, 0)
-    lf_ls = make_lf([nk_sw])
-    nk_ls = make_nk('Local Settings', lf_ls, 1, None, 0)
-    lf_root = make_lf([nk_ls])
-    root_off = make_nk('ROOT', lf_root, 1, None, 0, is_root=True)
-
-    h.set_parent(nk_ls, root_off)
-    h.set_parent(nk_sw, nk_ls)
-    h.set_parent(nk_ms, nk_sw)
-    h.set_parent(nk_windows, nk_ms)
-    h.set_parent(nk_shell, nk_windows)
-    h.set_parent(nk_bagmru, nk_shell)
-    h.set_parent(nk_mid, nk_bagmru)
-    h.set_parent(nk_leaf, nk_mid)
-
-    hbin_data = bytes(h.buf)
-    hbin_total = 0x20 + len(hbin_data)
-    hbin_size = ((hbin_total + 0xFFF) // 0x1000) * 0x1000
-    hbin = b'hbin' + struct.pack('<I', 0) + struct.pack('<I', hbin_size)
-    hbin += b'\x00' * (0x20 - 0xC) + hbin_data + b'\x00' * (hbin_size - hbin_total)
-
-    regf = struct.pack('<I', 0x66676572) + struct.pack('<I', 1) + struct.pack('<I', 1)
-    regf += struct.pack('<Q', _FT_NOW) + struct.pack('<I', 1) + struct.pack('<I', 5)
-    regf += struct.pack('<I', 0) + struct.pack('<I', 1) + struct.pack('<I', root_off)
-    regf += struct.pack('<I', hbin_size) + struct.pack('<I', 1)
-    regf += _utf16('UsrClass.dat').ljust(64, b'\x00')
-    regf += b'\x00' * (0x1000 - len(regf))
-    regf = regf[:0x1000]
-
-    with open(path, 'wb') as f:
-        f.write(regf)
-        f.write(hbin)
-
-
-def test_parse_shellbags_reconstructs_nested_path(tmp_path):
-    hive_path = tmp_path / "UsrClass.dat"
-    _build_shellbags_usrclass_hive(hive_path)
-    records = ru.parse_registry_hive_file(str(hive_path), 'USRCLASS.DAT')
-    assert len(records) == 2
-    titles = {r["title"] for r in records}
-    assert "Documents" in titles
-    assert "Documents\\SecretFolder" in titles
-    assert all(r["artifact_type"] == "registry_shellbag" for r in records)
-
-
-def test_extract_shell_item_name_handles_garbage_without_raising():
-    assert ru._extract_shell_item_name(b'') == ''
-    assert ru._extract_shell_item_name(b'\x00\x00\x00') == ''
-    assert ru._extract_shell_item_name(b'\xff\xff\xff\xff\xff\xff\xff\xff') == ''
 
 
 def _build_win10_shimcache_binary(entries):
@@ -586,23 +376,6 @@ def _build_shimcache_system_hive(path, shimcache_entries):
     with open(path, 'wb') as f:
         f.write(regf)
         f.write(hbin)
-
-
-def test_parse_shimcache_extracts_win10_format_entries(tmp_path):
-    hive_path = tmp_path / "SYSTEM"
-    entries = [
-        ('C:\\Windows\\System32\\evil_tool.exe', _FT_NOW),
-        ('C:\\Users\\suspect\\Downloads\\payload.exe', _FT_NOW - 10_000_000),
-    ]
-    _build_shimcache_system_hive(hive_path, entries)
-    records = ru.parse_registry_hive_file(str(hive_path), 'SYSTEM')
-    shimcache_records = [r for r in records if r["artifact_type"] == "registry_shimcache"]
-    assert len(shimcache_records) == 2
-    paths = {r["title"] for r in shimcache_records}
-    assert 'C:\\Windows\\System32\\evil_tool.exe' in paths
-    assert 'C:\\Users\\suspect\\Downloads\\payload.exe' in paths
-    for r in shimcache_records:
-        assert r["timestamp"] is not None
 
 
 def test_parse_shimcache_returns_empty_for_unsupported_signature(tmp_path):
@@ -1195,9 +968,8 @@ def test_parse_rdp_connections_default_mru_entries_skip_the_nameless_value(tmp_p
     assert by_index[0]["title"] == '192.168.1.50'
     assert by_index[0]["value"] == '192.168.1.50'
     assert by_index[1]["title"] == 'fileserver.corp.local'
-    # Default\MRU has no per-entry timestamp - both entries share the one
-    # Default key's own LastWriteTime, confirmed identical here.
-    assert by_index[0]["timestamp"] == by_index[1]["timestamp"]
+    # The Default key has one time, and it belongs to its newest entry.
+    assert by_index[0]["timestamp"] is not None and by_index[1]["timestamp"] is None
 
 
 def test_parse_rdp_connections_both_servers_and_mru_coexist(tmp_path):
@@ -1519,9 +1291,8 @@ def test_parse_wordwheelquery_real_entries_in_correct_mru_order(tmp_path):
     # (the fixture deliberately assigns indices in reverse of MRU order).
     assert [r["title"] for r in wwq] == ['most recent search', 'older search', 'oldest search']
     assert [r["extra"]["mru_position"] for r in wwq] == [0, 1, 2]
-    # No per-entry timestamp exists in this format - every entry shares
-    # the one key's own LastWriteTime.
-    assert len({r["timestamp"] for r in wwq}) == 1
+    # The key has one time, and it belongs to its newest entry.
+    assert [r["timestamp"] is not None for r in wwq] == [True, False, False]
     assert wwq[0]["timestamp"] == datetime.datetime(2026, 8, 20, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
 
 

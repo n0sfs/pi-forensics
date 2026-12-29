@@ -462,20 +462,27 @@ a real folder or from inside an unmounted image — no extraction step required 
 
 **Windows**
 
-- **Registry hives** (`NTUSER.DAT`/`SYSTEM`/`SOFTWARE`/`AMCACHE.HVE`/`USRCLASS.DAT`) — one action
-  covers all of: recently opened documents, typed Explorer/Internet Explorer paths, Run-dialog
-  history, USB device connection history, the installed-programs list, Amcache's own per-executable
-  application inventory, ShellBags (proves a folder was browsed via Explorer — including removable/
-  network/since-deleted folders that leave no other trace), Shimcache/AppCompatCache (program-
-  execution evidence; Windows 10/11 binary format only), UserAssist (proves a program was actually
-  *launched* via the GUI shell, with a run count and how long it stayed in focus — distinct from
-  Prefetch/Amcache, neither of which distinguishes a GUI launch from a command-line one), BAM/DAM
-  (a last-activity timestamp per executable — presence is strong evidence, but absence proves
-  nothing, since some launch modes never populate it), RDP connection history (which remote hosts
-  this user connected to via Remote Desktop, with the last-used username), Office recent files/
-  folders per application (Word/Excel/PowerPoint/Access/Publisher), and Explorer search-box history
-  (fully populated on Windows 7 through pre-23H2 Windows 11, but Microsoft stopped writing it
-  entirely starting Windows 11 23H2 — an empty result there is expected, not a parsing failure).
+- **Registry hives** (`NTUSER.DAT`/`USRCLASS.DAT`/`SYSTEM`/`SOFTWARE`/`SAM`/`AMCACHE.HVE`) — one action
+  covers all of:
+  - *What was run:* UserAssist (proves a program was *launched* from the desktop, with a run count and
+    time in focus), Shimcache/AppCompatCache (Windows 7 to 11), Amcache (each program with its SHA-1),
+    BAM/DAM (last activity per program — its absence proves nothing) and Run-dialog history.
+  - *What was opened:* recent documents, typed Explorer/Internet Explorer paths, Office recent files and
+    folders, Explorer searches (Windows 11 23H2 stopped writing these) and ShellBags (proves a folder was
+    browsed, including removable, network and since-deleted ones).
+  - *What was connected:* USB devices with first connected, last connected and last removed times, drive
+    letters, network drives, networks joined, Remote Desktop connections and saved PuTTY/WinSCP sessions
+    (a stored password is reported as present, never shown).
+  - *Who and what the PC is:* computer name, time zone, Windows version and install date, last shutdown,
+    user profiles, and local accounts with last logon and password dates (password hashes are not read).
+  - *What starts by itself:* autorun entries, services and scheduled tasks, including tasks hidden from
+    Task Scheduler.
+
+  Recent-item lists only record when the *newest* entry was added, so only that entry has a time; the
+  others say when the list last changed. A hive that was in use when the PC lost power is read together
+  with its `.LOG1`/`.LOG2` files where they sit beside it, and every record from it says so. The evidence
+  is not changed. Not covered: Shimcache from Windows XP, 2003 and Vista, and log files from Windows 8
+  and earlier.
 - **`$MFT`** — every file record's own creation/modified/access/change timestamps from both
   `$STANDARD_INFORMATION` and `$FILE_NAME` attributes, with records flagged as suspected timestomping
   when those two disagree in a way consistent with backdating (a well-known DFIR heuristic — flagged,

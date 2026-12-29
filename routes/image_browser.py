@@ -62,6 +62,7 @@ from core.browser_artifacts import (
     BROWSER_ARTIFACT_FILENAMES, BROWSER_ARTIFACT_SCAN_MAX_CANDIDATES, parse_browser_profile_file,
     _open_sqlite_readonly,
 )
+from core.registry_log_utils import is_dirty_hive
 from core.registry_utils import REGISTRY_HIVE_FILENAMES, REGISTRY_SCAN_MAX_CANDIDATES, parse_registry_hive_file
 from core.crypto_artifacts import (
     CRYPTO_WALLET_MAX_CANDIDATES, parse_crypto_wallet_file, is_crypto_wallet_candidate,
@@ -2040,58 +2041,11 @@ def _image_scan_candidate_files(image_path, matcher, max_candidates):
 @requires_permission('file_explorer')
 @refuses_closed_case_work('case_folder')
 def image_parse_registry():
-    """In-image counterpart to parse_registry() (routes/file_explorer.py) -
-    same extract-to-temp-then-parse pattern image_parse_browser_artifacts()
-    above already established."""
-    req = request.get_json() or {}
-    image_path = _resolve_browsable_source(req.get('image_path'))
-    if not image_path:
-        return jsonify({"success": False, "error": "Image file not found or outside the permitted evidence directory."}), 400
-
-    case_folder = safe_path(req.get('case_folder')) if req.get('case_folder') else None
-    if case_folder and not case_consolidated_path(case_folder):
-        case_folder = None
-
+    """In-image counterpart to parse_registry() (routes/file_explorer.py)."""
     upper_names = {n.upper() for n in REGISTRY_HIVE_FILENAMES}
-    candidates, truncated, coverage = _image_scan_candidate_files(
-        image_path, lambda name, path: name.upper() in upper_names, REGISTRY_SCAN_MAX_CANDIDATES)
-    if candidates is None:
-        return jsonify({"success": False, "error": "No recognized filesystem found in this image."}), 500
-
-    counts = {}
-    files_parsed = 0
-    for fs, fsinfo, entry, path in candidates:
-        tmp_path = None
-        try:
-            tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']))
-            records = parse_registry_hive_file(tmp_path, entry['name'])
-        except Exception:
-            records = []
-        finally:
-            if tmp_path:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-        if not records:
-            continue
-        files_parsed += 1
-        for r in records:
-            counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
-        if case_folder:
-            _record_parsed_artifacts(case_folder, {
-                "source_type": "image", "image_path": image_path, "fs_offset": fsinfo['offset'],
-                "inode": entry['inode'], "path": path,
-            }, records)
-
-    log_chain_of_custody("registry_hives_parsed_image", {
-        "image_path": image_path, "candidates_found": len(candidates),
-        "files_parsed": files_parsed, "counts": counts, "truncated": truncated, **coverage,
-    })
-    return jsonify({
-        "success": True, "candidates_found": len(candidates), "files_parsed": files_parsed,
-        "counts": counts, "truncated": truncated, **coverage, "indexed": bool(case_folder),
-    })
+    return _image_artifact_scan_response(
+        lambda name, path: name.upper() in upper_names, parse_registry_hive_file, REGISTRY_SCAN_MAX_CANDIDATES,
+        "registry_hives_parsed_image", pass_evidence_path=False)
 
 @image_browser_bp.route('/api/image/parse_android_artifacts', methods=['POST'])
 @requires_auth
@@ -3273,7 +3227,7 @@ def image_parse_firewall_log():
         "counts": counts, "truncated": truncated, **coverage, "indexed": bool(case_folder),
     })
 
-def _image_artifact_scan_response(matcher_fn, parse_fn, max_candidates, coc_action):
+def _image_artifact_scan_response(matcher_fn, parse_fn, max_candidates, coc_action, pass_evidence_path=True):
     """The whole request for a one-parser in-image scan: validate, scan with
     the same loop Auto Analyze uses, answer."""
     req = request.get_json() or {}
@@ -3284,7 +3238,8 @@ def _image_artifact_scan_response(matcher_fn, parse_fn, max_candidates, coc_acti
     if case_folder and not case_consolidated_path(case_folder):
         case_folder = None
     result = _auto_analyze_run_generic_artifact_scan(
-        image_path, case_folder, matcher_fn, parse_fn, max_candidates, coc_action, pass_evidence_path=True)
+        image_path, case_folder, matcher_fn, parse_fn, max_candidates, coc_action,
+        pass_evidence_path=pass_evidence_path)
     if not result["success"]:
         return jsonify(result), 500
     return jsonify({**result, "indexed": bool(case_folder)})
@@ -4273,6 +4228,38 @@ def _tsk_extract_to_temp(fs, inode_num, suffix=''):
         raise
     return tmp_path
 
+def _tsk_live_siblings(fs, inode_num, path):
+    """(file name, live files in its folder by name) for a file listed at
+    `path`, or None when that path does not lead back to this same live file.
+    A deleted file is the usual case: its name may since have been reused, and
+    another file's log must never be mixed into it."""
+    *folders, name = [p for p in (path or '').split('/') if p] or ['']
+    entries = _tsk_list_dir(fs, None)
+    for folder in folders:
+        inode = next((e['inode'] for e in entries if e['name'] == folder and e['is_dir'] and not e['deleted']), None)
+        if inode is None:
+            return None
+        entries = _tsk_list_dir(fs, _tsk_parse_inode(inode))
+    files = {e['name']: e for e in entries if not e['deleted'] and not e['is_dir']}
+    if name not in files or _tsk_parse_inode(files[name]['inode']) != inode_num:
+        return None
+    return name, files
+
+def _tsk_add_registry_logs(fs, inode_num, path, tmp_path):
+    """The .LOG1/.LOG2 beside a registry hive that was not closed cleanly,
+    extracted where core/registry_log_utils.py looks for them."""
+    with open(tmp_path, 'rb') as f:
+        if not is_dirty_hive(f.read(512)):
+            return
+    found = _tsk_live_siblings(fs, inode_num, path)
+    if not found:
+        return
+    name, files = found
+    for suffix in ('.LOG1', '.LOG2'):
+        log = next((e for n, e in files.items() if n.lower() == (name + suffix).lower()), None)
+        if log and log['size']:
+            os.replace(_tsk_extract_to_temp(fs, _tsk_parse_inode(log['inode'])), tmp_path + suffix)
+
 def _tsk_add_sqlite_wal(fs, inode_num, path, tmp_path):
     """If the file just extracted (`inode_num`, listed at `path`) is a SQLite
     database with a write-ahead log beside it, extracts that too, as
@@ -4282,23 +4269,16 @@ def _tsk_add_sqlite_wal(fs, inode_num, path, tmp_path):
 
     Returns "included", None when there is no log to add, or "unchecked" when
     the database expects one but `path` does not lead back to this same live
-    file. A deleted database is the usual case: its name may since have been
-    reused, and another file's log must never be mixed into it."""
+    file."""
     with open(tmp_path, 'rb') as f:
         header = f.read(20)
     if header[:16] != b'SQLite format 3\x00':
         return None
     unchecked = "unchecked" if header[18:20] == b'\x02\x02' else None  # 2 = write-ahead-log mode
-    *folders, name = [p for p in (path or '').split('/') if p] or ['']
-    entries = _tsk_list_dir(fs, None)
-    for folder in folders:
-        inode = next((e['inode'] for e in entries if e['name'] == folder and e['is_dir'] and not e['deleted']), None)
-        if inode is None:
-            return unchecked
-        entries = _tsk_list_dir(fs, _tsk_parse_inode(inode))
-    files = {e['name']: e for e in entries if not e['deleted'] and not e['is_dir']}
-    if name not in files or _tsk_parse_inode(files[name]['inode']) != inode_num:
+    found = _tsk_live_siblings(fs, inode_num, path)
+    if not found:
         return unchecked
+    name, files = found
     wal = files.get(name + '-wal')
     if not wal or not wal['size']:
         return None
@@ -4320,9 +4300,13 @@ def _extracted_with_wal(fs, inode_num, path):
         except Exception as e:
             wal_status = "unreadable"
             print(f"Warning: {path} is read without its write-ahead log, which could not be extracted: {e}")
+        try:
+            _tsk_add_registry_logs(fs, inode_num, path, tmp_path)
+        except Exception as e:
+            print(f"Warning: {path} is read without its transaction logs, which could not be extracted: {e}")
         yield tmp_path, wal_status
     finally:
-        for leftover in (tmp_path, tmp_path + '-wal'):
+        for leftover in (tmp_path, tmp_path + '-wal', tmp_path + '.LOG1', tmp_path + '.LOG2'):
             try:
                 os.remove(leftover)
             except OSError:

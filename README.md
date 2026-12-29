@@ -168,7 +168,8 @@ over-matches in some way you need to know about before acting on a hit. Dedicate
 Windows Registry hives (incl. Amcache, ShellBags, Shimcache/AppCompatCache, UserAssist, BAM/DAM
 program-execution timestamps, RDP connection history — which remote hosts this user connected to
 via Remote Desktop, with the last-used username — Office recent files/folders per application,
-Explorer search-box history, and Bluetooth pairing history), Event Logs, Prefetch, Scheduled Tasks,
+Explorer search-box history, autoruns, services, local accounts, networks joined, and Bluetooth
+pairing history), Event Logs, Prefetch, Scheduled Tasks,
 Recycle Bin, LNK shortcuts, Jump Lists (Automatic/Custom Destinations), Thumbcache (extracting
 every embedded thumbnail as a real, viewable image — these can persist after the original photo or
 document has been deleted), Sticky Notes (the actual text of every note, including deleted

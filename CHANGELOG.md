@@ -98,6 +98,13 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   once instead of once per type.
 - **macOS download history.** The macOS scan also reads the system's own record of every downloaded file
   (QuarantineEventsV2): when, by which app, and from which address.
+- **Ten more kinds of Windows Registry evidence.** Computer name, time zone, Windows version and last
+  shutdown; local accounts with last logon; user profiles; autorun entries; services; scheduled tasks,
+  including ones hidden from Task Scheduler; networks joined; network drives; drive letters; and saved
+  PuTTY/WinSCP sessions. Password hashes and saved passwords are never read.
+- **Registry changes still waiting in the hive's log files are included.** When a PC was not shut down
+  cleanly, the newest changes sit in .LOG1/.LOG2 beside the hive (2,472 keys in one test hive). They are
+  now applied in memory, from a folder or inside an image, and the records say so.
 
 ### Changed
 
@@ -224,6 +231,16 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   "Keep running".
 
 ### Fixed
+
+**Re-run Parse Registry Hives on every open Windows case.** See the next two entries.
+
+- **Shimcache, BAM, Amcache and ShellBags are read from real PCs.** These four found nothing, or only
+  "(unreadable)", in a hive copied from a disk: the scan expected the layout a running Windows shows.
+  Checked against hives from Windows 7, 8 and 10. Shimcache now also covers Windows 7 and 8, Amcache
+  gives each program's SHA-1, and ShellBags show real folder names.
+- **Older entries in recent-item lists no longer carry the newest one's time.** Windows records only when
+  the list last changed. Recent documents, typed paths, Run commands, searches and Remote Desktop hosts
+  all showed that time on every entry. Now only the newest has it, and the rest say when the list changed.
 
 **Re-run Parse Linux Artifacts and Parse Browser Artifacts on open cases that used them.** The fixes
 below add records those scans missed. For iPhone backups and Android databases, re-run Parse Mobile

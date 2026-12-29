@@ -25,6 +25,7 @@ the real, previously-live production bug this caused on any non-UTC
 station) - the original wrong claim is corrected here so it can't mislead
 a future addition to this module the same way.**
 """
+import io
 import os
 import re
 import codecs
@@ -34,8 +35,10 @@ import datetime
 from Registry import Registry
 
 from core.evidence_walk import walk_evidence
+from core.registry_log_utils import load_hive_bytes
+from core.shell_item_utils import parse_shell_item
 
-REGISTRY_HIVE_FILENAMES = {'NTUSER.DAT', 'SYSTEM', 'SOFTWARE', 'AMCACHE.HVE', 'USRCLASS.DAT'}
+REGISTRY_HIVE_FILENAMES = {'NTUSER.DAT', 'SYSTEM', 'SOFTWARE', 'SAM', 'AMCACHE.HVE', 'USRCLASS.DAT'}
 _REGISTRY_HIVE_FILENAMES_UPPER = {n.upper() for n in REGISTRY_HIVE_FILENAMES}
 
 # Same skip-list convention as core/browser_artifacts.py's own whole-folder
@@ -46,8 +49,8 @@ _REGISTRY_HIVE_FILENAMES_UPPER = {n.upper() for n in REGISTRY_HIVE_FILENAMES}
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
-REGISTRY_SCAN_MAX_CANDIDATES = 30  # a case folder can hold multiple users' NTUSER.DAT copies
-REGISTRY_SCAN_MAX_WALKED = 20_000
+REGISTRY_SCAN_MAX_CANDIDATES = 200  # two per user, plus system hives and their backups
+REGISTRY_SCAN_MAX_WALKED = 1_000_000  # a Windows folder alone is well past 100,000 files
 
 
 def find_registry_hive_files(root_dir):
@@ -114,6 +117,17 @@ def _dt_to_epoch(dt):
 _FILETIME_EPOCH_OFFSET_SECONDS = 11_644_473_600  # seconds between 1601-01-01 and 1970-01-01
 
 
+def current_control_set(root_key):
+    """The control set this PC was running. 'CurrentControlSet' is a link that
+    exists only while Windows runs: an offline SYSTEM hive has ControlSet001
+    and so on, and Select\\Current says which one was in use."""
+    try:
+        return 'ControlSet%03d' % root_key.find_key('Select').value('Current').value()
+    except Exception:
+        names = [k.name() for k in root_key.subkeys()]
+        return next((n for n in names if re.match(r'^ControlSet\d{3}$', n, re.IGNORECASE)), 'CurrentControlSet')
+
+
 def filetime_to_unix(raw_filetime):
     if not raw_filetime:
         return None
@@ -152,6 +166,28 @@ def _decode_mru_binary_filename(raw):
         return ''
 
 
+def _mru_list_ex(raw):
+    """Entry numbers from an MRUListEx value, most recent first."""
+    order = []
+    for (index,) in struct.iter_unpack('<I', (raw or b'')[:len(raw or b'') // 4 * 4]):
+        if index == 0xFFFFFFFF or index in order:
+            break
+        order.append(index)
+    return order
+
+
+def _mru_time(key, position):
+    """A recent-items key has one time, its last write, and that is when its
+    most recent entry was added. The older entries happened at some unknown
+    earlier time: giving them the same one put a user's whole history on the
+    timeline at a single second."""
+    written = _dt_to_epoch(key.timestamp())
+    extra = {} if position is None else {"mru_position": position}
+    if position != 0:
+        extra["list_last_changed"] = written
+    return {"timestamp": written if position == 0 else None, "extra": extra}
+
+
 def _parse_recent_docs(root_key):
     """NTUSER.DAT\\...\\Explorer\\RecentDocs - recently opened document
     names, both directly under the key and under its per-extension
@@ -162,22 +198,23 @@ def _parse_recent_docs(root_key):
     except Registry.RegistryKeyNotFoundException:
         return records
 
-    def _values_of(k):
-        ts = _dt_to_epoch(k.timestamp())
-        for v in k.values():
-            if v.name().upper().startswith('MRULIST'):
-                continue
-            name = _decode_mru_binary_filename(v.raw_data())
-            if name:
+    def _values_of(k, label):
+        values = {v.name(): v.raw_data() for v in k.values()}
+        order = [str(i) for i in _mru_list_ex(values.get('MRUListEx'))]
+        for name in order + [n for n in values if n not in order and not n.upper().startswith('MRULIST')]:
+            title = _decode_mru_binary_filename(values[name]) if name in values else ''
+            if title:
+                position = order.index(name) if name in order else None
                 records.append({
-                    "artifact_type": "registry_recent_docs", "title": name, "url": "",
-                    "value": name, "timestamp": ts, "extra": {"key": "RecentDocs"},
+                    "artifact_type": "registry_recent_docs", "title": title, "url": "",
+                    "value": title, **_mru_time(k, position),
                 })
+                records[-1]["extra"]["key"] = label
 
-    _values_of(key)
+    _values_of(key, 'RecentDocs')
     try:
         for sub in key.subkeys():
-            _values_of(sub)
+            _values_of(sub, 'RecentDocs\\' + sub.name())
     except Registry.RegistryKeyNotFoundException:
         pass
     return records
@@ -195,19 +232,30 @@ def _parse_typed_paths(root_key):
             key = root_key.find_key(path)
         except Registry.RegistryKeyNotFoundException:
             continue
-        ts = _dt_to_epoch(key.timestamp())
+        times = {}
+        if label == 'TypedURLs':
+            # Windows 8 and later keep one time per address beside the list.
+            try:
+                times = {v.name().lower(): filetime_to_unix(struct.unpack('<Q', v.raw_data()[:8])[0])
+                         for v in root_key.find_key(path + 'Time').values() if len(v.raw_data()) >= 8}
+            except (Registry.RegistryKeyNotFoundException, struct.error):
+                pass
         for v in key.values():
             name_lower = v.name().lower()
-            if not (name_lower.startswith('url') or name_lower == 'default'):
+            if not name_lower.startswith('url'):
                 continue
             try:
                 val = v.value()
             except Exception:
                 continue
             if isinstance(val, str) and val:
+                number = name_lower[3:]
+                timing = _mru_time(key, int(number) - 1 if number.isdigit() else None)
+                if times.get(name_lower):
+                    timing = {"timestamp": times[name_lower], "extra": {"mru_position": int(number) - 1 if number.isdigit() else None}}
                 records.append({
                     "artifact_type": "registry_typed_urls", "title": v.name(), "url": val, "value": val,
-                    "timestamp": ts, "extra": {"key": label},
+                    "timestamp": timing["timestamp"], "extra": {**timing["extra"], "key": label},
                 })
     return records
 
@@ -221,7 +269,10 @@ def _parse_run_history(root_key):
         key = root_key.find_key(r'Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU')
     except Registry.RegistryKeyNotFoundException:
         return records
-    ts = _dt_to_epoch(key.timestamp())
+    try:
+        order = str(key.value('MRUList').value()).lower()
+    except Exception:
+        order = ''
     for v in key.values():
         if v.name().upper() == 'MRULIST':
             continue
@@ -232,22 +283,49 @@ def _parse_run_history(root_key):
         if not isinstance(val, str) or not val:
             continue
         cmd = val[:-2] if val.endswith('\\1') else val
+        position = order.find(v.name().lower())
+        timing = _mru_time(key, position if position >= 0 else None)
         records.append({
             "artifact_type": "registry_run_history", "title": cmd, "url": "", "value": cmd,
-            "timestamp": ts, "extra": {"key": "RunMRU"},
+            "timestamp": timing["timestamp"], "extra": {**timing["extra"], "key": "RunMRU"},
         })
     return records
+
+
+_DEVICE_TIMES = {'0064': 'first_connected', '0066': 'last_connected', '0067': 'last_removed'}
+
+
+def _usb_device_times(instance):
+    """Windows' own connect and remove times for one device (Windows 7 on for
+    the first, 8 on for the others), from its Properties subkeys."""
+    times = {}
+    try:
+        properties = instance.find_key(r'Properties\{83da6326-97a6-4088-9453-a1923f573b29}')
+    except Registry.RegistryKeyNotFoundException:
+        return times
+    for sub in properties.subkeys():
+        label = _DEVICE_TIMES.get(sub.name()[-4:])
+        holders = [sub] + list(sub.subkeys())  # Windows 7 nests the value one level deeper
+        for holder in holders if label else ():
+            for v in holder.values():
+                try:
+                    raw = v.raw_data()
+                except Exception:
+                    continue
+                if len(raw) == 8:
+                    times[label] = filetime_to_unix(struct.unpack('<Q', raw)[0])
+    return times
 
 
 def _parse_usb_history(root_key):
     """SYSTEM\\<ControlSet>\\Enum\\USBSTOR - connected USB storage device
     history (device description, serial number). Only the first
-    ControlSet actually holding a USBSTOR key is used - real hives
+    ControlSet actually holding a USBSTOR key is used, the one in use first - real hives
     typically carry near-identical device history under ControlSet001/
     ControlSet002, and using both would just duplicate the same real
     devices twice."""
     records = []
-    for cs in ('ControlSet001', 'ControlSet002', 'CurrentControlSet'):
+    for cs in dict.fromkeys((current_control_set(root_key), 'ControlSet001', 'ControlSet002')):
         try:
             usbstor = root_key.find_key(cs + r'\Enum\USBSTOR')
         except Registry.RegistryKeyNotFoundException:
@@ -261,10 +339,13 @@ def _parse_usb_history(root_key):
                 except (Registry.RegistryValueNotFoundException, Exception):
                     pass
                 title = friendly or device_class.name()
+                times = _usb_device_times(instance)
                 records.append({
                     "artifact_type": "registry_usb_history", "title": title, "url": "",
-                    "value": serial, "timestamp": _dt_to_epoch(instance.timestamp()),
-                    "extra": {"device_class": device_class.name(), "serial": serial, "control_set": cs},
+                    "value": serial,
+                    "timestamp": times.get('last_connected') or times.get('first_connected')
+                    or _dt_to_epoch(instance.timestamp()),
+                    "extra": {"device_class": device_class.name(), "serial": serial, "control_set": cs, **times},
                 })
         break
     return records
@@ -323,7 +404,7 @@ def _parse_bluetooth_devices(root_key):
     deliberately never read - low investigative value on its own, and
     SYSTEM-ACL'd even in many acquired hives."""
     records = []
-    for cs in ('ControlSet001', 'ControlSet002', 'CurrentControlSet'):
+    for cs in dict.fromkeys((current_control_set(root_key), 'ControlSet001', 'ControlSet002')):
         try:
             devices = root_key.find_key(cs + r'\Services\BTHPORT\Parameters\Devices')
         except Registry.RegistryKeyNotFoundException:
@@ -405,211 +486,194 @@ def _parse_installed_programs(root_key):
     return records
 
 
-def _parse_amcache(root_key):
-    """AMCACHE.HVE\\Root\\InventoryApplicationFile - Windows 10/11's
-    per-executable inventory (name, full path, publisher, version, and a
-    FileId that's a SHA1 hash of the file's contents when present) - a
-    genuinely valuable execution-evidence artifact distinct from the
-    Uninstall-key based _parse_installed_programs() above (Amcache records
-    an executable was present/run even for portable/non-installed
-    software, which never touches the Uninstall keys at all).
+def _amcache_sha1(file_id):
+    """Amcache writes a SHA-1 with four zeros in front."""
+    text = str(file_id or '').lower()
+    return text[4:] if re.match(r'^0000[0-9a-f]{40}$', text) else text
 
-    Same honest-proxy timestamp choice already established by
-    _parse_installed_programs(): Amcache doesn't reliably carry a
-    dedicated FILETIME value across every Windows build, so the subkey's
-    own LastWriteTime (already available for free via RegistryKey.timestamp(),
-    same as every other parser in this module) is used instead of chasing
-    a value that may not exist."""
+
+def _parse_amcache(root_key):
+    """AMCACHE.HVE - every program file Windows has inventoried, with its path
+    and SHA-1, including portable programs that were never installed.
+
+    Two generations, and a hive upgraded in place holds both:
+    Root\\InventoryApplicationFile (Windows 10 1709 on) and Root\\File\\{volume}
+    (Windows 7 to 10 1703, numbered value names). The record time is the entry's
+    last write, when Windows inventoried the file: Amcache shows a program was
+    present, not that it ran, and not when."""
     records = []
-    try:
-        key = root_key.find_key(r'InventoryApplicationFile')
-    except Registry.RegistryKeyNotFoundException:
-        return records
-    ts_fallback = _dt_to_epoch(key.timestamp())
-    for sub in key.subkeys():
-        values = {}
-        for v in sub.values():
+
+    def _values(key):
+        out = {}
+        for v in key.values():
             try:
-                values[v.name()] = v.value()
+                out[v.name()] = v.value()
             except Exception:
                 continue
-        path_val = values.get('LowerCaseLongPath') or values.get('Name') or sub.name()
-        if not path_val:
-            continue
+        return out
+
+    def _add(key, path, sha1, extra):
         records.append({
-            "artifact_type": "registry_amcache", "title": str(path_val), "url": "",
-            "value": str(values.get('FileId', '')),
-            "timestamp": _dt_to_epoch(sub.timestamp()) or ts_fallback,
-            "extra": {
-                "publisher": str(values.get('Publisher', '')),
-                "version": str(values.get('Version', '')),
-                "size": str(values.get('Size', '')),
-            },
+            "artifact_type": "registry_amcache", "title": str(path), "url": "", "value": _amcache_sha1(sha1),
+            "timestamp": _dt_to_epoch(key.timestamp()), "extra": {k: v for k, v in extra.items() if v},
         })
+
+    try:
+        for sub in root_key.find_key(r'Root\InventoryApplicationFile').subkeys():
+            v = _values(sub)
+            path = v.get('LowerCaseLongPath') or v.get('Name')
+            if path:
+                _add(sub, path, v.get('FileId'), {
+                    "publisher": str(v.get('Publisher') or ''), "product": str(v.get('ProductName') or ''),
+                    "version": str(v.get('Version') or ''), "size": str(v.get('Size') or ''),
+                    "compiled": str(v.get('LinkDate') or ''), "program_id": str(v.get('ProgramId') or ''),
+                })
+    except Registry.RegistryKeyNotFoundException:
+        pass
+    try:
+        for volume in root_key.find_key(r'Root\File').subkeys():
+            for sub in volume.subkeys():
+                v = _values(sub)
+                if v.get('15'):
+                    _add(sub, v['15'], v.get('101'), {
+                        "publisher": str(v.get('1') or ''), "product": str(v.get('0') or ''),
+                        "version": str(v.get('5') or ''), "size": str(v.get('6') or ''),
+                        "file_modified": filetime_to_unix(v['17']) if isinstance(v.get('17'), int) else None,
+                        "file_created": filetime_to_unix(v['12']) if isinstance(v.get('12'), int) else None,
+                        "program_id": str(v.get('100') or ''), "volume": volume.name(),
+                    })
+    except Registry.RegistryKeyNotFoundException:
+        pass
     return records
-
-
-def _extract_shell_item_name(raw):
-    """Best-effort extraction of a shell item's readable folder/file name
-    from its raw binary encoding (a ShellBags BagMRU subkey's own default
-    value) - NOT a full shell-item-type parser (FOLDER_ENTRY/FILE_ENTRY/
-    drive-letter/network/control-panel items each have genuinely different
-    internal byte layouts, and a complete parser covering all of them is
-    real, substantial scope beyond what this pass covers). Instead: scans
-    for the first null-terminated ASCII run of 3+ printable characters
-    starting a few bytes in (past the item's own 2-byte size + 1-byte type
-    flag header, where most common FOLDER/FILE entries place a short ASCII
-    name), falling back to a 2-byte-aligned UTF-16LE scan (mirroring
-    _decode_mru_binary_filename()'s own already-proven null-terminator
-    search) for entries that only carry a long Unicode name. This is a
-    widely-used simplified technique real lightweight ShellBags extractors
-    already rely on for the common case - disclosed here as an
-    approximation, not full shell-item fidelity, same honesty convention
-    _decode_mru_binary_filename() already uses for RecentDocs."""
-    if not raw or len(raw) < 4:
-        return ''
-    # ASCII pass: first null-terminated printable run starting at/after
-    # offset 3 (past the size+type header most common entry types share).
-    ascii_match = re.search(rb'[\x20-\x7e]{3,}\x00', raw[3:])
-    if ascii_match:
-        candidate = ascii_match.group(0)[:-1].decode('ascii', errors='ignore').strip()
-        if candidate:
-            return candidate
-    # UTF-16LE fallback, 2-byte-aligned null search (same technique
-    # _decode_mru_binary_filename() already proved correct).
-    for start in range(2, min(len(raw), 8)):
-        chunk = raw[start:]
-        end = len(chunk)
-        for i in range(0, len(chunk) - 1, 2):
-            if chunk[i:i + 2] == b'\x00\x00':
-                end = i
-                break
-        candidate = chunk[:end].decode('utf-16-le', errors='ignore').strip()
-        if candidate and candidate.isprintable() and len(candidate) >= 3:
-            return candidate
-    return ''
 
 
 SHELLBAGS_MAX_ENTRIES = 2_000
 SHELLBAGS_MAX_DEPTH = 40
 
 
-def _walk_shellbags(key, path_stack, records, ts_fallback, depth=0):
-    if depth > SHELLBAGS_MAX_DEPTH or len(records) >= SHELLBAGS_MAX_ENTRIES:
+def _walk_shellbags(key, path_stack, records, depth=0):
+    """BagMRU holds one numbered value per child folder (the shell item) and,
+    under the same number, a subkey for that child's own children."""
+    if depth > SHELLBAGS_MAX_DEPTH:
         return
+    values = {v.name(): v.raw_data() for v in key.values()}
+    order = _mru_list_ex(values.get('MRUListEx'))
     for sub in key.subkeys():
-        name = ''
-        try:
-            for v in sub.values():
-                # python-registry reports an unnamed/default value's own
-                # name as the literal string '(default)', never '' - a
-                # real bug caught by this module's own test suite before
-                # shipping (confirmed live: v.name() == '' never matches a
-                # genuine default value, silently falling through to the
-                # "unreadable" placeholder for every single BagMRU entry).
-                if v.name() in ('', '(default)'):  # the unnamed/default value holds the raw shell item
-                    name = _extract_shell_item_name(v.raw_data())
-                    break
-        except Exception:
-            pass
-        new_stack = path_stack + ([name] if name else [f"(unreadable:{sub.name()})"])
-        full_path = '\\'.join(new_stack)
-        records.append({
-            "artifact_type": "registry_shellbag", "title": full_path, "url": "",
-            "value": "", "timestamp": _dt_to_epoch(sub.timestamp()) or ts_fallback,
-            "extra": {"bagmru_key": sub.name()},
-        })
-        _walk_shellbags(sub, new_stack, records, ts_fallback, depth + 1)
         if len(records) >= SHELLBAGS_MAX_ENTRIES:
             return
+        slot = sub.name()
+        if slot not in values:
+            continue
+        item = parse_shell_item(values[slot])
+        name = item.pop('name') or f"(unreadable:{slot})"
+        restart = item['kind'] == 'network' and name.startswith('\\\\') or item['kind'] == 'drive'
+        new_stack = [name] if restart else path_stack + [name]
+        position = order.index(int(slot)) if slot.isdigit() and int(slot) in order else None
+        timing = _mru_time(key, position)
+        records.append({
+            "artifact_type": "registry_shellbag", "title": '\\'.join(new_stack), "url": "", "value": "",
+            "timestamp": timing["timestamp"],
+            "extra": {**timing["extra"], "kind": item.pop('kind'),
+                      **{f"folder_{k}" if k != 'mft_entry' else k: v for k, v in item.items()},
+                      "bagmru_slot": slot},
+        })
+        _walk_shellbags(sub, new_stack, records, depth + 1)
 
 
-def _parse_shellbags(root_key):
-    """USRCLASS.DAT\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\
-    BagMRU - proves a folder was browsed via Windows Explorer, including
-    folders on removable/network drives or since-deleted folders that leave
-    no other trace once the folder itself is gone. BagMRU is a numbered-
-    subkey tree (each subkey = one path component, nested subkeys = deeper
-    paths) - _walk_shellbags() reconstructs each leaf's full path by
-    joining every ancestor's own extracted name, matching how a real
-    examiner would read the tree by hand."""
+def _parse_shellbags(root_key, base=r'Local Settings\Software\Microsoft\Windows\Shell\BagMRU'):
+    """ShellBags: folders this user opened in Explorer, including ones on
+    removable and network drives and ones deleted since. USRCLASS.DAT holds
+    most of them; NTUSER.DAT (Software\\...) holds network and desktop ones.
+
+    The time is when the parent folder's list last changed, which is when its
+    most recently opened child was opened; other children carry no time."""
     records = []
     try:
-        key = root_key.find_key(r'Local Settings\Software\Microsoft\Windows\Shell\BagMRU')
+        _walk_shellbags(root_key.find_key(base), [], records)
     except Registry.RegistryKeyNotFoundException:
-        return records
-    ts_fallback = _dt_to_epoch(key.timestamp())
-    _walk_shellbags(key, [], records, ts_fallback)
+        pass
     return records
 
 
-# Shimcache/AppCompatCache: SYSTEM\CurrentControlSet\Control\Session
-# Manager\AppCompatCache\AppCompatCache, a single REG_BINARY value whose
-# internal layout is notoriously version-specific (XP/Vista/7/8/10/11 each
-# use a genuinely different binary format - some compressed, some not,
-# different magic signatures and entry sizes). This module supports ONLY
-# the Windows 10/11 format (magic 0x30 or 0x34, a fixed 12-byte header
-# then back-to-back variable-length entries: 4-byte tag 0x00000030 or
-# similar version-dependent framing, a 2-byte path length, the UTF-16LE
-# path, an 8-byte FILETIME last-modified, then a data-size-prefixed blob)
-# - disclosed as a real, deliberate scope limit, not silently assumed to
-# cover every Windows version. An older-format hive simply yields zero
-# Shimcache records, the same best-effort "no crash, just no records"
-# tolerance every parser in this module already applies to a hive it can't
-# fully interpret.
-_SHIMCACHE_WIN10_SIGNATURE = 0x30
+# Shimcache/AppCompatCache: <ControlSet>\Control\Session Manager\AppCompatCache,
+# one binary value whose layout changed with almost every Windows version.
+# Read here: Windows 7/2008 R2 (32- and 64-bit), 8, 8.1 and 10/11. Not read: XP,
+# 2003 and Vista. The recorded time is the FILE's modified time, never when it
+# ran. Only Windows 7 and 8 carry a flag that suggests execution.
 _SHIMCACHE_MAX_ENTRIES = 5_000
+_SHIMCACHE_WIN7_MAGIC = 0xBADC0FEE
+_SHIMCACHE_EXECUTED_FLAG = 0x2
+
+
+def _shimcache_win7(raw):
+    count = struct.unpack_from('<I', raw, 4)[0]
+    length, maximum, padding = struct.unpack_from('<2HI', raw, 128)
+    is_64bit = maximum - length == 2 and padding == 0
+    fmt, size = ('<2H4xQQ2I', 48) if is_64bit else ('<2HIQ2I', 32)
+    for i in range(min(count, _SHIMCACHE_MAX_ENTRIES)):
+        offset = 128 + i * size
+        if offset + size > len(raw):
+            return
+        length, _maximum, path_at, modified, insert_flags, _shim = struct.unpack_from(fmt, raw, offset)
+        path = raw[path_at:path_at + length].decode('utf-16-le', errors='replace')
+        yield path, modified, bool(insert_flags & _SHIMCACHE_EXECUTED_FLAG)
+
+
+def _shimcache_win8_up(raw, offset, signature, is_win10):
+    while raw[offset:offset + 4] == signature and offset + 14 <= len(raw):
+        entry_size, path_len = struct.unpack_from('<IH', raw, offset + 8)
+        end, pos = offset + 12 + entry_size, offset + 14
+        path = raw[pos:pos + path_len].decode('utf-16-le', errors='replace')
+        pos += path_len
+        executed = None
+        if not is_win10:
+            pos += 2 + struct.unpack_from('<H', raw, pos)[0]
+            executed = bool(struct.unpack_from('<I', raw, pos)[0] & _SHIMCACHE_EXECUTED_FLAG)
+            pos += 8
+        yield path, struct.unpack_from('<Q', raw, pos)[0], executed
+        if end <= offset:
+            return
+        offset = end
 
 
 def _parse_shimcache(root_key):
     records = []
     try:
-        key = root_key.find_key(r'CurrentControlSet\Control\Session Manager\AppCompatCache')
-        raw = None
-        for v in key.values():
-            if v.name() == 'AppCompatCache':
-                raw = v.raw_data()
-                break
-    except Registry.RegistryKeyNotFoundException:
+        key = root_key.find_key(current_control_set(root_key) + r'\Control\Session Manager\AppCompatCache')
+        raw = key.value('AppCompatCache').raw_data()
+    except (Registry.RegistryKeyNotFoundException, Registry.RegistryValueNotFoundException):
         return records
-    if not raw or len(raw) < 12:
+    if len(raw) < 136:
+        return records
+    header = struct.unpack_from('<I', raw, 0)[0]
+    if header == _SHIMCACHE_WIN7_MAGIC:
+        entries = _shimcache_win7(raw)
+    elif raw[128:132] in (b'00ts', b'10ts'):
+        entries = _shimcache_win8_up(raw, 128, raw[128:132], False)
+    elif header in (0x30, 0x34) and raw[header:header + 4] == b'10ts':
+        entries = _shimcache_win8_up(raw, header, b'10ts', True)
+    else:
+        print(f"Warning: Shimcache format not supported (header 0x{header:x}); its entries were not read")
         return records
     try:
-        signature = struct.unpack_from('<I', raw, 0)[0]
+        for position, (path, modified, executed) in enumerate(entries):
+            if position >= _SHIMCACHE_MAX_ENTRIES:
+                break
+            # A Store app is stored as tab-separated fields rather than a path.
+            fields = [f for f in path.split('\t') if f]
+            path = path.strip() if '\t' not in path else ' '.join(fields[-2:] if len(fields) > 1 else fields)
+            if not path:
+                continue
+            extra = {"cache_position": position, "timestamp_is": "file modified time, not run time"}
+            if executed is not None:
+                extra["execution_flag"] = executed
+            records.append({
+                "artifact_type": "registry_shimcache", "title": path, "url": "",
+                "value": "Execution flag set" if executed else "",
+                "timestamp": filetime_to_unix(modified) if modified else None, "extra": extra,
+            })
     except struct.error:
-        return records
-    if signature != _SHIMCACHE_WIN10_SIGNATURE:
-        return records  # a different Windows-version format - not supported, disclosed above
-
-    offset = 12  # Win10/11 header: 4-byte signature + 8 bytes reserved/unknown
-    while offset + 2 <= len(raw) and len(records) < _SHIMCACHE_MAX_ENTRIES:
-        try:
-            path_len = struct.unpack_from('<H', raw, offset)[0]
-        except struct.error:
-            break
-        offset += 2
-        if path_len <= 0 or offset + path_len > len(raw):
-            break
-        try:
-            path = raw[offset:offset + path_len].decode('utf-16-le', errors='ignore')
-        except Exception:
-            break
-        offset += path_len
-        if offset + 8 > len(raw):
-            break
-        last_modified_raw = struct.unpack_from('<q', raw, offset)[0]
-        offset += 8
-        if offset + 4 > len(raw):
-            break
-        data_size = struct.unpack_from('<I', raw, offset)[0]
-        offset += 4 + max(0, data_size)
-        if not path.strip():
-            continue
-        records.append({
-            "artifact_type": "registry_shimcache", "title": path, "url": "",
-            "value": "", "timestamp": filetime_to_unix(last_modified_raw),
-            "extra": {},
-        })
+        print("Warning: Shimcache data ended early; later entries were not read")
     return records
 
 
@@ -700,8 +764,8 @@ def _parse_user_assist(root_key):
             continue
         for v in count_key.values():
             decoded_name = _decode_userassist_value_name(v.name())
-            if decoded_name == 'UEME_CTLSESSION':
-                continue  # a session marker, not a real execution record - and a different, much larger data size anyway
+            if decoded_name.startswith('UEME_CTL'):
+                continue  # Explorer's own session and counter markers, not a program
             try:
                 raw = v.raw_data()
             except Exception:
@@ -761,9 +825,7 @@ def _parse_user_assist(root_key):
 # evolution gotcha independently confirmed via plaso's own production
 # filter list, which registers both): the current `bam\State\
 # UserSettings\{SID}` and an older `bam\UserSettings\{SID}` (no `State`
-# component) - only the first one actually present is used per service,
-# matching _parse_usb_history()'s own established "first ControlSet/path
-# that has it, don't duplicate" convention. DAM is structurally identical
+# component). An entry in both is reported once, from the current one. DAM is structurally identical
 # to BAM (same key shape, same value layout) but tied to Modern Standby
 # power management - commonly populated on laptops/tablets and commonly
 # EMPTY on desktops/VMs/servers (confirmed independently by two sources);
@@ -792,52 +854,41 @@ def _bam_dam_title_from_device_path(device_path):
 
 def _parse_bam_dam(root_key):
     records = []
+    control_set = current_control_set(root_key)
     for service in ('bam', 'dam'):
-        service_key = None
-        path_generation = None
+        seen = set()
         for candidate_path, generation in (
-            (f'CurrentControlSet\\Services\\{service}\\State\\UserSettings', 'state'),
-            (f'CurrentControlSet\\Services\\{service}\\UserSettings', 'legacy'),
+            (f'{control_set}\\Services\\{service}\\State\\UserSettings', 'state'),
+            (f'{control_set}\\Services\\{service}\\UserSettings', 'legacy'),
         ):
             try:
-                service_key = root_key.find_key(candidate_path)
-                path_generation = generation
-                break
+                sid_keys = list(root_key.find_key(candidate_path).subkeys())
             except Registry.RegistryKeyNotFoundException:
                 continue
-        if service_key is None:
-            continue
-        try:
-            sid_keys = list(service_key.subkeys())
-        except Registry.RegistryKeyNotFoundException:
-            continue
-        for sid_key in sid_keys:
-            sid = sid_key.name()
-            for v in sid_key.values():
-                value_name = v.name()
-                if value_name in _BAM_DAM_SKIP_VALUE_NAMES:
-                    continue
-                try:
-                    raw = v.raw_data()
-                except Exception:
-                    continue
-                if not raw or len(raw) < 8:
-                    continue
-                try:
-                    last_run_raw = struct.unpack_from('<Q', raw, 0)[0]
-                except struct.error:
-                    continue
-                records.append({
-                    "artifact_type": "registry_bam_dam",
-                    "title": _bam_dam_title_from_device_path(value_name),
-                    "url": "",
-                    "value": value_name,
-                    "timestamp": filetime_to_unix(last_run_raw),
-                    "extra": {
-                        "service": service, "service_label": _BAM_DAM_SERVICE_LABELS[service],
-                        "sid": sid, "path_generation": path_generation,
-                    },
-                })
+            for sid_key in sid_keys:
+                sid = sid_key.name()
+                for v in sid_key.values():
+                    value_name = v.name()
+                    # An upgraded PC keeps the old list beside the new one; an
+                    # entry only the old one has is still evidence.
+                    if value_name in _BAM_DAM_SKIP_VALUE_NAMES or (sid, value_name) in seen:
+                        continue
+                    try:
+                        last_run_raw = struct.unpack_from('<Q', v.raw_data(), 0)[0]
+                    except Exception:
+                        continue
+                    seen.add((sid, value_name))
+                    records.append({
+                        "artifact_type": "registry_bam_dam",
+                        "title": _bam_dam_title_from_device_path(value_name),
+                        "url": "",
+                        "value": value_name,
+                        "timestamp": filetime_to_unix(last_run_raw),
+                        "extra": {
+                            "service": service, "service_label": _BAM_DAM_SERVICE_LABELS[service],
+                            "sid": sid, "path_generation": generation,
+                        },
+                    })
     return records
 
 
@@ -915,7 +966,6 @@ def _parse_rdp_connections(root_key):
         default_key = root_key.find_key(r'Software\Microsoft\Terminal Server Client\Default')
     except Registry.RegistryKeyNotFoundException:
         return records
-    default_ts = _dt_to_epoch(default_key.timestamp())
     for v in default_key.values():
         name = v.name()
         if name in ('', '(default)'):  # the key's own nameless value - not an MRU entry
@@ -929,9 +979,10 @@ def _parse_rdp_connections(root_key):
             continue
         if not isinstance(val, str) or not val:
             continue
+        timing = _mru_time(default_key, int(m.group(1)))
         records.append({
             "artifact_type": "registry_rdp_mru", "title": val, "url": "", "value": val,
-            "timestamp": default_ts, "extra": {"mru_index": int(m.group(1))},
+            "timestamp": timing["timestamp"], "extra": {**timing["extra"], "mru_index": int(m.group(1))},
         })
     return records
 
@@ -1115,19 +1166,7 @@ def _parse_wordwheelquery(root_key):
     if not mrulistex_raw:
         return records
 
-    indices = []
-    for offset in range(0, len(mrulistex_raw) - 3, 4):
-        try:
-            idx = struct.unpack_from('<I', mrulistex_raw, offset)[0]
-        except struct.error:
-            break
-        if idx == 0xFFFFFFFF:  # terminator sentinel, never a real index
-            break
-        indices.append(idx)
-        if len(indices) >= _WORDWHEELQUERY_MAX_ENTRIES:
-            break
-
-    ts = _dt_to_epoch(key.timestamp())
+    indices = _mru_list_ex(mrulistex_raw)[:_WORDWHEELQUERY_MAX_ENTRIES]
     for position, idx in enumerate(indices):
         v = value_map.get(str(idx))
         if v is None:
@@ -1139,39 +1178,50 @@ def _parse_wordwheelquery(root_key):
         term = raw.decode('utf-16-le', errors='ignore').rstrip('\x00') if raw else ''
         if not term:
             continue
+        timing = _mru_time(key, position)
         records.append({
             "artifact_type": "registry_wordwheelquery", "title": term, "url": "", "value": term,
-            "timestamp": ts, "extra": {"mru_position": position, "mru_index": idx},
+            "timestamp": timing["timestamp"], "extra": {**timing["extra"], "mru_index": idx},
         })
     return records
 
 
 def parse_registry_hive_file(path, filename):
-    """Dispatches a candidate hive file (matched by exact basename against
-    REGISTRY_HIVE_FILENAMES) to the right curated key set, returning a flat
-    list of records already shaped {artifact_type, title, url, value,
-    timestamp, extra}. Any parse failure (corrupted/not actually a hive
-    despite the matching name) is swallowed and returns an empty list -
-    same best-effort tolerance every other whole-folder scanner in this
-    app already applies."""
+    """Dispatches a hive (by its exact file name) to its parsers and returns
+    {artifact_type, title, url, value, timestamp, extra} records. A key that
+    can't be read is skipped on its own, so one damaged area doesn't cost the
+    rest of the hive. A hive Windows didn't close cleanly is read together with
+    its transaction logs; every record then says so in extra.hive_state."""
+    from core import registry_system_utils as system_info
+    parsers = {
+        'NTUSER.DAT': (_parse_recent_docs, _parse_typed_paths, _parse_run_history, _parse_user_assist,
+                       _parse_rdp_connections, _parse_office_mru, _parse_wordwheelquery,
+                       lambda root: _parse_shellbags(root, r'Software\Microsoft\Windows\Shell\BagMRU'),
+                       system_info.parse_user_autoruns, system_info.parse_network_drives,
+                       system_info.parse_saved_sessions),
+        'SYSTEM': (_parse_usb_history, _parse_shimcache, _parse_bam_dam, _parse_bluetooth_devices,
+                   system_info.parse_system_identity, system_info.parse_services,
+                   system_info.parse_mounted_devices),
+        'SOFTWARE': (_parse_installed_programs, system_info.parse_windows_version, system_info.parse_machine_autoruns,
+                     system_info.parse_network_profiles, system_info.parse_user_profiles,
+                     system_info.parse_task_cache),
+        'SAM': (system_info.parse_local_accounts,),
+        'AMCACHE.HVE': (_parse_amcache,),
+        'USRCLASS.DAT': (_parse_shellbags,),
+    }.get(filename.upper(), ())
     try:
-        with open(path, 'rb') as f:
-            reg = Registry.Registry(f)
-            root = reg.root()
-            upper = filename.upper()
-            if upper == 'NTUSER.DAT':
-                return (_parse_recent_docs(root) + _parse_typed_paths(root) + _parse_run_history(root)
-                        + _parse_user_assist(root) + _parse_rdp_connections(root) + _parse_office_mru(root)
-                        + _parse_wordwheelquery(root))
-            if upper == 'SYSTEM':
-                return (_parse_usb_history(root) + _parse_shimcache(root) + _parse_bam_dam(root)
-                        + _parse_bluetooth_devices(root))
-            if upper == 'SOFTWARE':
-                return _parse_installed_programs(root)
-            if upper == 'AMCACHE.HVE':
-                return _parse_amcache(root)
-            if upper == 'USRCLASS.DAT':
-                return _parse_shellbags(root)
+        data, note = load_hive_bytes(path)
+        root = Registry.Registry(io.BytesIO(data)).root()
+        records = []
+        for parser in parsers:
+            try:
+                records.extend(parser(root))
+            except Exception as e:
+                print(f"Warning: part of registry hive {path} ({filename}) could not be read: {e}")
+        if note:
+            for r in records:
+                r["extra"]["hive_state"] = note
+        return records
     except Exception as e:
         print(f"Warning: could not parse registry hive {path} ({filename}): {e}")
     return []

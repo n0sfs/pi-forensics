@@ -425,6 +425,17 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     # of-life follow-up) - rides the existing SYSTEM-hive Registry
     # dispatch too, no new route needed.
     "registry_bluetooth_device": "Registry: Bluetooth Paired Device",
+    # core/registry_system_utils.py
+    "registry_system_info": "Registry: System Information",
+    "registry_user_account": "Registry: Local User Account (SAM)",
+    "registry_user_profile": "Registry: User Profile (SID to Folder)",
+    "registry_autorun": "Registry: Autorun Entry (Persistence)",
+    "registry_service": "Registry: Service or Driver",
+    "registry_scheduled_task": "Registry: Scheduled Task (Scheduler Cache)",
+    "registry_network_profile": "Registry: Network Joined (Wi-Fi/Wired)",
+    "registry_network_drive": "Registry: Network Drive or Share",
+    "registry_mounted_device": "Registry: Drive Letter Assignment",
+    "registry_saved_session": "Registry: Saved Remote Session (PuTTY/WinSCP)",
     "sticky_note": "Windows Sticky Notes",
     # SRUM/wpndatabase.db/ActivitiesCache.db (2026-09-01) - a third round of
     # Windows artifact coverage. windows_notification/windows_timeline_
