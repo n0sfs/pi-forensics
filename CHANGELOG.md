@@ -288,6 +288,14 @@ Artifacts on every open Windows case.** See the next entries.
   only those, the chart stars them, and the CSV has them in two columns.
 - **Pick any period on the timeline:** drag across the chart, or type From and To. Bars go down to one
   minute. An hour repeated by an autumn clock change now has its own bar.
+- **Read the timeline in the device's own time zone.** "Show times in" offers this browser, UTC, the zone
+  each Windows computer was set to, and every other zone. Times, day headings, chart bars, date filters
+  and the CSV all follow it, and the choice is kept with the case.
+- **Each day on the timeline has a heading** with its number of events and how many quiet days follow it.
+- **Filtering the timeline no longer misses records in large cases.** Category, evidence item, contact and
+  the new Record type filter load every match past the 20,000-event limit (up to 20,000 matches). Search
+  also covers contact names, message text and evidence items, and `-word` leaves records out. Flagged
+  records are always loaded, however old.
 - **The Evidence Timeline shows what people did.** Program runs, logons and opened files have their own
   filters and chart colours instead of sharing "Device & System" with service events. Picking a period or
   searching loads every matching record, also past the 20,000-event limit. Repeats within one second fold

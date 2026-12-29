@@ -201,7 +201,9 @@
                     <button type="button" class="btn btn-sm btn-outline-info" onclick="showAroundCaseTimelineEvent(300)">5 min</button>
                     <button type="button" class="btn btn-sm btn-outline-info" onclick="showAroundCaseTimelineEvent(3600)">1 hour</button>
                     <button type="button" class="btn btn-sm btn-outline-info" onclick="showAroundCaseTimelineEvent(86400)">1 day</button>
-                    <button type="button" id="timelineEventOpenBtn" class="btn btn-sm btn-outline-light ms-auto" onclick="openCaseTimelineEventSource()"><i class="bi bi-folder2-open me-1"></i>Open source file</button>
+                    <button type="button" class="btn btn-sm btn-outline-light ms-auto" onclick="onlyCaseTimelineEventType()" title="List every record of this type">Only this type</button>
+                    <button type="button" class="btn btn-sm btn-outline-light" onclick="hideCaseTimelineEventType()" title="Leave this type of record out of the list">Hide this type</button>
+                    <button type="button" id="timelineEventOpenBtn" class="btn btn-sm btn-outline-light" onclick="openCaseTimelineEventSource()"><i class="bi bi-folder2-open me-1"></i>Open source file</button>
                 </div>
             </div>
         </div>

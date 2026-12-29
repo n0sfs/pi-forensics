@@ -771,7 +771,7 @@
                                                     <div class="case-timeline-toolbar d-flex flex-wrap align-items-center gap-2 mb-2 small">
                                                         <div class="input-group input-group-sm case-timeline-search">
                                                             <span class="input-group-text bg-app-dark border-secondary text-subtle"><i class="bi bi-search"></i></span>
-                                                            <input type="search" id="caseTimelineSearchInput" class="form-control form-control-sm" placeholder="Search timeline" title="Search path, activity, contact, message text" oninput="onCaseTimelineSearchInput()" aria-label="Search the timeline" autocomplete="off" spellcheck="false">
+                                                            <input type="search" id="caseTimelineSearchInput" class="form-control form-control-sm" placeholder="Search, or -word to leave out" title="Search path, activity, contact, message text. Put a minus before a word to leave it out: -chrome" oninput="onCaseTimelineSearchInput()" aria-label="Search the timeline" autocomplete="off" spellcheck="false">
                                                         </div>
                                                         <button type="button" id="caseTimelineFiltersBtn" class="btn btn-sm btn-outline-light text-nowrap" aria-expanded="false" aria-controls="caseTimelineFilters" onclick="toggleCaseTimelineFilters()"><i class="bi bi-funnel me-1"></i>Filters<span class="timeline-filter-count"></span></button>
                                                         <button type="button" id="caseTimelineSortBtn" class="btn btn-sm btn-outline-light text-nowrap" onclick="toggleCaseTimelineSort()" title="Toggle newest-first / oldest-first"><i class="bi bi-sort-down me-1"></i>Newest first</button>
@@ -790,6 +790,12 @@
                                                             <select id="caseTimelineContactSelect" class="form-select form-select-sm" onchange="renderCaseTimeline()" title="Filter to only the rows involving a specific correlated contact (from the Pattern of Life tab's Contact Correlation) - a person's SMS/calls/emails/calendar invites all resolve to the same entry here, even when they used more than one identity (phone + email).">
                                                                 <option value="__all__">All Contacts</option>
                                                             </select></label>
+                                                        <label class="ctl-field ctl-wide"><span>Record type</span>
+                                                            <select id="caseTimelineTypeSelect" class="form-select form-select-sm" onchange="renderCaseTimeline()">
+                                                                <option value="__all__">All types</option>
+                                                            </select></label>
+                                                        <label class="ctl-field ctl-wide"><span>Show times in</span>
+                                                            <select id="caseTimelineZoneSelect" class="form-select form-select-sm" onchange="onCaseTimelineZoneChange()" title="The time zone for every time, day heading, chart bar and date filter on this tab"></select></label>
                                                         <label class="ctl-field"><span>Year</span>
                                                             <select id="caseTimelineYearSelect" class="form-select form-select-sm" onchange="onCaseTimelineYearChange()">
                                                                 <option value="__all__">All Years</option>
@@ -798,9 +804,9 @@
                                                             <select id="caseTimelineMonthSelect" class="form-select form-select-sm" onchange="onCaseTimelineMonthChange()" disabled>
                                                                 <option value="__all__">All Months</option>
                                                             </select></label>
-                                                        <label class="ctl-field"><span>From</span>
+                                                        <label class="ctl-field ctl-wide"><span>From</span>
                                                             <input type="datetime-local" id="caseTimelineFrom" class="form-control form-control-sm" onchange="onCaseTimelineRangeChange('caseTimelineFrom')"></label>
-                                                        <label class="ctl-field"><span>To</span>
+                                                        <label class="ctl-field ctl-wide"><span>To</span>
                                                             <input type="datetime-local" id="caseTimelineTo" class="form-control form-control-sm" onchange="onCaseTimelineRangeChange('caseTimelineTo')"></label>
                                                     </div>
                                                     <div class="case-timeline-chiprow d-flex align-items-center gap-2 mb-2 small" tabindex="0" role="group" aria-label="What to show">

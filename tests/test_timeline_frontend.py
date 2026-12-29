@@ -35,14 +35,15 @@ def _const(name):
 
 
 def _run(names, script, tz='America/Chicago'):
-    code = '\n'.join([*(_const(n) if n.isupper() or n.startswith('caseTimeline') else _function(n) for n in names), script])
+    code = '\n'.join([*(_const(n) if not re.search(rf'^function {n}\(', MAIN, re.M) else _function(n) for n in names), script])
     out = subprocess.run(['node', '-e', code], capture_output=True, text=True, timeout=30,
                          env={**os.environ, 'TZ': tz})
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
 
-BUCKETS = ['pickTimelineGranularity', 'timelineBucketStart', 'timelineBucketEnd']
+BUCKETS = ['timelineZoneFormats', 'timelineZoneOffsets', 'timelineZoneOffset', 'timelineWallClock', 'timelineFromWallClock',
+           'pickTimelineGranularity', 'timelineBucketStart', 'timelineBucketEnd']
 
 
 @needs_node
@@ -54,20 +55,49 @@ def test_bar_width_follows_the_period_on_screen(seconds, expected):
 
 
 @needs_node
-@pytest.mark.parametrize("granularity", ['minute', 'tenmin', 'hour', 'day', 'week', 'month', 'year'])
-def test_bars_meet_with_no_gap_across_a_clock_change(granularity):
-    """2026-11-01 02:00 is when Chicago repeats an hour. Each bar must end
-    exactly where the next one starts, or events there have no bar."""
+@pytest.mark.parametrize("zone", ['', 'America/Chicago', 'America/Sao_Paulo', 'America/Havana', 'Asia/Amman',
+                                  'Asia/Katmandu', 'Australia/Lord_Howe', 'Europe/London', 'Pacific/Apia', 'UTC'])
+def test_bars_meet_with_no_gap_across_clock_changes(zone):
+    """Each bar must end exactly where the next one starts, or events there
+    have no bar. These zones skip or repeat an hour at 2 AM, an hour at
+    midnight, half an hour, and (Apia, 2011) a whole day. Hour bars cannot line
+    up across Lord Howe's half hour; the chart then leaves the empty bars out."""
     script = f"""
-    let t = timelineBucketStart(Date.UTC(2026, 10, 1, 4), '{granularity}'); const bad = [];
-    for (let i = 0; i < 400; i++) {{
-        const end = timelineBucketEnd(t, '{granularity}');
-        if (end <= t || timelineBucketStart(end.getTime(), '{granularity}').getTime() !== end.getTime()
-            || timelineBucketStart(end.getTime() - 1, '{granularity}').getTime() !== t.getTime()) bad.push(t.toISOString());
-        t = end;
+    const bad = [];
+    for (const [granularity, steps, from] of [['tenmin', 900, [2018, 10, 2]], ['hour', 3000, [2018, 9, 1]], ['hour', 3000, [2026, 9, 1]],
+            ['day', 1200, [2017, 0, 1]], ['day', 60, [2011, 11, 1]], ['week', 200, [2010, 0, 1]], ['month', 200, [2010, 0, 1]], ['year', 40, [1995, 0, 1]]]) {{
+        if ('{zone}' === 'Australia/Lord_Howe' && granularity === 'hour') continue;
+        let t = timelineBucketStart(Date.UTC(...from, 4), granularity, '{zone}');
+        for (let i = 0; i < steps; i++) {{
+            const end = timelineBucketEnd(t, granularity, '{zone}');
+            if (!(end > t) || timelineBucketStart(end.getTime(), granularity, '{zone}').getTime() !== end.getTime()
+                || timelineBucketStart(end.getTime() - 1, granularity, '{zone}').getTime() !== t.getTime()) {{
+                bad.push([granularity, t.toISOString(), end.toISOString()]); break;
+            }}
+            t = end;
+        }}
     }}
     console.log(JSON.stringify(bad));"""
     assert _run(BUCKETS, script) == []
+
+
+@needs_node
+def test_a_chosen_zone_reads_the_same_on_any_computer():
+    script = """const t = Date.UTC(2026, 10, 20, 2, 14, 5) / 1000;
+    console.log(JSON.stringify([timelineWallClock(t, 'Asia/Tokyo').toISOString(),
+        timelineFromWallClock('Asia/Tokyo', 2026, 10, 20, 11, 14, 5) === t, timelineWallClock(t, 'UTC').getTime() / 1000 === t]));"""
+    for tz in ('America/Chicago', 'Europe/Berlin'):
+        assert _run(BUCKETS, script, tz=tz) == ["2026-11-20T11:14:05.000Z", True, True]
+
+
+@needs_node
+@pytest.mark.parametrize("text,terms,exclude", [
+    ('Invoice 2026', ['invoice', '2026'], []),
+    ('"client list" -chrome', ['client list'], ['chrome']),
+    ('-"Event Log: Logon" wi-fi -', ['wi-fi'], ['event log: logon']),
+    ('', [], []), ('  "" ', [], [])])
+def test_search_words_and_words_to_leave_out(text, terms, exclude):
+    assert _run(['parseTimelineSearch'], f"console.log(JSON.stringify(parseTimelineSearch({json.dumps(text)})))") == [terms, exclude]
 
 
 @needs_node
@@ -80,4 +110,4 @@ def test_dates_no_evidence_can_have_are_recognised():
 
 def test_the_filter_panel_has_a_label_for_every_field():
     panel = PAGE[PAGE.index('id="caseTimelineFilters"'):PAGE.index('case-timeline-chiprow')]
-    assert panel.count('<label class="ctl-field') == len(re.findall(r'<(?:select|input) ', panel)) == 6
+    assert panel.count('<label class="ctl-field') == len(re.findall(r'<(?:select|input) ', panel)) == 8

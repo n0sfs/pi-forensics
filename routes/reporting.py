@@ -86,6 +86,7 @@ from core.windows_activity_utils import format_seconds
 from core import report_charts
 from core.report_blocks import overview_blocks, activity_blocks
 from core.report_insights import build_report_insights
+from core.windows_zones import WINDOWS_ZONES
 from core.redaction import Redactor, RedactionError, REDACTION_MARK
 from core.case_index_db import (
     _tags_for_paths, _analysis_results_for_paths, _auto_tag_case_artifact,
@@ -1588,6 +1589,9 @@ CASE_TIMELINE_FLAG_REASONS = {
     'evtx_defender': 'Windows Defender found malware, was turned off or lost its history',
     'browser_url_ioc_match': 'The address matches a watch list',
 }
+# Every type _timeline_flag() can flag.
+CASE_TIMELINE_FLAGGABLE_TYPES = {*CASE_TIMELINE_FLAG_REASONS, 'evtx_time_changed', 'evtx_service_installed', 'registry_service'}
+CASE_TIMELINE_MAX_EXTRA_FLAGGED = 1000
 # Windows corrects its clock by a fraction of a second all day long.
 CASE_TIMELINE_CLOCK_CHANGE_SECONDS = 60
 
@@ -1761,7 +1765,7 @@ def _timeline_row_category(source, activity):
 
 def _build_enriched_case_timeline(case_folder, events, max_total=None, categories=None,
                                   activities=None, ts_from=None, ts_to=None, terms=None,
-                                  file_times=True, station_times=True):
+                                  file_times=True, station_times=True, exclude=None, evidence_id=None):
     """Shared enrichment core behind both the interactive /api/cases/timeline
     route and the exported report's own Timeline section (2026-09-08) -
     merges _collect_case_timeline()'s existing MACB aggregation (unmodified,
@@ -1781,7 +1785,9 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
     is enough), and ts_from/ts_to limit the range to [from, to). A narrowed
     request therefore gets up to the full cap of what it asked for, where a
     filter applied afterwards only searches what survived. terms keeps parsed
-    records whose title or value holds every word. file_times=False leaves the
+    records that hold every word in their title, value, type name, evidence
+    item or contact, exclude drops those that hold any, and evidence_id keeps
+    one item's. file_times=False leaves the
     filesystem walk out. station_times=False drops file times that only say
     when this station made its copy, with a note of how many."""
     max_total = max_total or CASE_TIMELINE_MAX_TOTAL_ENTRIES
@@ -1885,12 +1891,72 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
     if ts_to is not None:
         range_sql += " AND timestamp < ?"
         range_args.append(ts_to)
-    for term in terms or ():
-        range_sql += " AND (instr(lower(coalesce(title, '')), ?) OR instr(lower(coalesce(value, '')), ?))"
-        range_args += [term.lower()] * 2
+    contact_names = {c.get("normalized_number") or c.get("normalized_email"): ' '.join(c.get("display_names") or [])
+                     for c in correlation.get("contacts", [])}
+
+    def _row_extra(extra_json):
+        try:
+            extra = json.loads(extra_json) if extra_json else {}
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        return extra if isinstance(extra, dict) else {}
+
+    def _row_counterparts(artifact_type, value, extra):
+        """The contact keys a record involves, against the SAME directory
+        correlate_contacts() built above. A type is phone-based or
+        email-based, never both; every other type has none."""
+        found = set()
+        if artifact_type in CONTACT_CORRELATION_COMM_TYPES:
+            raw_field = extra.get(CONTACT_CORRELATION_COMM_TYPES[artifact_type]["counterpart_key"])
+            for raw_candidate in _extract_raw_counterpart_candidates(raw_field):
+                normalized = normalize_phone_number(raw_candidate)
+                if normalized and normalized in contact_key_by_phone:
+                    found.add(contact_key_by_phone[normalized])
+        elif artifact_type in CONTACT_CORRELATION_EMAIL_COMM_TYPES:
+            for normalized_email in _extract_email_counterparts(artifact_type, value, extra):
+                if normalized_email in contact_key_by_email:
+                    found.add(contact_key_by_email[normalized_email])
+        return found
+
+    @functools.lru_cache(maxsize=4096)
+    def _evidence_of(image_path, source_path):
+        return _resolve_row_evidence_id(image_path, source_path, image_path_to_evidence_id, source_path_to_evidence_id)
+
+    # What the page searches besides title and value. Without it a search for a
+    # contact's name found only the messages already loaded.
+    def _search_text(artifact_type, value, extra_json, image_path, source_path):
+        extra = _row_extra(extra_json)
+        contacts = _row_counterparts(artifact_type, value, extra)
+        return '\n'.join([PARSED_ARTIFACT_TYPE_LABELS.get(artifact_type, ''), artifact_type,
+                          _timeline_row_category("parsed_artifact", artifact_type),
+                          _evidence_of(image_path, source_path) or '', *contacts,
+                          *(contact_names.get(c, '') for c in contacts),
+                          _comm_content_preview(artifact_type, value, extra) or '']).lower()
+
+    holds = ("(instr(lower(coalesce(title, '')), ?) OR instr(lower(coalesce(value, '')), ?)"
+             " OR instr(timeline_text(artifact_type, value, extra_json, image_path, source_path), ?))")
+    for sql, words in ((f" AND {holds}", terms), (f" AND NOT {holds}", exclude)):
+        for term in words or ():
+            range_sql += sql
+            range_args += [term.lower()] * 3
+    if evidence_id is not None:
+        range_sql += " AND timeline_evidence(image_path, source_path) = ?"
+        range_args.append(evidence_id)
+    device_zones = []
     conn = _case_index_open_readonly(case_folder)
     if conn:
         try:
+            conn.create_function("timeline_text", 5, _search_text)
+            conn.create_function("timeline_evidence", 2, _evidence_of)
+            conn.create_function("timeline_flagged", 4, lambda activity, title, value, extra_json: bool(
+                _timeline_flag(activity, title, value, _row_extra(extra_json))))
+            for value, image_path, source_path in conn.execute(
+                    "SELECT value, image_path, source_path FROM parsed_artifacts "
+                    "WHERE artifact_type = 'registry_system_info' AND title = 'Time zone'"):
+                name = (value or '').split(' (UTC')[0].strip()
+                zone = {"evidence_id": _evidence_of(image_path, source_path), "name": name, "zone": WINDOWS_ZONES.get(name)}
+                if name and zone not in device_zones:
+                    device_zones.append(zone)
             for activity, count in conn.execute(
                     f"SELECT artifact_type, COUNT(*) FROM parsed_artifacts "
                     f"WHERE timestamp IS NOT NULL{range_sql} GROUP BY artifact_type", range_args):
@@ -1904,17 +1970,24 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
             macb_budget, artifact_budget = _timeline_source_budgets(
                 len(macb_rows), sum(available.values()), max_total)
             quotas = _timeline_type_quotas(available, artifact_budget)
-            for row in itertools.chain.from_iterable(
-                    conn.execute(
-                        f"SELECT rowid, artifact_type, title, value, timestamp, image_path, source_path, extra_json "
-                        f"FROM parsed_artifacts WHERE artifact_type = ? AND timestamp IS NOT NULL{range_sql} "
-                        f"ORDER BY timestamp DESC LIMIT ?", [activity, *range_args, quota])
-                    for activity, quota in quotas.items() if quota):
+            columns = ("SELECT rowid, artifact_type, title, value, timestamp, image_path, source_path, extra_json "
+                       f"FROM parsed_artifacts WHERE artifact_type = ? AND timestamp IS NOT NULL{range_sql} ")
+            wanted_rows = [conn.execute(columns + "ORDER BY timestamp DESC LIMIT ?", [activity, *range_args, quota])
+                           for activity, quota in quotas.items() if quota]
+            # A flagged record is loaded even when its type is over its share:
+            # "Flagged 3" has to mean three in the case, not three that fitted.
+            wanted_rows += [conn.execute(columns + "AND timeline_flagged(artifact_type, title, value, extra_json) "
+                                         "ORDER BY timestamp DESC LIMIT ?",
+                                         [activity, *range_args, CASE_TIMELINE_MAX_EXTRA_FLAGGED])
+                            for activity, count in available.items()
+                            if quotas.get(activity, 0) < count and activity in CASE_TIMELINE_FLAGGABLE_TYPES]
+            loaded_ids = set()
+            for row in itertools.chain.from_iterable(wanted_rows):
                 row_id, artifact_type, title, value, ts, image_path, source_path, extra_json = row
-                try:
-                    extra = json.loads(extra_json) if extra_json else {}
-                except (json.JSONDecodeError, TypeError, AttributeError):
-                    extra = {}
+                if row_id in loaded_ids:
+                    continue
+                loaded_ids.add(row_id)
+                extra = _row_extra(extra_json)
                 # Most parsed_artifact types have no meaningful per-row
                 # "deleted" concept at all (a Registry entry, a browser
                 # history row, ...) - a plain False was correct-by-omission
@@ -1925,24 +1998,7 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
                 # hardcoding False, so this genuinely varies now instead of
                 # silently misrepresenting a deleted note as not deleted.
                 is_deleted = bool(extra.get('deleted', False))
-                # Entity-linking enrichment: resolve this row's own raw
-                # counterpart field(s) against the SAME contact directory
-                # correlate_contacts() already built above - exactly one of
-                # the two branches ever fires (a row's artifact_type is
-                # never both a phone-based AND an email-based comm type),
-                # everything else correctly gets no counterparts at all.
-                counterparts = set()
-                if artifact_type in CONTACT_CORRELATION_COMM_TYPES:
-                    spec = CONTACT_CORRELATION_COMM_TYPES[artifact_type]
-                    raw_field = extra.get(spec["counterpart_key"])
-                    for raw_candidate in _extract_raw_counterpart_candidates(raw_field):
-                        normalized = normalize_phone_number(raw_candidate)
-                        if normalized and normalized in contact_key_by_phone:
-                            counterparts.add(contact_key_by_phone[normalized])
-                elif artifact_type in CONTACT_CORRELATION_EMAIL_COMM_TYPES:
-                    for normalized_email in _extract_email_counterparts(artifact_type, value, extra):
-                        if normalized_email in contact_key_by_email:
-                            counterparts.add(contact_key_by_email[normalized_email])
+                counterparts = _row_counterparts(artifact_type, value, extra)
                 flag = _timeline_flag(artifact_type, title, value, extra)
                 preview = _comm_content_preview(artifact_type, value, extra)
                 artifact_rows.append({
@@ -1953,8 +2009,7 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
                     # A shimcache or registry key time is not when a program ran.
                     "time_is": extra.get('timestamp_is') or (
                         'file modified time' if extra.get('timestamp_is_file_mtime') else ''),
-                    "evidence_id": _resolve_row_evidence_id(
-                        image_path, source_path, image_path_to_evidence_id, source_path_to_evidence_id),
+                    "evidence_id": _evidence_of(image_path, source_path),
                     "deleted": is_deleted,
                     "suspicious": bool(flag), "flag": flag,
                     "category": _timeline_row_category("parsed_artifact", artifact_type),
@@ -1980,6 +2035,7 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
         "capped_types": capped_types,
         "total_artifacts": sum(available.values()),
         "years": sorted(years, reverse=True),
+        "device_zones": device_zones,
     }
 
     # A trimmed contact directory for the frontend's own "Filter by contact"
@@ -2017,7 +2073,9 @@ def case_timeline():
 
     Optional query arguments narrow the rows before the cap is applied:
     categories and activities (comma-separated), from and to (Unix seconds),
-    q (repeatable, all words must match) and file_times=0 (records only)."""
+    q (repeatable, all words must match), x (repeatable, none may match),
+    evidence_id, contacts=1 (messages, calls and email only) and file_times=0
+    (records only)."""
     case_folder = safe_path(request.args.get('case_folder'))
     if not case_folder or not case_consolidated_path(case_folder):
         return jsonify({"success": False, "error": "Not a valid consolidated case folder."}), 400
@@ -2032,9 +2090,13 @@ def case_timeline():
 
     ts_from = request.args.get('from', type=float)
     ts_to = request.args.get('to', type=float)
+    contacts_only = request.args.get('contacts') == '1'
     combined, truncated, notes, contacts_summary, truncation_reasons = _build_enriched_case_timeline(
-        case_folder, events, categories=_names('categories'), activities=_names('activities'),
+        case_folder, events, categories=None if contacts_only else _names('categories'),
+        activities={*CONTACT_CORRELATION_COMM_TYPES, *CONTACT_CORRELATION_EMAIL_COMM_TYPES} if contacts_only
+        else _names('activities'),
         ts_from=ts_from, ts_to=ts_to, terms=[t for t in request.args.getlist('q')[:10] if t],
+        exclude=[t for t in request.args.getlist('x')[:10] if t], evidence_id=request.args.get('evidence_id'),
         file_times=request.args.get('file_times') != '0')
     return jsonify({
         "success": True, "events": combined,

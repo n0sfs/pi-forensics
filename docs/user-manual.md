@@ -847,8 +847,12 @@ changes still pending, so nothing gets lost silently.
   the future come from a wrong clock: they are left off the chart and listed last.
   Open an event for its full record, for everything that happened within 5 minutes, an hour or a day
   of it, and to mark it as a **key event** with a note. Key events are saved in the case file. A case with more than 20,000 events first loads the
-  newest of its largest record types; picking a period or searching fetches everything for that
-  choice. **Flagged** shows records that say something is wrong (a cleared log, a clock moved by a
+  newest of its largest record types; picking a period, filtering or searching fetches everything for
+  that choice, up to 20,000 events, and a note says so when there is more. In the search box, put a
+  minus before a word to leave it out: `invoice -chrome`. An open event also has **Only this type** and
+  **Hide this type**. **Show times in** sets the time zone for the whole tab, including the date filters
+  and the CSV; a Windows computer's own zone is offered once its registry has been parsed. Each day has a
+  heading with its number of events and any quiet days next to it. **Flagged** shows records that say something is wrong (a cleared log, a clock moved by a
   minute or more, malware, PsExec), each with its reason. **Station copy times** are file times set
   when this station copied or read the files; they start hidden and are left out of reports. For an Android pull specifically, the timeline uses
   each file's genuine on-device modification time (captured from the phone directly via `adb

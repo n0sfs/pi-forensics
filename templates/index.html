@@ -261,11 +261,10 @@
         .case-timeline-chart-box { position: relative; height: 180px; }
         /* A sideways drag selects a period; an up-down swipe still scrolls the page. */
         #caseTimelineChart { touch-action: pan-y; }
-        .case-timeline-filters { display: flex; flex-wrap: wrap; gap: .5rem; }
-        .ctl-field { flex: 1 1 8rem; display: flex; flex-direction: column; gap: .15rem; min-width: 0; color: var(--text-subtle); font-size: .75rem; }
+        /* At most four across, each wide enough that a date's AM/PM is never cut off. */
+        .case-timeline-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(13.5rem, 22%), 1fr)); gap: .5rem; }
+        .ctl-field { display: flex; flex-direction: column; gap: .15rem; min-width: 0; color: var(--text-subtle); font-size: .75rem; }
         .ctl-field .form-select, .ctl-field .form-control { width: 100%; min-width: 0; }
-        /* Wide enough that the AM/PM is never cut off. */
-        .ctl-field:has(> [type=datetime-local]) { flex-basis: 13.5rem; }
         #caseTimelineFiltersBtn { display: none; }
         /* Where the filters would push the events off the screen they wait behind a button. */
         @media (max-width: 1199.98px), (max-height: 700px) {
@@ -315,6 +314,8 @@
         .ctl-flag-text { color: #ff9a9e; }
         .ctl-fields dt { color: var(--text-subtle); font-weight: 400; }
         .ctl-fields dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+        .case-timeline-table tr.ctl-day > td { background-color: #0d1320; color: var(--text-bright); font-weight: 600; padding: .3rem .5rem; }
+        .case-timeline-table tr.ctl-day .ctl-day-note { color: var(--text-subtle); font-weight: 400; margin-left: .5rem; }
         .case-timeline-table .ctl-run { padding: .15rem .5rem .35rem; }
         .case-timeline-table .ctl-sub { color: var(--text-subtle); font-size: .75rem; }
         .case-timeline-table .ctl-preview { white-space: pre-wrap; color: var(--text-bright); background-color: #0d1320; border-left: 3px solid var(--accent-cyan); }
@@ -907,7 +908,10 @@
             /* Evidence Timeline filters: five selects of five different widths in a ragged
                stack. Search full width, then the buttons. */
             .case-timeline-toolbar .case-timeline-search { flex: 1 1 100%; }
-            .case-timeline-toolbar > .btn { flex: 1 1 auto; }
+            .case-timeline-toolbar > .btn:not(#caseTimelineFullBtn) { flex: 1 1 auto; }
+            #caseTimelineFiltersBtn, #caseTimelineSortBtn { flex-basis: 40% !important; }
+            .case-timeline-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .ctl-field.ctl-wide { grid-column: 1 / -1; }
             #explorerBatchCount { flex-basis: 100%; }
             #explorerBatchToolbar > .d-flex { flex: 1 1 100%; }
             #explorerBatchToolbar > .d-flex > .btn { flex: 1 1 calc(50% - .25rem); }
