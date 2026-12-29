@@ -222,9 +222,9 @@
                                             <div class="small text-subtle mb-2">Search every case on this station for a real acquisition hash (SHA256/SHA1/MD5) - useful for confirming the same physical drive/evidence item was never processed twice under two different case numbers. Free-text/keyword search across cases is not yet built.</div>
                                             <div class="d-flex gap-1 mb-2">
                                                 <input type="text" id="crossCaseSearchHash" class="form-control form-control-sm" placeholder="Paste a hash value...">
-                                                <button class="btn btn-sm btn-outline-info fw-bold" onclick="runCrossCaseSearch()"><i class="bi bi-search me-1"></i>Search</button>
+                                                <button class="btn btn-sm btn-outline-info fw-bold text-nowrap" onclick="runCrossCaseSearch()"><i class="bi bi-search me-1"></i>Search</button>
                                             </div>
-                                            <div id="crossCaseSearchResults" class="bg-app-dark border border-secondary p-2 rounded-2" style="max-height: 260px; overflow-y: auto;">
+                                            <div id="crossCaseSearchResults" class="bg-app-dark border border-secondary p-2 rounded-2" style="max-height: 260px; overflow: auto;" tabindex="0" role="region" aria-label="Cross-case hash results">
                                                 <span class="text-subtle small">Enter a hash above and click Search.</span>
                                             </div>
                                         </div>

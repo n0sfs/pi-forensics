@@ -17,7 +17,14 @@
 (function () {
     const _origFetch = window.fetch.bind(window);
     window.fetch = async function (input, init) {
-        const res = await _origFetch(input, init);
+        let res;
+        try {
+            res = await _origFetch(input, init);
+        } catch (err) {
+            // "Failed to fetch" / "NetworkError when attempting..." says nothing to an examiner.
+            if (err && err.name === 'AbortError') throw err;
+            throw new Error('the station did not respond');
+        }
         if (res.status === 401 && window.location.pathname !== '/login') {
             const url = typeof input === 'string' ? input : (input && input.url) || '';
             let path;
@@ -27,6 +34,26 @@
             }
         }
         return res;
+    };
+
+    // Every call site reads its answer with res.json() and prints err.message.
+    // When the web server or the app answered with an error page instead of
+    // JSON, that message was "Unexpected token '<', "<!doctype "... is not
+    // valid JSON" (2026-12-29). Said in plain words here, once for all of them.
+    const _origJson = Response.prototype.json;
+    Response.prototype.json = async function () {
+        try {
+            return await _origJson.call(this);
+        } catch (err) {
+            if (!err || err.name !== 'SyntaxError') throw err;
+            if (this.status === 413) throw new Error('the file is too large for this station (HTTP 413)');
+            if (this.status === 502 || this.status === 503 || this.status === 504) {
+                throw new Error(`the station's app is not running or is restarting (HTTP ${this.status})`);
+            }
+            throw new Error(this.ok
+                ? 'the station sent an answer that could not be read'
+                : `the station reported an internal error (HTTP ${this.status})`);
+        }
     };
 })();
 
@@ -543,7 +570,9 @@ async function toggleOnscreenKeyboard() {
         const res = await fetch('/api/system/toggle_keyboard', { method: 'POST' });
         const data = await res.json();
         if (!data.success) showToast(`Keyboard toggle failed: ${data.error}`, 'danger');
-    } catch (err) {}
+    } catch (err) {
+        showToast(`Keyboard toggle failed: ${err.message}.`, 'danger');
+    }
 }
 
 function toggleFormatControls() {
@@ -2076,7 +2105,7 @@ async function openBatchHashCheckModal() {
     const lists = await fetchHashLists();
     container.innerHTML = '';
     if (lists.length === 0) {
-        container.innerHTML = '<span class="text-subtle small">No saved hash sets yet - create one in Settings &gt; Case &amp; Reporting &gt; Hash Sets.</span>';
+        container.innerHTML = stationListEmptyHtml(lists, '<span class="text-subtle small">No saved hash sets yet - create one in Settings &gt; Case &amp; Reporting &gt; Hash Sets.</span>');
     } else {
         lists.forEach(l => {
             const row = document.createElement('div');
@@ -3850,7 +3879,7 @@ async function applyTagToCurrentItem(tagId) {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -3872,7 +3901,7 @@ async function removeTagFromCurrentItem(tagId) {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -3908,7 +3937,7 @@ async function createAndApplyNewTag() {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -4068,7 +4097,7 @@ async function saveManageTagModal() {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -4088,7 +4117,7 @@ async function deleteManageTag(tagId, name) {
             showToast(`Delete failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Delete failed: request error.', 'danger');
+        showToast(`Delete failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -4113,7 +4142,7 @@ function renderKeywordListsList(lists) {
     if (!listEl) return;
     listEl.innerHTML = '';
     if (lists.length === 0) {
-        listEl.innerHTML = '<div class="text-subtle small p-2">No keyword lists yet - create one below.</div>';
+        listEl.innerHTML = stationListEmptyHtml(lists, '<div class="text-subtle small p-2">No keyword lists yet - create one below.</div>');
         return;
     }
     const table = document.createElement('table');
@@ -4359,7 +4388,7 @@ async function saveKeywordListModal() {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -4375,7 +4404,7 @@ async function deleteKeywordList(listId, name) {
             showToast(`Delete failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Delete failed: request error.', 'danger');
+        showToast(`Delete failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -4393,14 +4422,27 @@ let hashListModalMode = 'create'; // 'create' | 'edit'
 let hashListModalId = null;
 let hashListsCache = null;
 
+// A list that could not be read is empty AND says why. It is never cached: one failed
+// request used to read as "no saved keyword lists" until the page was reloaded, so scans
+// ran without them and nothing said so (2026-12-29).
+function failedStationList(why) {
+    return Object.assign([], { loadError: why || 'unknown error' });
+}
+// Markup for an empty list: the reason when it failed to load, else `emptyHtml`.
+function stationListEmptyHtml(lists, emptyHtml) {
+    if (!lists.loadError) return emptyHtml;
+    return `<div class="text-warning small p-2">Could not be loaded: ${escapeHtmlForPopup(lists.loadError)}. Saved entries are not lost.</div>`;
+}
+
 async function fetchHashLists(forceRefresh) {
     if (hashListsCache && !forceRefresh) return hashListsCache;
     try {
         const res = await fetch('/api/settings/hash_lists');
         const data = await res.json();
-        hashListsCache = (data.success && data.lists) || [];
+        if (!data.success) return failedStationList(data.error);
+        hashListsCache = data.lists || [];
     } catch (err) {
-        hashListsCache = [];
+        return failedStationList(err.message);
     }
     return hashListsCache;
 }
@@ -4419,7 +4461,7 @@ function renderHashListsList(lists) {
     if (!listEl) return;
     listEl.innerHTML = '';
     if (lists.length === 0) {
-        listEl.innerHTML = '<div class="text-subtle small p-2">No hash sets yet - create one below.</div>';
+        listEl.innerHTML = stationListEmptyHtml(lists, '<div class="text-subtle small p-2">No hash sets yet - create one below.</div>');
         return;
     }
     const table = document.createElement('table');
@@ -4552,7 +4594,7 @@ async function saveHashListModal() {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -4568,7 +4610,7 @@ async function deleteHashList(listId, name) {
             showToast(`Delete failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Delete failed: request error.', 'danger');
+        showToast(`Delete failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -4597,6 +4639,7 @@ async function saveMalwarebazaarKey() {
     const input = document.getElementById('malwarebazaarAuthKey');
     const statusEl = document.getElementById('malwarebazaarKeyStatus');
     const authKey = input.value.trim();
+    const statusBefore = statusEl.textContent;
     statusEl.textContent = 'Saving...';
     try {
         const res = await fetch('/api/settings/malwarebazaar_key', {
@@ -4609,10 +4652,12 @@ async function saveMalwarebazaarKey() {
             showToast(data.configured ? 'MalwareBazaar Auth-Key saved.' : 'MalwareBazaar Auth-Key cleared.', 'success');
             loadMalwarebazaarKeyStatus();
         } else {
+            statusEl.textContent = statusBefore;
             showToast(`Failed to save Auth-Key: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Failed to save Auth-Key: request error.', 'danger');
+        statusEl.textContent = statusBefore;
+        showToast(`Failed to save Auth-Key: ${err.message}.`, 'danger');
     }
 }
 
@@ -4628,7 +4673,7 @@ async function refreshMalwarebazaarList() {
             showToast(`MalwareBazaar refresh failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('MalwareBazaar refresh failed: request error.', 'danger');
+        showToast(`MalwareBazaar refresh failed: ${err.message}.`, 'danger');
     } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = '<i class="bi bi-cloud-download me-1"></i>Import/Refresh MalwareBazaar Recent'; }
         loadHashListsSection();
@@ -4645,24 +4690,32 @@ let urlListModalMode = 'create'; // 'create' | 'edit'
 let urlListModalId = null;
 
 // Station additions to the privacy-tool app list (2026-11-21).
+let privacyToolAppsLoaded = false; // Save replaces the whole list, so it must have been read first
 async function loadPrivacyToolAppsSection() {
     const textEl = document.getElementById("privacyToolAppsText");
     if (!textEl) return;
     try {
         const res = await fetch('/api/settings/privacy_tool_apps');
         const data = await res.json();
-        if (!data.success) return;
+        if (!data.success) throw new Error(data.error);
+        privacyToolAppsLoaded = true;
         textEl.value = (data.apps || []).map(a => `${a.id} | ${a.label} | ${a.category}`).join('\n');
         const countEl = document.getElementById("privacyToolBuiltinCount");
         if (countEl) countEl.textContent = `The built-in list (${(data.builtin || []).length} apps)`;
         const status = document.getElementById("privacyToolAppsStatus");
         if (status) status.textContent = `${(data.apps || []).length} added on this station`;
-    } catch (err) { /* section stays as rendered */ }
+    } catch (err) {
+        const status = document.getElementById("privacyToolAppsStatus");
+        if (status && !privacyToolAppsLoaded) status.textContent = `Could not be loaded: ${err.message}`;
+    }
 }
 
 async function savePrivacyToolApps() {
     const textEl = document.getElementById("privacyToolAppsText");
     const status = document.getElementById("privacyToolAppsStatus");
+    if (!privacyToolAppsLoaded) {
+        return showToast('Not saved: the current list was never loaded, and saving now would replace it. Open this page again first.', 'warning');
+    }
     try {
         const res = await fetch('/api/settings/privacy_tool_apps', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -4685,7 +4738,7 @@ async function loadUrlListsSection() {
     try {
         const res = await fetch('/api/settings/url_lists');
         const data = await res.json();
-        renderUrlListsList((data.success && data.lists) || []);
+        renderUrlListsList(data.success ? data.lists || [] : failedStationList(data.error));
     } catch (err) {
         listEl.innerHTML = '<div class="text-danger small p-2">Failed to load URL lists.</div>';
     }
@@ -4696,7 +4749,7 @@ function renderUrlListsList(lists) {
     if (!listEl) return;
     listEl.innerHTML = '';
     if (lists.length === 0) {
-        listEl.innerHTML = '<div class="text-subtle small p-2">No URL lists yet - create one, or import URLhaus\'s recent feed, below.</div>';
+        listEl.innerHTML = stationListEmptyHtml(lists, '<div class="text-subtle small p-2">No URL lists yet - create one, or import URLhaus\'s recent feed, below.</div>');
         return;
     }
     const table = document.createElement('table');
@@ -4810,7 +4863,7 @@ async function saveUrlListModal() {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -4825,7 +4878,7 @@ async function deleteUrlList(listId, name) {
             showToast(`Delete failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Delete failed: request error.', 'danger');
+        showToast(`Delete failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -4841,7 +4894,7 @@ async function refreshUrlhausList() {
             showToast(`URLhaus refresh failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('URLhaus refresh failed: request error.', 'danger');
+        showToast(`URLhaus refresh failed: ${err.message}.`, 'danger');
     } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = '<i class="bi bi-cloud-download me-1"></i>Import/Refresh URLhaus Recent'; }
         loadUrlListsSection();
@@ -4862,9 +4915,10 @@ async function fetchYaraRulesets(forceRefresh) {
     try {
         const res = await fetch('/api/settings/yara_rules');
         const data = await res.json();
-        yaraRulesetsCache = (data.success && data.rulesets) || [];
+        if (!data.success) return failedStationList(data.error);
+        yaraRulesetsCache = data.rulesets || [];
     } catch (err) {
-        yaraRulesetsCache = [];
+        return failedStationList(err.message);
     }
     return yaraRulesetsCache;
 }
@@ -4882,7 +4936,7 @@ function renderYaraRulesetsList(rulesets) {
     if (!listEl) return;
     listEl.innerHTML = '';
     if (rulesets.length === 0) {
-        listEl.innerHTML = '<div class="text-subtle small p-2">No YARA rulesets yet - create one below.</div>';
+        listEl.innerHTML = stationListEmptyHtml(rulesets, '<div class="text-subtle small p-2">No YARA rulesets yet - create one below.</div>');
         return;
     }
     const table = document.createElement('table');
@@ -4969,7 +5023,7 @@ async function saveYaraRulesetModal() {
             statusEl.textContent = `Failed: ${data.error}`;
         }
     } catch (err) {
-        statusEl.textContent = 'Failed: request error.';
+        statusEl.textContent = `Failed: ${err.message}.`;
     }
 }
 
@@ -4985,7 +5039,7 @@ async function deleteYaraRuleset(rulesetId, name) {
             showToast(`Delete failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Delete failed: request error.', 'danger');
+        showToast(`Delete failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -5062,7 +5116,7 @@ async function runCrossCaseSearch() {
         appendUnsearchedNote();
     } catch (err) {
         resultsEl.textContent = '';
-        resultsEl.appendChild(document.createTextNode('Search failed: request error.'));
+        resultsEl.appendChild(document.createTextNode(`Search failed: ${err.message}.`));
     }
 }
 
@@ -5087,7 +5141,7 @@ async function openHashListCheckModal(isImage) {
     const lists = await fetchHashLists();
     container.innerHTML = '';
     if (lists.length === 0) {
-        container.innerHTML = '<span class="text-subtle small">No saved hash sets yet - create one in Settings &gt; Case &amp; Reporting &gt; Hash Sets.</span>';
+        container.innerHTML = stationListEmptyHtml(lists, '<span class="text-subtle small">No saved hash sets yet - create one in Settings &gt; Case &amp; Reporting &gt; Hash Sets.</span>');
     } else {
         lists.forEach(l => {
             const row = document.createElement('div');
@@ -5190,7 +5244,7 @@ async function openYaraScanModal(isImage) {
     const rulesets = await fetchYaraRulesets();
     container.innerHTML = '';
     if (rulesets.length === 0) {
-        container.innerHTML = '<span class="text-subtle small">No saved YARA rulesets yet - create one in Settings &gt; Case &amp; Reporting &gt; YARA Rulesets.</span>';
+        container.innerHTML = stationListEmptyHtml(rulesets, '<span class="text-subtle small">No saved YARA rulesets yet - create one in Settings &gt; Case &amp; Reporting &gt; YARA Rulesets.</span>');
     } else {
         rulesets.forEach(rs => {
             const row = document.createElement('div');
@@ -7101,7 +7155,7 @@ async function performCopyTo(sourcePath, destDir) {
             showToast(`Copy failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Copy failed: request error.', 'danger');
+        showToast(`Copy failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -7164,7 +7218,7 @@ async function deleteSelectedFile() {
             showToast(`Delete failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Delete failed: request error.', 'danger');
+        showToast(`Delete failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -7783,7 +7837,7 @@ async function runSelectedVideoContactSheet() {
         if (!data.success) { showToast(`Contact sheet generation failed: ${data.error}`, 'danger'); return; }
         showToast(`Contact sheet generated (${data.frame_count} frames): ${data.output_path}`, 'success');
     } catch (err) {
-        showToast('Contact sheet generation failed: request error.', 'danger');
+        showToast(`Contact sheet generation failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -7806,7 +7860,7 @@ async function runImageVideoContactSheet() {
         if (!data.success) { showToast(`Contact sheet generation failed: ${data.error}`, 'danger'); return; }
         showToast(`Contact sheet generated (${data.frame_count} frames): ${data.output_path}`, 'success');
     } catch (err) {
-        showToast('Contact sheet generation failed: request error.', 'danger');
+        showToast(`Contact sheet generation failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8358,7 +8412,7 @@ async function runTakeoutImport() {
             showToast(`Takeout import failed to start: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Takeout import failed: request error.', 'danger');
+        showToast(`Takeout import failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8380,7 +8434,7 @@ async function runAppleExportImport() {
             showToast(`Apple export import failed to start: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Apple export import failed: request error.', 'danger');
+        showToast(`Apple export import failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8503,7 +8557,7 @@ async function runSelectedBrowserArtifactsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Browser artifact scan failed: request error.', 'danger');
+        showToast(`Browser artifact scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8540,7 +8594,7 @@ async function runSelectedRegistryParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Registry hive scan failed: request error.', 'danger');
+        showToast(`Registry hive scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8565,7 +8619,7 @@ async function runSelectedWhatsappParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('WhatsApp database scan failed: request error.', 'danger');
+        showToast(`WhatsApp database scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8591,7 +8645,7 @@ async function runImageRegistryParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Registry hive scan failed: request error.', 'danger');
+        showToast(`Registry hive scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8617,7 +8671,7 @@ async function runSelectedEvtxParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Event log scan failed: request error.', 'danger');
+        showToast(`Event log scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8643,7 +8697,7 @@ async function runImageEvtxParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Event log scan failed: request error.', 'danger');
+        showToast(`Event log scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8669,7 +8723,7 @@ async function runSelectedPrefetchParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Prefetch scan failed: request error.', 'danger');
+        showToast(`Prefetch scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8695,7 +8749,7 @@ async function runImagePrefetchParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Prefetch scan failed: request error.', 'danger');
+        showToast(`Prefetch scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8718,7 +8772,7 @@ async function runArtifactScan({ url, body, label, noun, noneFound }) {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast(`${label} scan failed: request error.`, 'danger');
+        showToast(`${label} scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8762,7 +8816,7 @@ async function runSelectedJumplistsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Jump List scan failed: request error.', 'danger');
+        showToast(`Jump List scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8788,7 +8842,7 @@ async function runImageJumplistsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Jump List scan failed: request error.', 'danger');
+        showToast(`Jump List scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8821,7 +8875,7 @@ async function runSelectedThumbcacheParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Thumbcache scan failed: request error.', 'danger');
+        showToast(`Thumbcache scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8851,7 +8905,7 @@ async function runImageThumbcacheParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Thumbcache scan failed: request error.', 'danger');
+        showToast(`Thumbcache scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8877,7 +8931,7 @@ async function runSelectedStickyNotesParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Sticky Notes scan failed: request error.', 'danger');
+        showToast(`Sticky Notes scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8903,7 +8957,7 @@ async function runImageStickyNotesParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Sticky Notes scan failed: request error.', 'danger');
+        showToast(`Sticky Notes scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8929,7 +8983,7 @@ async function runSelectedWindowsActivityParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Notifications/Timeline scan failed: request error.', 'danger');
+        showToast(`Notifications/Timeline scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8955,7 +9009,7 @@ async function runImageWindowsActivityParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Notifications/Timeline scan failed: request error.', 'danger');
+        showToast(`Notifications/Timeline scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -8981,7 +9035,7 @@ async function runSelectedSrumParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('SRUM scan failed: request error.', 'danger');
+        showToast(`SRUM scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9007,7 +9061,7 @@ async function runImageSrumParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('SRUM scan failed: request error.', 'danger');
+        showToast(`SRUM scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9033,7 +9087,7 @@ async function runSelectedWinsearchParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Windows Search Index scan failed: request error.', 'danger');
+        showToast(`Windows Search Index scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9059,7 +9113,7 @@ async function runImageWinsearchParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Windows Search Index scan failed: request error.', 'danger');
+        showToast(`Windows Search Index scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9085,7 +9139,7 @@ async function runSelectedWebcacheParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('WebCache scan failed: request error.', 'danger');
+        showToast(`WebCache scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9111,7 +9165,7 @@ async function runImageWebcacheParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('WebCache scan failed: request error.', 'danger');
+        showToast(`WebCache scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9137,7 +9191,7 @@ async function runSelectedBitsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('BITS queue scan failed: request error.', 'danger');
+        showToast(`BITS queue scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9163,7 +9217,7 @@ async function runImageBitsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('BITS queue scan failed: request error.', 'danger');
+        showToast(`BITS queue scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9189,7 +9243,7 @@ async function runSelectedRdpBitmapCacheParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('RDP Bitmap Cache scan failed: request error.', 'danger');
+        showToast(`RDP Bitmap Cache scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9215,7 +9269,7 @@ async function runImageRdpBitmapCacheParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('RDP Bitmap Cache scan failed: request error.', 'danger');
+        showToast(`RDP Bitmap Cache scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9241,7 +9295,7 @@ async function runSelectedPowerShellHistoryParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('PowerShell history scan failed: request error.', 'danger');
+        showToast(`PowerShell history scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9267,7 +9321,7 @@ async function runImagePowerShellHistoryParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('PowerShell history scan failed: request error.', 'danger');
+        showToast(`PowerShell history scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9293,7 +9347,7 @@ async function runSelectedFirewallLogParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Firewall log scan failed: request error.', 'danger');
+        showToast(`Firewall log scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9319,7 +9373,7 @@ async function runImageFirewallLogParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Firewall log scan failed: request error.', 'danger');
+        showToast(`Firewall log scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9382,7 +9436,7 @@ async function _showFuzzyHashResult(title, icon, endpoint, body) {
                 const verdict = cmp.similar ? 'SIMILAR' : 'not similar';
                 showToast(`Distance: ${cmp.distance} - ${verdict} (lower distance = more similar; threshold ~100).`, cmp.similar ? 'warning' : 'info');
             } catch (err) {
-                showToast('Comparison failed: request error.', 'danger');
+                showToast(`Comparison failed: ${err.message}.`, 'danger');
             }
         };
         if (container) container.appendChild(document.createElement('br'));
@@ -9429,7 +9483,7 @@ async function runSelectedEmailParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Email scan failed: request error.', 'danger');
+        showToast(`Email scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9455,7 +9509,7 @@ async function runImageEmailParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Email scan failed: request error.', 'danger');
+        showToast(`Email scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9481,7 +9535,7 @@ async function runSelectedRecycleBinParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Recycle Bin scan failed: request error.', 'danger');
+        showToast(`Recycle Bin scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9507,7 +9561,7 @@ async function runImageRecycleBinParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Recycle Bin scan failed: request error.', 'danger');
+        showToast(`Recycle Bin scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9551,7 +9605,7 @@ async function runImageAndroidArtifactsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Android artifact scan failed: request error.', 'danger');
+        showToast(`Android artifact scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9577,7 +9631,7 @@ async function runSelectedCryptoWalletParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Crypto wallet scan failed: request error.', 'danger');
+        showToast(`Crypto wallet scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9603,7 +9657,7 @@ async function runImageCryptoWalletParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Crypto wallet scan failed: request error.', 'danger');
+        showToast(`Crypto wallet scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9643,7 +9697,7 @@ async function runSelectedMobileArtifactsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Mobile artifact scan failed: request error.', 'danger');
+        showToast(`Mobile artifact scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9676,7 +9730,7 @@ async function runImageMobileArtifactsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Mobile artifact scan failed: request error.', 'danger');
+        showToast(`Mobile artifact scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9694,7 +9748,7 @@ async function runSelectedLnkParse() {
         showToast(data.indexed ? `${msg}. See File Views > Parsed Artifacts.` : `${msg}. Select an active case to save this into File Views.`, data.indexed ? 'success' : 'info');
         if (data.indexed) initFileViewsTree(true);
     } catch (err) {
-        showToast('LNK parse failed: request error.', 'danger');
+        showToast(`LNK parse failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -9717,7 +9771,7 @@ async function runImageLnkParse() {
         showToast(data.indexed ? `${msg}. See File Views > Parsed Artifacts.` : `${msg}. Select an active case to save this into File Views.`, data.indexed ? 'success' : 'info');
         if (data.indexed) initFileViewsTree(true);
     } catch (err) {
-        showToast('LNK parse failed: request error.', 'danger');
+        showToast(`LNK parse failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -11278,6 +11332,9 @@ async function runImageHashManifest() {
     // out, not opt-in, same reasoning the single-file Check Against Hash
     // Lists action uses.
     const allLists = await fetchHashLists();
+    if (allLists.loadError) {
+        return showToast(`Hash Manifest not started: the saved hash sets it checks against could not be loaded (${allLists.loadError}).`, 'danger');
+    }
     const hashListIds = allLists.filter(l => l.algorithm === 'sha256').map(l => l.id);
     await startImageToolJob('Hash Manifest', '/api/image/hash_manifest',
         { image_path: explorerImagePath, destination_dir: destinationDir, algorithm: 'sha256', hash_list_ids: hashListIds });
@@ -11310,6 +11367,9 @@ async function runImageYaraSweep() {
     // station (the same "opt-out, not opt-in" reasoning as hash lists).
     if (!explorerImagePath) return;
     const rulesets = await fetchYaraRulesets();
+    if (rulesets.loadError) {
+        return showToast(`YARA sweep not started: the saved rulesets could not be loaded (${rulesets.loadError}).`, 'danger');
+    }
     if (rulesets.length === 0) {
         showToast('No saved YARA rulesets yet - create one in Settings > Case & Reporting > YARA Rulesets.', 'warning');
         return;
@@ -11347,7 +11407,7 @@ async function runImageBrowserArtifactsParse() {
             initFileViewsTree(true);
         }
     } catch (err) {
-        showToast('Browser artifact scan failed: request error.', 'danger');
+        showToast(`Browser artifact scan failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -11597,8 +11657,10 @@ async function renderReportFilesGallery() {
             if (data.success) {
                 discovered = data.files || [];
                 truncated = !!data.truncated;
-            }
-        } catch (err) {}
+            } else showToast(`Files in the case folder could not be listed: ${data.error}`, 'warning');
+        } catch (err) {
+            showToast(`Files in the case folder could not be listed: ${err.message}.`, 'warning');
+        }
     }
     if (myToken !== reportFilesGalleryRenderToken) return;
 
@@ -13380,13 +13442,18 @@ function _resetPatternOfLifeCaches() {
     patternOfLifeActivityContactLabel = {};
 }
 
+let patternOfLifeLoadToken = 0;
 function loadPatternOfLife() {
     _resetPatternOfLifeCaches();
     const highlightsEl = document.getElementById('patternOfLifeHighlights');
     if (highlightsEl) highlightsEl.innerHTML = '<span class="text-subtle small italic">Loading...</span>';
-    loadContactCorrelation();
-    loadPatternOfLifeActivityChart();
-    loadPatternOfLifeGeoActivity();
+    const loadToken = ++patternOfLifeLoadToken;
+    Promise.allSettled([loadContactCorrelation(), loadPatternOfLifeActivityChart(), loadPatternOfLifeGeoActivity()]).then(() => {
+        // Each loader fills the summary when it succeeds; if none did it stayed on "Loading...".
+        if (loadToken === patternOfLifeLoadToken && highlightsEl && highlightsEl.textContent === 'Loading...') {
+            highlightsEl.innerHTML = '<span class="text-warning small">No summary: the data for the sections below could not be loaded.</span>';
+        }
+    });
     loadPatternOfLifeAppsAccounts();
     loadPatternOfLifePrivacyTools();
 }
@@ -15257,7 +15324,7 @@ function renderReportingStatsPicker(enabledKeys) {
     const container = document.getElementById('reportingStatsPickerContainer');
     if (!container) return;
     if (!reportingStatsRegistryCache.length) {
-        container.innerHTML = '<span class="text-subtle small">No stats available.</span>';
+        container.innerHTML = '<span class="text-subtle small">No stats to choose from.</span>';
         return;
     }
     container.innerHTML = '';
@@ -16002,6 +16069,10 @@ function gatherCustomFieldValues() {
 // Save) must never leak an incomplete/empty-key entry into Reporting's
 // Case Information rendering if a case happens to get loaded mid-edit.
 let caseReportingFieldsEditing = [];
+// Save posts the whole form. Until the station's own settings have filled it, the
+// form holds blank defaults, and saving them wiped the custom fields, header text
+// and default template already stored (2026-12-29).
+let caseReportingFormLoaded = false;
 
 async function loadCaseReportingSettings() {
     // Unsaved edits stay on screen (2026-10-09). The Settings tab button calls this every time it is
@@ -16015,11 +16086,20 @@ async function loadCaseReportingSettings() {
     // whatever its first option is.
     await fetchCustomReportTemplates();
     await fetchReportingStatsRegistry();
+    const statusEl = document.getElementById("caseReportingStatus");
+    const loadFailed = (why) => {
+        if (caseReportingFormLoaded) return; // still showing what an earlier load read
+        renderReportingStatsPicker([]);
+        if (statusEl) {
+            statusEl.className = 'small mt-2 text-warning';
+            statusEl.innerText = `These settings could not be loaded (${why}), so Save is off. Open this page again to retry.`;
+        }
+    };
 
     try {
         const res = await fetch('/api/settings/case_reporting');
         const data = await res.json();
-        if (!data.success) return;
+        if (!data.success) return loadFailed(data.error);
 
         const sections = data.report_defaults?.sections || {};
         const jobFields = data.report_defaults?.job_fields || {};
@@ -16097,7 +16177,17 @@ async function loadCaseReportingSettings() {
         const enabledStats = (data.reporting_stats && data.reporting_stats.enabled && data.reporting_stats.enabled.length)
             ? data.reporting_stats.enabled : ['total_cases'];
         renderReportingStatsPicker(enabledStats);
-    } catch (err) { /* non-fatal - card just shows its default markup state */ }
+        // Both lists have to be here too: without them the saved template or the
+        // chosen header stats cannot be shown, and Save would drop them.
+        if (!reportingStatsRegistryCache.length || !reportSectionBlocksCache.length) {
+            caseReportingFormLoaded = false;
+            return loadFailed('the template or header stat list is missing');
+        }
+        if (!caseReportingFormLoaded && statusEl) statusEl.innerText = '';
+        caseReportingFormLoaded = true;
+    } catch (err) {
+        loadFailed(err.message);
+    }
 }
 
 // Per-fixed-template hint text for the Settings > Case & Reporting default
@@ -16232,6 +16322,9 @@ function addCustomFieldDefRow() {
 
 async function saveCaseReportingSettings() {
     const statusEl = document.getElementById("caseReportingStatus");
+    if (!caseReportingFormLoaded) {
+        return showToast('Not saved: the current settings were never loaded, and saving now would replace them with blanks. Open this page again first.', 'warning');
+    }
 
     const template = document.getElementById("defReportTemplate")?.value || 'standard';
     const sections = {
@@ -16297,7 +16390,7 @@ async function saveCaseReportingSettings() {
             loadCaseReportingSettings();
         }
     } catch (err) {
-        if (statusEl) { statusEl.className = 'small mt-2 text-danger'; statusEl.innerText = 'Request failed.'; }
+        if (statusEl) { statusEl.className = 'small mt-2 text-danger'; statusEl.innerText = `Not saved: ${err.message}.`; }
     }
 }
 
@@ -16319,7 +16412,7 @@ async function uploadReportLogo() {
             statusEl.innerText = data.success ? `Logo uploaded: ${file.name}` : data.error;
         }
     } catch (err) {
-        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = 'Request failed.'; }
+        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = `Request failed: ${err.message}.`; }
     }
 }
 
@@ -16333,7 +16426,7 @@ async function clearReportLogo() {
             statusEl.innerText = data.success ? 'No logo set.' : data.error;
         }
     } catch (err) {
-        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = 'Request failed.'; }
+        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = `Request failed: ${err.message}.`; }
     }
 }
 
@@ -19295,11 +19388,27 @@ function stopCocAutoRefresh() {
     }
 }
 
-function exportAuditLogCsv() {
-    // A plain navigation (not fetch) so the browser's own download handling
-    // takes over - the response's Content-Disposition: attachment header
-    // means this never actually navigates away from the app.
-    window.location.href = '/api/coc/export_csv';
+async function exportAuditLogCsv() {
+    // Fetched, not navigated to (2026-12-29): a navigation leaves the app when the
+    // station answers with an error, and the kiosk has no Back button.
+    try {
+        const res = await fetch('/api/coc/export_csv');
+        if (!res.ok) {
+            const data = await res.json();
+            throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        const name = /filename="?([^";]+)/.exec(res.headers.get('Content-Disposition') || '');
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = name ? name[1] : 'chain_of_custody.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+        showToast(`Could not export the audit log: ${err.message}`, 'danger');
+    }
 }
 
 // Case-scoped view of the same log, for Reporting's Audit Trail tab -
@@ -19369,10 +19478,11 @@ function jumpToReportingTab(tabId) {
     if (tabBtn) tabBtn.click();
 }
 
-function appendCaseSearchGroup(container, title, jumpToTabId, items) {
+function appendCaseSearchGroup(container, title, jumpToTabId, items, total) {
     const groupHeader = document.createElement('div');
     groupHeader.className = 'text-info fw-bold small text-uppercase mt-2 mb-1';
-    groupHeader.textContent = `${title} (${items.length})`;
+    groupHeader.textContent = total > items.length
+        ? `${title} (${total.toLocaleString()} matches, first ${items.length} shown)` : `${title} (${items.length})`;
     container.appendChild(groupHeader);
 
     items.forEach(item => {
@@ -19380,7 +19490,10 @@ function appendCaseSearchGroup(container, title, jumpToTabId, items) {
         row.className = 'mb-1 pb-1 border-bottom border-secondary';
         row.style.cursor = 'pointer';
         row.title = `Jump to ${title}`;
+        row.tabIndex = 0;
+        row.setAttribute('role', 'button');
         row.onclick = () => jumpToReportingTab(jumpToTabId);
+        row.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } };
 
         const labelEl = document.createElement('div');
         labelEl.className = 'text-warning';
@@ -19433,6 +19546,7 @@ async function runCaseSearch() {
     container.innerHTML = '';
     container.style.display = '';
     let totalMatches = 0;
+    let evidenceError = '';
 
     // Report Narrative - searches the live form fields (so it also finds
     // unsaved edits), the same ids loadCaseForEditing() already populates,
@@ -19534,13 +19648,16 @@ async function runCaseSearch() {
             const data = await res.json();
             if (myToken !== caseSearchRenderToken) return; // a newer search has since started - discard this stale response
 
+            if (!data.success) throw new Error(data.error);
+
+            const totals = data.totals || {};
             const artifactMatches = data.parsed_artifacts || [];
             if (artifactMatches.length > 0) {
                 totalMatches += artifactMatches.length;
                 appendCaseSearchGroup(container, 'Parsed Artifacts', 'explorer-tab', artifactMatches.map(m => ({
                     label: `${m.label} · ${m.timestamp ? new Date(m.timestamp * 1000).toLocaleString() : '--'}`,
                     snippet: caseSearchSnippet(`${m.title || ''} ${m.url || ''} ${m.value || ''}`.trim(), query),
-                })));
+                })), totals.parsed_artifacts);
             }
 
             const tagMatches = data.tags || [];
@@ -19549,7 +19666,7 @@ async function runCaseSearch() {
                 appendCaseSearchGroup(container, 'Tagged Items', 'explorer-tab', tagMatches.map(m => ({
                     label: `${m.name} · tagged "${m.tag_name}"`,
                     snippet: m.comment ? caseSearchSnippet(m.comment, query) : null,
-                })));
+                })), totals.tags);
             }
 
             const contactMatches = data.contacts || [];
@@ -19558,19 +19675,23 @@ async function runCaseSearch() {
                 appendCaseSearchGroup(container, 'Contacts', 'repContactsTab', contactMatches.map(c => ({
                     label: `${(c.display_names || []).join(', ') || '(unknown name)'} · ${c.normalized_number || c.normalized_email || ''}`,
                     snippet: null,
-                })));
+                })), totals.contacts);
             }
         } catch (err) {
             if (myToken !== caseSearchRenderToken) return;
-            // A failed unified-search fetch shouldn't hide the 5 client-side
-            // groups that already rendered successfully above - just skip
-            // adding these 3, the same tolerant posture the rest of this
-            // function already has for any one source coming back empty.
+            // The groups above stay, but the gap is said (2026-12-29): a search that
+            // never reached the evidence used to end in "No matches found."
+            evidenceError = err.message;
         }
     }
 
     if (myToken !== caseSearchRenderToken) return;
-    if (totalMatches === 0) {
+    if (evidenceError) {
+        const note = document.createElement('div');
+        note.className = 'text-warning mt-2';
+        note.textContent = `Parsed artifacts, tagged items and contacts were NOT searched: ${evidenceError}.`;
+        container.prepend(note);
+    } else if (totalMatches === 0) {
         container.innerHTML = '<span class="text-subtle">No matches found.</span>';
     }
 }
@@ -19990,6 +20111,7 @@ async function renderExportFilesList() {
 
     let discovered = [];
     let truncated = false;
+    let discoverError = '';
     if (caseFolder) {
         try {
             const res = await fetch(`/api/cases/discover_files?case_folder=${encodeURIComponent(caseFolder)}`);
@@ -19997,14 +20119,23 @@ async function renderExportFilesList() {
             if (data.success) {
                 discovered = data.files || [];
                 truncated = !!data.truncated;
-            }
-        } catch (err) {}
+            } else discoverError = data.error;
+        } catch (err) {
+            discoverError = err.message;
+        }
     }
 
     const explicitSet = new Set(explicitFiles);
     const extraFiles = discovered.filter(f => !explicitSet.has(f.path));
 
     listEl.innerHTML = '';
+    if (discoverError) {
+        const note = document.createElement('div');
+        note.className = 'small text-warning p-2 flex-shrink-0';
+        note.textContent = `Other files in the case folder could not be listed: ${discoverError}`;
+        listEl.appendChild(note);
+        if (!urls.length && !explicitFiles.length) return;
+    }
 
     if (urls.length === 0 && explicitFiles.length === 0 && extraFiles.length === 0) {
         listEl.innerHTML = '<div class="text-subtle small p-2">No attached files, notes, or reference URLs found for this case.</div>';
@@ -20619,7 +20750,7 @@ async function attachSelectedFileToCase() {
             showToast(`Attach to case failed: ${data.error}`, 'danger');
         }
     } catch (err) {
-        showToast('Attach to case failed: request error.', 'danger');
+        showToast(`Attach to case failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -22629,11 +22760,28 @@ function startPoll(fn, intervalMs) {
     }, intervalMs);
 }
 
+// The header polls every couple of seconds, so it is the first thing to notice a
+// station that stopped answering. It used to keep showing the last readings -
+// including a green "Write Blocker: On" nobody was checking any more (2026-12-29).
+let systemInfoFailures = 0;
+function setStationReachable(reachable) {
+    systemInfoFailures = reachable ? 0 : systemInfoFailures + 1;
+    const lost = systemInfoFailures >= 3;
+    const banner = document.getElementById('stationLostBanner');
+    if (banner && banner.hidden === lost) banner.hidden = !lost;
+    if (lost) {
+        isWriteBlockActive = null;
+        renderWriteBlockBadge(getActiveTargetDrive(), null, 'unknown');
+    }
+}
+
 async function fetchSystemInfo() {
     const activeDrive = getActiveTargetDrive();
     try {
         const res = await fetch(`/api/system_info?drive=${encodeURIComponent(activeDrive)}`);
         const data = await res.json();
+        if (!res.ok || typeof data.cpu_percent !== 'number') throw new Error('no reading');
+        setStationReachable(true);
 
         setTelemetryText("cpuVal", `${data.cpu_percent}%`);
         setTelemetryWidth("cpuBar", data.cpu_percent);
@@ -22650,7 +22798,9 @@ async function fetchSystemInfo() {
 
         isWriteBlockActive = data.write_blocker_active;
         renderWriteBlockBadge(activeDrive, data.write_blocker_active, data.write_blocker_state);
-    } catch (err) {}
+    } catch (err) {
+        setStationReachable(false);
+    }
 }
 
 // The badge shows only what the kernel reported for the selected source drive
@@ -23263,7 +23413,7 @@ async function toggleWriteBlockForSelectedDrive() {
         // than most: the examiner has no on-screen indication the flip
         // didn't happen, which matters for a control this app leans on
         // hardest for forensic integrity.
-        showToast('Write blocker toggle failed: request error.', 'danger');
+        showToast(`Write blocker toggle failed: ${err.message}.`, 'danger');
     }
 }
 
@@ -24083,7 +24233,8 @@ async function loadAutoMountShares() {
     try {
         const res = await fetch('/api/network/auto_mounts');
         const data = await res.json();
-        const shares = (data.success && data.shares) || [];
+        if (!data.success) throw new Error(data.error);
+        const shares = data.shares || [];
 
         container.innerHTML = '';
         if (shares.length === 0) {
@@ -24129,7 +24280,9 @@ async function removeAutoMountShare(id) {
         const data = await res.json();
         if (!data.success) showToast(`Failed to remove: ${data.error}`, 'danger');
         loadAutoMountShares();
-    } catch (err) {}
+    } catch (err) {
+        showToast(`Failed to remove: ${err.message}.`, 'danger');
+    }
 }
 
 // --- Network Configuration (station's own IPv4 addressing, DHCP or static) ---
@@ -24526,9 +24679,10 @@ async function fetchKeywordLists(forceRefresh) {
     try {
         const res = await fetch('/api/settings/keyword_lists');
         const data = await res.json();
-        keywordListsCache = (data.success && data.lists) || [];
+        if (!data.success) return failedStationList(data.error);
+        keywordListsCache = data.lists || [];
     } catch (err) {
-        keywordListsCache = [];
+        return failedStationList(err.message);
     }
     return keywordListsCache;
 }
@@ -24539,7 +24693,7 @@ async function loadRecoveryKeywordListsChecklist() {
     const lists = await fetchKeywordLists();
     container.innerHTML = '';
     if (lists.length === 0) {
-        container.innerHTML = '<span class="text-subtle">No saved keyword lists yet - create one in Settings &gt; Case &amp; Reporting.</span>';
+        container.innerHTML = stationListEmptyHtml(lists, '<span class="text-subtle">No saved keyword lists yet - create one in Settings &gt; Case &amp; Reporting.</span>');
         return;
     }
     lists.forEach(l => {
@@ -24605,7 +24759,9 @@ async function promptForKeywordLists(titleText, introText) {
         if (lists.length === 0) {
             const none = document.createElement('span');
             none.className = 'text-subtle small';
-            none.textContent = 'No saved keyword lists yet - create or import one in Settings > Case & Reporting.';
+            none.textContent = lists.loadError
+                ? `Saved keyword lists could not be loaded (${lists.loadError}); this scan would run without them.`
+                : 'No saved keyword lists yet - create or import one in Settings > Case & Reporting.';
             listWrap.appendChild(none);
         }
         lists.forEach((l, i) => {
@@ -25656,7 +25812,7 @@ async function changeAdminPassword() {
         document.getElementById("cfgConfirmPass").value = '';
         changePasswordModalInstance?.hide();
     } catch (err) {
-        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = 'Request failed.'; }
+        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = `Request failed: ${err.message}.`; }
     }
 }
 
@@ -26096,7 +26252,7 @@ async function createUser() {
             loadUserList();
         }
     } catch (err) {
-        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = 'Request failed.'; }
+        if (statusEl) { statusEl.className = 'small text-danger'; statusEl.innerText = `Request failed: ${err.message}.`; }
     }
 }
 
@@ -26262,7 +26418,7 @@ async function saveUserGroup() {
         userGroupModalInstance.hide();
         loadUserGroups();
     } catch (err) {
-        statusEl.className = 'small text-danger'; statusEl.innerText = 'Request failed.';
+        statusEl.className = 'small text-danger'; statusEl.innerText = `Request failed: ${err.message}.`;
     }
 }
 
@@ -26282,7 +26438,7 @@ async function deleteUserGroupFromModal() {
         userGroupModalInstance.hide();
         loadUserGroups();
     } catch (err) {
-        statusEl.className = 'small text-danger'; statusEl.innerText = 'Request failed.';
+        statusEl.className = 'small text-danger'; statusEl.innerText = `Request failed: ${err.message}.`;
     }
 }
 
@@ -26378,7 +26534,7 @@ async function submitUserAction() {
         loadUserList();
     } catch (err) {
         statusEl.className = 'small mt-2 text-danger';
-        statusEl.innerText = 'Request failed.';
+        statusEl.innerText = `Request failed: ${err.message}.`;
     }
 }
 
@@ -26520,7 +26676,7 @@ async function generateTlsCertificate() {
             loadTlsStatus();
         }
     } catch (err) {
-        if (statusEl) { statusEl.className = 'small mb-2 text-danger'; statusEl.innerText = 'Request failed.'; }
+        if (statusEl) { statusEl.className = 'small mb-2 text-danger'; statusEl.innerText = `Request failed: ${err.message}.`; }
     }
 }
 
@@ -26553,7 +26709,7 @@ async function uploadTlsCertificate() {
             loadTlsStatus();
         }
     } catch (err) {
-        if (statusEl) { statusEl.className = 'small mt-2 text-danger'; statusEl.innerText = 'Request failed.'; }
+        if (statusEl) { statusEl.className = 'small mt-2 text-danger'; statusEl.innerText = `Request failed: ${err.message}.`; }
     }
 }
 
@@ -26851,7 +27007,10 @@ async function ejectTargetDrive() {
         const data = await res.json();
         showToast(data.success ? data.message : `Eject Failed: ${data.error}`, data.success ? 'success' : 'danger');
         if (data.success) refreshDrives();
-    } catch (err) {}
+    } catch (err) {
+        // Silence here read as "detached" - the one answer that must not be guessed.
+        showToast(`Detach failed: ${err.message}. Do not unplug ${drive} yet.`, 'danger');
+    }
 }
 
 async function purgeConsoleLogs() {
@@ -26865,7 +27024,7 @@ async function purgeConsoleLogs() {
         const data = await res.json();
         diagResult("Purge Terminal Log Buffer", data.message || data.error || "[REQUEST FAILED]");
     } catch (err) {
-        diagResult("Purge Terminal Log Buffer", "[REQUEST FAILED]");
+        diagResult("Purge Terminal Log Buffer", `[REQUEST FAILED] ${err.message}`);
     }
 }
 
@@ -26877,7 +27036,7 @@ async function restartForensicService() {
         const data = await res.json();
         diagResult("Restart Service", data.message || data.error);
     } catch (err) {
-        diagResult("Restart Service", "[REQUEST FAILED]");
+        diagResult("Restart Service", `[REQUEST FAILED] ${err.message}`);
     }
 }
 
@@ -26888,7 +27047,7 @@ async function restartKioskDisplay() {
         const data = await res.json();
         diagResult("Reload Touch Kiosk", data.message || data.error);
     } catch (err) {
-        diagResult("Reload Touch Kiosk", "[REQUEST FAILED]");
+        diagResult("Reload Touch Kiosk", `[REQUEST FAILED] ${err.message}`);
     }
 }
 
@@ -26936,7 +27095,7 @@ async function setKioskModeEnabled(checked) {
         }
     } catch (err) {
         _setKioskModeToggleUi(!checked);
-        diagResult(checked ? "Enable Touchscreen Kiosk Mode" : "Disable Touchscreen Kiosk Mode", "[REQUEST FAILED]");
+        diagResult(checked ? "Enable Touchscreen Kiosk Mode" : "Disable Touchscreen Kiosk Mode", `[REQUEST FAILED] ${err.message}`);
     }
 }
 
@@ -26956,7 +27115,7 @@ async function gitUpdateApp() {
             if (data.restarting) waitForServiceThenReload();
         }
     } catch (err) {
-        diagResult("Update App (Git Pull)", "[REQUEST FAILED]");
+        diagResult("Update App (Git Pull)", `[REQUEST FAILED] ${err.message}`);
     }
 }
 
@@ -27090,7 +27249,7 @@ async function updateOperatingSystem() {
         const data = await res.json();
         diagResult("Update OS Packages", data.message || data.error);
     } catch (err) {
-        diagResult("Update OS Packages", "[REQUEST FAILED]");
+        diagResult("Update OS Packages", `[REQUEST FAILED] ${err.message}`);
     }
 }
 
@@ -27107,7 +27266,7 @@ async function triggerSystemPower(action) {
         const data = await res.json();
         diagResult(label, data.message || data.error);
     } catch (err) {
-        diagResult(label, "[REQUEST FAILED]");
+        diagResult(label, `[REQUEST FAILED] ${err.message}`);
     }
 }
 

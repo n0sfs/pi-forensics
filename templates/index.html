@@ -883,6 +883,7 @@
         #jobsContainer > .border-bottom:last-child, #analysisCoverageContainer > .border-bottom:last-child, #previousExportsList > .border-bottom:last-child { border-bottom: 0 !important; margin-bottom: 0 !important; padding-bottom: 0 !important; }
         /* Saved narrative opens at its full length instead of behind a 2-3 line slot. */
         #repNarrativePane textarea { field-sizing: content; min-height: 4.5rem; max-height: 50vh; }
+        #stationLostBanner:not([hidden]) + .toast-container { margin-bottom: 3.75rem; }
     </style>
 </head>
 <body>
@@ -1070,6 +1071,8 @@
 
 {% include 'modals/shared.html' %}
 
+    <!-- Shown by setStationReachable() (main.js) after three failed header polls. -->
+    <div id="stationLostBanner" role="alert" hidden class="position-fixed bottom-0 start-0 end-0 bg-warning text-dark fw-bold small text-center px-3 py-2" style="z-index: 1090;"><i class="bi bi-wifi-off me-1"></i>The station is not answering. Readings on this page are out of date; it reconnects by itself.</div>
     <div class="toast-container position-fixed bottom-0 end-0 p-3" id="toastContainer" style="z-index: 1100;"></div>
 
     <script src="/static/vendor/bootstrap-5.3.0/js/bootstrap.bundle.min.js"></script>

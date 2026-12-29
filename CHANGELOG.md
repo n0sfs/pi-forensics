@@ -229,6 +229,21 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 below add records those scans missed. For iPhone backups and Android databases, re-run Parse Mobile
 Chat/App Artifacts, and re-run Extract Geolocation to give existing photo maps their capture times.
 
+- **A lost connection is now said, and the write blocker badge goes to Unknown.** When the station
+  stopped answering, the header kept its last readings, including a green "Write Blocker: On". A
+  banner now appears after about six seconds and goes away by itself when the station is back.
+- **Case search no longer hides what it missed.** If the parsed evidence could not be searched, it
+  ended in "No matches found"; it now says those records were not searched. More than 50 matches
+  show the real total, `%` and `_` are searched as typed, and accented names match in any case.
+- **Scans no longer run without your saved lists.** One failed request made keyword lists, hash sets
+  and YARA rulesets read as "none saved" until the page was reloaded. The reason is now shown, and
+  a hash manifest or YARA sweep that needs them does not start.
+- **Saving Case & Reporting settings, or the privacy-tool list, cannot blank them.** If the page
+  could not read the current settings, Save replaced them with empty ones. It now refuses.
+- **A failed Safe Detach is reported,** with a warning not to unplug the drive. It was silent.
+- **Error messages say what happened** ("the station did not respond", "the file is too large")
+  in place of "request error" or "Unexpected token '<'", and a failed audit log export no longer
+  leaves the kiosk on an error page.
 - **PDF reports no longer lose text off the right-hand edge.** Long file names, exhibit paths and
   keyword samples ran past the paper and were cut without a mark. Text now wraps by its real width,
   which also lets ordinary paragraphs use the full page. The photo location table prints the path

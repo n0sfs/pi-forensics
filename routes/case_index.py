@@ -573,21 +573,28 @@ def case_index_unified_search():
     if not query:
         return jsonify({"success": True, "parsed_artifacts": [], "tags": [], "contacts": []})
 
-    like = f"%{query}%"
+    # A plain "contains", not SQL LIKE (2026-12-29): in LIKE, a % or _ in the
+    # search text matches anything, and case only folds for ASCII, so "NÚÑEZ"
+    # missed "Núñez". The full counts are returned because only 50 of each are.
+    needle = query.casefold()
+
+    def _contains(*values):
+        return any(needle in str(v).casefold() for v in values if v is not None)
+
     parsed_artifact_matches = []
+    parsed_artifacts_total = 0
     tag_matches = []
+    tags_total = 0
     conn = _case_index_open_readonly(case_folder)
     if conn:
         try:
-            # SQLite's LIKE is case-insensitive by default for ASCII text -
-            # matches this route's own contact-matching branch below, which
-            # explicitly lowercases both sides for the identical reason.
+            conn.create_function("pif_contains", -1, _contains)
             cur = conn.execute(
-                "SELECT source_type, image_path, source_path, artifact_type, title, url, value, timestamp "
-                "FROM parsed_artifacts WHERE title LIKE ? OR url LIKE ? OR value LIKE ? "
-                "ORDER BY timestamp DESC LIMIT 50",
-                (like, like, like))
+                "SELECT source_type, image_path, source_path, artifact_type, title, url, value, timestamp, "
+                "COUNT(*) OVER () FROM parsed_artifacts WHERE pif_contains(title, url, value) "
+                "ORDER BY timestamp DESC LIMIT 50")
             for r in cur:
+                parsed_artifacts_total = r[8]
                 parsed_artifact_matches.append({
                     "source_type": r[0], "image_path": r[1], "source_path": r[2],
                     "artifact_type": r[3], "label": PARSED_ARTIFACT_TYPE_LABELS.get(r[3], r[3]),
@@ -595,12 +602,11 @@ def case_index_unified_search():
                 })
 
             cur = conn.execute(
-                "SELECT ti.path, ti.image_path, ti.name, ti.comment, t.name, t.color "
+                "SELECT ti.path, ti.image_path, ti.name, ti.comment, t.name, t.color, COUNT(*) OVER () "
                 "FROM tagged_items ti JOIN tags t ON ti.tag_id = t.id "
-                "WHERE ti.path LIKE ? OR ti.name LIKE ? OR ti.comment LIKE ? OR t.name LIKE ? "
-                "LIMIT 50",
-                (like, like, like, like))
+                "WHERE pif_contains(ti.path, ti.name, ti.comment, t.name) LIMIT 50")
             for r in cur:
+                tags_total = r[6]
                 tag_matches.append({
                     "path": r[0], "image_path": r[1], "name": r[2], "comment": r[3],
                     "tag_name": r[4], "tag_color": r[5],
@@ -615,19 +621,17 @@ def case_index_unified_search():
     # CONTACT_CORRELATION_MAX_CONTACTS by correlate_contacts() itself), so a
     # second SQL round trip just to filter it would be unnecessary.
     contact_result = correlate_contacts(case_folder)
-    q_lower = query.lower()
     contact_matches = [
         c for c in contact_result.get("contacts", [])
-        if q_lower in " ".join(c.get("display_names") or []).lower()
-        or q_lower in (c.get("normalized_number") or "").lower()
-        or q_lower in (c.get("normalized_email") or "").lower()
-    ][:50]
+        if _contains(" ".join(c.get("display_names") or []), c.get("normalized_number"), c.get("normalized_email"))
+    ]
 
     return jsonify({
         "success": True,
         "parsed_artifacts": parsed_artifact_matches,
         "tags": tag_matches,
-        "contacts": contact_matches,
+        "contacts": contact_matches[:50],
+        "totals": {"parsed_artifacts": parsed_artifacts_total, "tags": tags_total, "contacts": len(contact_matches)},
     })
 
 @case_index_bp.route('/api/case_index/contact_correlation', methods=['POST'])

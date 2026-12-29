@@ -95,8 +95,6 @@ def test_finds_a_real_parsed_artifact_by_url_substring(client, case_folder):
 
 
 def test_finds_a_real_parsed_artifact_by_title_substring_case_insensitive(client, case_folder):
-    """SQLite's LIKE is case-insensitive for ASCII by default - confirmed
-    directly here rather than assumed."""
     case_index_db._record_parsed_artifacts(
         case_folder, _identity(os.path.join(case_folder, "History")),
         [{"artifact_type": "chrome_history", "title": "Confidential Merger Plans",
@@ -114,7 +112,8 @@ def test_a_query_matching_nothing_returns_all_three_empty(client, case_folder):
 
     res = client.post('/api/case_index/unified_search', json={"case_folder": case_folder, "query": "nonexistent-xyz"})
     data = res.get_json()
-    assert data == {"success": True, "parsed_artifacts": [], "tags": [], "contacts": []}
+    assert data == {"success": True, "parsed_artifacts": [], "tags": [], "contacts": [],
+                    "totals": {"parsed_artifacts": 0, "tags": 0, "contacts": 0}}
 
 
 def test_finds_a_real_tagged_item_by_comment_substring(client, case_folder):
@@ -243,3 +242,24 @@ def test_no_case_folder_never_raises_even_with_a_real_query(client):
     data = res.get_json()
     assert data["success"] is True
     assert data["parsed_artifacts"] == []
+
+
+def _sms(case_folder, values):
+    case_index_db._record_parsed_artifacts(
+        case_folder, _identity(os.path.join(case_folder, "mmssms.db")),
+        [{"artifact_type": "android_sms_message", "title": "", "url": "", "value": v,
+          "timestamp": 1700000000.0 + i, "extra": {}} for i, v in enumerate(values)])
+
+
+def test_more_matches_than_are_returned_is_said(client, case_folder):
+    _sms(case_folder, [f"meet at {i}" for i in range(73)])
+    data = client.post('/api/case_index/unified_search', json={"case_folder": case_folder, "query": "meet"}).get_json()
+    assert len(data["parsed_artifacts"]) == 50
+    assert data["totals"]["parsed_artifacts"] == 73
+
+
+@pytest.mark.parametrize("query,hits", [("100%", 1), ("a_b", 1), ("NÚÑEZ", 1), ("%", 1), ("_", 1)])
+def test_wildcard_characters_and_accents_are_searched_literally(client, case_folder, query, hits):
+    _sms(case_folder, ["paid 100% today", "file a_b.txt", "call Núñez", "aXb 1000"])
+    data = client.post('/api/case_index/unified_search', json={"case_folder": case_folder, "query": query}).get_json()
+    assert len(data["parsed_artifacts"]) == hits
