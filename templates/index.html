@@ -878,6 +878,11 @@
             .pol-date-row > input[type="date"] { width: 100% !important; }
             .pol-date-row > :not(label):not(input) { grid-column: 1 / -1; }
         }
+        /* The last entry of a list needs no separator: it drew a stray line above the box's own border. */
+        #caseNotesContainer > .border-bottom:last-child, #custodyLogContainer > .border-bottom:last-child,
+        #jobsContainer > .border-bottom:last-child, #analysisCoverageContainer > .border-bottom:last-child, #previousExportsList > .border-bottom:last-child { border-bottom: 0 !important; margin-bottom: 0 !important; padding-bottom: 0 !important; }
+        /* Saved narrative opens at its full length instead of behind a 2-3 line slot. */
+        #repNarrativePane textarea { field-sizing: content; min-height: 4.5rem; max-height: 50vh; }
     </style>
 </head>
 <body>

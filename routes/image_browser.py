@@ -899,6 +899,7 @@ def execution_worker_image_geolocation_kml(image_path, dest_dir, source_ip=None,
             update_job(log="\n".join(log_history[-100:]))
 
     try:
+        update_job(summary="")  # the previous job's, until this one has its own
         coverage = _SearchCoverage()
         filesystems = coverage.resolve(image_path)
         if not filesystems:
@@ -1004,9 +1005,12 @@ def execution_worker_image_geolocation_kml(image_path, dest_dir, source_ip=None,
             with open(kml_path, 'w', encoding='utf-8') as f:
                 f.write(kml_doc)
             _auto_tag_case_artifact(dest_dir, kml_path)
+            summary = f"{len(points)} of {files_checked} photo(s) checked have GPS. Saved as {kml_path}"
             append_log(f"[+] {len(points)} GPS-tagged point(s) found -> {kml_path}")
         else:
+            summary = f"None of the {files_checked} photo(s) checked has GPS data, so no KML file was written."
             append_log("[*] No GPS-tagged photos found - no KML file was written.")
+        update_job(summary=summary)
         if files_unreadable:
             append_log(f"[!] {files_unreadable} candidate photo(s) could not be read in full from the image and "
                        f"were not checked.")

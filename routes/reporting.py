@@ -37,7 +37,6 @@ import uuid
 import math
 import base64
 import hashlib
-import textwrap
 import subprocess
 import threading
 import shutil
@@ -2033,7 +2032,7 @@ def _draw_pdf_header(c, header, title="Case Information"):
     # _draw_pdf_wrapped_text already splits lines and paginates; it also leaves
     # its own font set, so restore 10pt Helvetica for the fields below.
     y = _draw_pdf_wrapped_text(c, y, str(header['notes'] or 'None'),
-                               x=60, width_chars=105, font="Helvetica", size=10)
+                               x=60, font="Helvetica", size=10)
     y -= 6
     c.setFont("Helvetica", 10)
     for field in header.get('custom_fields', []):
@@ -2062,18 +2061,18 @@ def _draw_pdf_audit_trail(c, y, entries, title="Case Activity Log (Audit Trail)"
     if total > len(entries):
         y = _draw_pdf_wrapped_text(c, y, f"Showing the most recent {len(entries)} of {total} entries for this "
                                          f"case - the full log is in Settings > Security (Station Audit Log).",
-                                   x=50, width_chars=120, font="Helvetica-Oblique", size=8, leading=11)
+                                   x=50, font="Helvetica-Oblique", size=8, leading=11)
     # Wrapped, never cut (2026-10-02): these lines used to stop at 120/130
     # characters with nothing marking the cut - a path or hash in an audit
     # record that looks complete but isn't.
     for entry in entries:
         y = _draw_pdf_wrapped_text(c, y, f"{entry.get('timestamp', '')}  {entry.get('action', '')}",
-                                   x=50, width_chars=120, size=8, leading=11)
+                                   x=50, size=8, leading=11)
         details = entry.get('details') or {}
         if details:
             c.setFillColorRGB(0.4, 0.4, 0.4)
             y = _draw_pdf_wrapped_text(c, y, ', '.join(f'{k}={v}' for k, v in details.items()),
-                                       x=60, width_chars=125, size=8, leading=11)
+                                       x=60, size=8, leading=11)
             c.setFillColorRGB(0, 0, 0)
     return y
 
@@ -2135,7 +2134,7 @@ def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results"):
             line(f"{marker}[{_pdf_cell(item.get('tag', ''), 22)}] {_pdf_cell(name, 46)}"
                  f"   {_pdf_cell(item.get('tagged_by') or '', 14)} {item.get('tagged_at') or ''}")
             if item.get('comment'):
-                line(_pdf_cell(item['comment'], 150), indent=62, grey=True)
+                line(' '.join(str(item['comment']).split()), indent=62, grey=True)
     else:
         line("No items were flagged by the examiner in this case.", grey=True)
 
@@ -2150,7 +2149,9 @@ def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results"):
             if samples:
                 shown = len(hit.get('samples') or [])
                 suffix = f"  ... ({hit.get('count', 0)} total, first {shown} shown)" if hit.get('samples_truncated') else ""
-                line(_pdf_cell(samples, 140) + suffix, indent=62, grey=True)
+                # The count always stays readable; only the samples are cut.
+                room = PDF_RIGHT_MARGIN - 62 - _pdf_text_width(suffix, "Helvetica", 8)
+                line(_pdf_fit(samples, room, "Helvetica", 8) + suffix, indent=62, grey=True)
     else:
         line("No keyword or indicator matches were recorded for this case.", grey=True)
 
@@ -2199,17 +2200,17 @@ def _draw_pdf_custody_log_block(c, y, custody_log, title="Physical Evidence Cust
             y = 750
         y = _draw_pdf_wrapped_text(
             c, y, f"{entry.get('timestamp', '')}  {entry.get('from_custodian', '')} -> {entry.get('to_custodian', '')}",
-            x=50, width_chars=120, font="Helvetica-Bold", size=8, leading=11)
+            x=50, font="Helvetica-Bold", size=8, leading=11)
         y = _draw_pdf_wrapped_text(c, y, f"Reason: {entry.get('reason', '')}   Method: {entry.get('method', '')}",
-                                   x=60, width_chars=125, size=8, leading=11)
+                                   x=60, size=8, leading=11)
         if entry.get('notes'):
             c.setFillColorRGB(0.4, 0.4, 0.4)
-            y = _draw_pdf_wrapped_text(c, y, f"Notes: {entry.get('notes', '')}", x=60, width_chars=125, size=8, leading=11)
+            y = _draw_pdf_wrapped_text(c, y, f"Notes: {entry.get('notes', '')}", x=60, size=8, leading=11)
             c.setFillColorRGB(0, 0, 0)
         logged_by = entry.get('logged_by')
         if logged_by:
             c.setFillColorRGB(0.4, 0.4, 0.4)
-            y = _draw_pdf_wrapped_text(c, y, f"Logged by: {logged_by}", x=60, width_chars=125, size=8, leading=11)
+            y = _draw_pdf_wrapped_text(c, y, f"Logged by: {logged_by}", x=60, size=8, leading=11)
             c.setFillColorRGB(0, 0, 0)
         linked = entry.get('linked_files') or []
         if linked:
@@ -2217,7 +2218,7 @@ def _draw_pdf_custody_log_block(c, y, custody_log, title="Physical Evidence Cust
                 f"Exhibit {exhibit_numbers[p]} - {os.path.basename(p)}" if p in exhibit_numbers
                 else f"{os.path.basename(p)} (tagged, not an exhibit)" for p in linked)
             c.setFillColorRGB(0.4, 0.4, 0.4)
-            c.drawString(60, y, link_line[:130])
+            c.drawString(60, y, link_line)
             c.setFillColorRGB(0, 0, 0)
             y -= 11
         y -= 4
@@ -3862,14 +3863,14 @@ def _embed_file_into_pdf(c, y, file_path, caption=None, exhibit_number=None, cat
     def _draw_meta(y):
         c.setFont("Helvetica-Oblique", 8)
         if caption:
-            y = _draw_pdf_wrapped_text(c, y, caption, x=50, width_chars=100, font="Helvetica-Oblique", size=8, leading=10)
+            y = _draw_pdf_wrapped_text(c, y, caption, x=50, font="Helvetica-Oblique", size=8, leading=10)
         if tags:
             tag_line = "Tags: " + "; ".join(
                 (f"* {t['name']}" if t.get('notable') else t['name']) + (f' - "{t["comment"]}"' if t.get('comment') else "")
                 for t in tags)
-            y = _draw_pdf_wrapped_text(c, y, tag_line, x=50, width_chars=100, font="Helvetica-Oblique", size=8, leading=10)
+            y = _draw_pdf_wrapped_text(c, y, tag_line, x=50, font="Helvetica-Oblique", size=8, leading=10)
         if analysis_summary:
-            y = _draw_pdf_wrapped_text(c, y, f"Analysis: {analysis_summary}", x=50, width_chars=100, font="Helvetica-Oblique", size=8, leading=10)
+            y = _draw_pdf_wrapped_text(c, y, f"Analysis: {analysis_summary}", x=50, font="Helvetica-Oblique", size=8, leading=10)
         c.setFont("Helvetica", 10)
         return y
 
@@ -3877,26 +3878,24 @@ def _embed_file_into_pdf(c, y, file_path, caption=None, exhibit_number=None, cat
         if y < 280:
             c.showPage()
             y = 750
-        c.setFont("Helvetica-Bold", 10)
-        c.drawString(50, y, f"{label_prefix}Image: {name}{category_suffix}"[:110])
-        y -= 14
+        y = _draw_pdf_wrapped_text(c, y, f"{label_prefix}Image: {name}{category_suffix}",
+                                   font="Helvetica-Bold", size=10, leading=13) - 1
         y = _draw_meta(y)
-        y -= 131
+        y -= 134
         try:
             from reportlab.lib.utils import ImageReader
             c.drawImage(ImageReader(file_path), 60, y, width=220, height=140, preserveAspectRatio=True, anchor='sw')
         except Exception as img_err:
             c.setFont("Helvetica", 9)
-            c.drawString(60, y + 130, f"(could not render image: {img_err})"[:100])
+            c.drawString(60, y + 130, f"(could not render image: {img_err})")
         y -= 15
         c.setFont("Helvetica", 10)
     elif ext in ATTACHMENT_TEXT_EXT and size <= ATTACHMENT_MAX_TEXT_EMBED_BYTES:
         if y < 160:
             c.showPage()
             y = 750
-        c.setFont("Helvetica-Bold", 10)
-        c.drawString(50, y, f"{label_prefix}Text File: {name}{category_suffix}"[:110])
-        y -= 14
+        y = _draw_pdf_wrapped_text(c, y, f"{label_prefix}Text File: {name}{category_suffix}",
+                                   font="Helvetica-Bold", size=10, leading=13) - 1
         y = _draw_meta(y)
         c.setFont("Courier", 7.5)
         byte_capped = False
@@ -3914,7 +3913,7 @@ def _embed_file_into_pdf(c, y, file_path, caption=None, exhibit_number=None, cat
         # "Document:" path below was ever honest about not embedding.
         all_lines = text_content.splitlines()
         shown_lines = all_lines[:ATTACHMENT_MAX_TEXT_EMBED_LINES]
-        widest = 130
+        widest = 108  # what 7.5pt Courier fits between the margins
         line_capped = False
         for line in shown_lines:
             if y < 50:
@@ -3942,7 +3941,7 @@ def _embed_file_into_pdf(c, y, file_path, caption=None, exhibit_number=None, cat
             y = _draw_pdf_wrapped_text(
                 c, y, "NOT THE COMPLETE FILE - " + "; ".join(notes)
                       + ". The original is unmodified on disk at the path above.",
-                x=55, width_chars=120, font="Helvetica-Bold", size=7.5)
+                x=55, font="Helvetica-Bold", size=7.5)
             c.setFillColorRGB(0, 0, 0)
         y -= 10
         c.setFont("Helvetica", 10)
@@ -3952,19 +3951,95 @@ def _embed_file_into_pdf(c, y, file_path, caption=None, exhibit_number=None, cat
             y = 750
             c.setFont("Helvetica", 10)
         size_note = f" ({size:,} bytes)" if size else ""
-        c.drawString(60, y, f"* {label_prefix}Document: {name}{category_suffix}{size_note} - {file_path}"[:140])
-        y -= 15
-        y = _draw_meta(y)
+        # Laid out like the image and text exhibits above; it was one indented
+        # line cut at 140 characters, which hid most of a long path.
+        y = _draw_pdf_wrapped_text(c, y, f"{label_prefix}Document: {name}{category_suffix}{size_note}",
+                                   font="Helvetica-Bold", size=10, leading=13) - 1
+        y = _draw_pdf_wrapped_text(c, y, f"Not embedded. Stored at: {file_path}", size=8, leading=10)
+        y = _draw_meta(y) - 8
     return y
 
-def _draw_pdf_wrapped_text(c, y, text, x=50, width_chars=95, font="Helvetica", size=9, leading=12):
-    """Word-wraps and paginates a block of examiner-entered narrative text -
-    shared by the narrative sections and the Case Notes journal, since both
-    can run to multiple paragraphs (unlike the header's single-line fields,
-    which stay truncated)."""
+# Right-hand text margin of every PDF page (US Letter is 612pt wide; the rules
+# and the footer end at 550).
+PDF_RIGHT_MARGIN = 550
+
+
+def _pdf_text_width(text, font, size):
+    """Width `text` will really take on the page, including the switch to the
+    Unicode font and the [U+XXXX] markers the canvas applies when drawing."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    text, font = _pdf_drawable_text(text, font)
+    return stringWidth(text, font, size)
+
+
+def _pdf_break_long(token, max_width, font, size):
+    """Splits one unbroken run (a path, a hash, a URL) into pieces that fit."""
+    pieces, start = [], 0
+    while start < len(token):
+        lo, hi = 1, len(token) - start
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _pdf_text_width(token[start:start + mid], font, size) <= max_width:
+                lo = mid
+            else:
+                hi = mid - 1
+        pieces.append(token[start:start + lo])
+        start += lo
+    return pieces
+
+
+def _pdf_wrap(text, max_width, font, size):
+    """textwrap.wrap(), but by measured width instead of character count
+    (2026-12-29). A character count is a guess at the average letter: ordinary
+    prose stopped at about 70% of the page, while a long path or a run of
+    capitals still ran off the right-hand edge of the paper."""
+    lines, current, width = [], '', 0.0
+    for token in re.findall(r'\s+|\S+', text.expandtabs()):
+        token_width = _pdf_text_width(token, font, size)
+        if width + token_width <= max_width:
+            current += token
+            width += token_width
+            continue
+        if token.isspace():
+            lines.append(current.rstrip())
+            current, width = '', 0.0
+            continue
+        if current.strip():
+            lines.append(current.rstrip())
+        *full, current = _pdf_break_long(token, max_width, font, size)
+        lines.extend(full)
+        width = _pdf_text_width(current, font, size)
+    if current.strip():
+        lines.append(current.rstrip())
+    return lines
+
+
+def _pdf_fit(text, max_width, font, size):
+    """One line that fits max_width, ending in an ellipsis when it was cut."""
+    text = str(text)
+    if _pdf_text_width(text, font, size) <= max_width:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _pdf_text_width(text[:mid] + "…", font, size) <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "…"
+
+
+def _draw_pdf_wrapped_text(c, y, text, x=50, font="Helvetica", size=9, leading=12):
+    """Word-wraps and paginates a block of text from x to the right margin -
+    shared by the narrative sections, the Case Notes journal, exhibit captions
+    and every other value that must be printed in full."""
+    # Redacted before wrapping: a term split over two lines would no longer
+    # match when each line reaches the canvas.
+    redactor = _ACTIVE_REDACTOR.get()
+    text = redactor(str(text or '')) if redactor is not None else str(text or '')
     c.setFont(font, size)
-    for para in (text or '').splitlines() or ['']:
-        for line in (textwrap.wrap(para, width_chars) or ['']):
+    for para in text.splitlines() or ['']:
+        for line in (_pdf_wrap(para, PDF_RIGHT_MARGIN - x, font, size) or ['']):
             if y < 60:
                 c.showPage()
                 y = 750
@@ -4195,7 +4270,7 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
     summary, problem = _hash_summary(events, hash_status_by_event)
     if problem:
         c.setFillColorRGB(0.75, 0.0, 0.05)
-    y = _draw_pdf_wrapped_text(c, y, "Integrity summary: " + summary, x=50, width_chars=100,
+    y = _draw_pdf_wrapped_text(c, y, "Integrity summary: " + summary, x=50,
                                font="Helvetica-Bold" if problem else "Helvetica", size=8.5, leading=11)
     c.setFillColorRGB(0, 0, 0)
     y -= 6
@@ -4317,19 +4392,19 @@ def _draw_pdf_case_notes(c, y, notes, title="Forensic Analysis / Steps Taken (Ca
         # Wrapped, not cut at 110 characters with no marker (2026-10-03).
         y = _draw_pdf_wrapped_text(
             c, y, f"[{note.get('category', 'General')}] {note.get('timestamp', '')} — {note.get('author') or 'unknown'}",
-            x=50, width_chars=95, font="Helvetica-Bold", size=10, leading=13)
+            x=50, font="Helvetica-Bold", size=10, leading=13)
         if note.get('edited_at'):
             c.setFont("Helvetica-Oblique", 8)
             c.setFillColorRGB(0.4, 0.4, 0.4)
             c.drawString(50, y, f"(edited {note['edited_at']})")
             c.setFillColorRGB(0, 0, 0)
             y -= 11
-        y = _draw_pdf_wrapped_text(c, y, note.get('text') or '', x=60, width_chars=90)
+        y = _draw_pdf_wrapped_text(c, y, note.get('text') or '', x=60)
         # The heading promises each note carries a SHA-256 hash - print it, and
         # every earlier version an edit replaced (2026-10-03). They were stored
         # but never shown, so the claimed tamper-evidence could not be checked.
         for line in _note_integrity_lines(note):
-            y = _draw_pdf_wrapped_text(c, y, line, x=60, width_chars=110, font="Courier", size=7, leading=9)
+            y = _draw_pdf_wrapped_text(c, y, line, x=60, font="Courier", size=7, leading=9)
         y -= 4
         linked = note.get('linked_files') or []
         if linked:
@@ -4340,14 +4415,14 @@ def _draw_pdf_case_notes(c, y, notes, title="Forensic Analysis / Steps Taken (Ca
             link_line = "Linked File(s): " + "; ".join(
                 f"Exhibit {exhibit_numbers[p]} - {os.path.basename(p)}" if p in exhibit_numbers
                 else f"{os.path.basename(p)} (tagged, not an exhibit)" for p in linked)
-            y = _draw_pdf_wrapped_text(c, y, link_line, x=60, width_chars=90, font="Helvetica-Oblique", size=8, leading=10)
+            y = _draw_pdf_wrapped_text(c, y, link_line, x=60, font="Helvetica-Oblique", size=8, leading=10)
             y -= 2
         for att in note.get('attachments', []):
             file_path = safe_path(att.get('path', ''))
             if file_path and os.path.exists(file_path):
                 y = _embed_file_into_pdf(c, y, file_path)
             else:
-                y = _draw_pdf_wrapped_text(c, y, _missing_note_attachment_line(att), x=60, width_chars=90,
+                y = _draw_pdf_wrapped_text(c, y, _missing_note_attachment_line(att), x=60,
                                            font="Helvetica-Oblique", size=8, leading=10)
         y -= 10
     return y
@@ -4400,15 +4475,7 @@ def _draw_pdf_attachments(c, y, urls, files, title="Exhibits", captions=None, ta
             # characters with no marker, a printed link could point
             # somewhere that does not exist (2026-10-03).
             c.setFillColorRGB(0, 0, 0.8)
-            text = f"• {url}"
-            for i in range(0, len(text), 100):
-                if y < 60:
-                    c.showPage()
-                    y = 750
-                    c.setFont("Helvetica", 10)
-                    c.setFillColorRGB(0, 0, 0.8)
-                c.drawString(60 if i == 0 else 70, y, text[i:i + 100])
-                y -= 12
+            y = _draw_pdf_wrapped_text(c, y, f"• {url}", x=60, size=10)
             c.setFillColorRGB(0, 0, 0)
             y -= 3
         y -= 5
@@ -4673,7 +4740,7 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
                     y = 750
                     y = _draw_header_row(y)
                 c.setFillColorRGB(0.35, 0.35, 0.35)
-                y = _draw_pdf_wrapped_text(c, y, f'    "{entry["content_preview"]}"', x=55, width_chars=100,
+                y = _draw_pdf_wrapped_text(c, y, f'    "{entry["content_preview"]}"', x=55,
                                             font="Helvetica-Oblique", size=6.5, leading=8)
                 c.setFillColorRGB(0, 0, 0)
                 c.setFont("Helvetica", 7.5)
@@ -4700,7 +4767,7 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
                 y = 750
                 c.setFont("Helvetica-Oblique", 7)
                 c.setFillColorRGB(0.4, 0.4, 0.4)
-            y = _draw_pdf_wrapped_text(c, y, note, x=55, width_chars=100, font="Helvetica-Oblique", size=7, leading=10)
+            y = _draw_pdf_wrapped_text(c, y, note, x=55, font="Helvetica-Oblique", size=7, leading=10)
         c.setFillColorRGB(0, 0, 0)
 
     y -= 12
@@ -4785,7 +4852,7 @@ def _draw_pdf_methodology_tools(c, y, events, title="Forensic Methodology & Tool
     y -= 18
     c.setFont("Helvetica", 9.5)
     for _para in _build_methodology_text(events):
-        y = _draw_pdf_wrapped_text(c, y, _para, width_chars=95)
+        y = _draw_pdf_wrapped_text(c, y, _para)
         y -= 6
     y -= 10
 
@@ -4794,7 +4861,7 @@ def _draw_pdf_methodology_tools(c, y, events, title="Forensic Methodology & Tool
     c.drawString(50, y, "Tools Used in This Case:")
     y -= 14
     y = _draw_pdf_wrapped_text(c, y, ", ".join(tools) if tools else "No acquisition/recovery tool recorded.",
-                               x=60, width_chars=90, size=10, leading=13)
+                               x=60, size=10, leading=13)
     y -= 7
     if y < 100:
         c.showPage()
@@ -4803,7 +4870,7 @@ def _draw_pdf_methodology_tools(c, y, events, title="Forensic Methodology & Tool
     c.drawString(50, y, "Software Environment (as installed on this station at export time):")
     y -= 14
     for line in _environment_lines(_report_environment(events)):
-        y = _draw_pdf_wrapped_text(c, y, line, x=60, width_chars=100, font="Courier", size=8, leading=10)
+        y = _draw_pdf_wrapped_text(c, y, line, x=60, font="Courier", size=8, leading=10)
     y -= 7
     return y
 
@@ -4834,13 +4901,13 @@ def _draw_pdf_signoff(c, y, examiner, title="Sign-off & Signatures"):
     y -= 18
     attestation, qualifications, export_date = _signoff_details()
     for para in attestation.split("\n"):
-        y = _draw_pdf_wrapped_text(c, y, para, width_chars=95, size=9.5)
+        y = _draw_pdf_wrapped_text(c, y, para, size=9.5)
     y -= 14
     y = _draw_pdf_wrapped_text(c, y, f"Examiner: {examiner}", size=10, leading=13)
     if qualifications:
         y = _draw_pdf_wrapped_text(c, y, f"Qualifications: {qualifications}", size=9, leading=12)
     y = _draw_pdf_wrapped_text(c, y, f"Report exported: {export_date}", size=9, leading=12)
-    y = _draw_pdf_wrapped_text(c, y, _SIGNOFF_HASH_NOTE, width_chars=130, font="Helvetica-Oblique", size=7.5, leading=10)
+    y = _draw_pdf_wrapped_text(c, y, _SIGNOFF_HASH_NOTE, font="Helvetica-Oblique", size=7.5, leading=10)
     if y < 90:
         c.showPage()
         y = 730
@@ -5098,19 +5165,20 @@ def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidenc
         return y
 
     for entry in kml_data:
-        min_needed = GEO_MAP_PX_HEIGHT + 30 + 40
+        # Name, path, map, column headings and at least one full table row
+        # above the footer - the headings used to land on top of it.
+        min_needed = GEO_MAP_PX_HEIGHT + 145
         if y < min_needed:
             c.showPage()
             y = 750
 
         c.setFont("Helvetica-Bold", 10)
-        c.drawString(50, y, entry['name'][:90])
+        c.drawString(50, y, entry['name'])
         y -= 13
         c.setFont("Helvetica-Oblique", 7.5)
         c.setFillColorRGB(0.5, 0.5, 0.5)
-        c.drawString(50, y, entry['path'][:115])
+        y = _draw_pdf_wrapped_text(c, y, entry['path'], font="Helvetica-Oblique", size=7.5, leading=9) - 5
         c.setFillColorRGB(0, 0, 0)
-        y -= 14
 
         map_y0 = y - GEO_MAP_PX_HEIGHT
         drawn = _draw_pdf_geo_map_image(c, 50, map_y0, entry['placemarks'])
@@ -5123,7 +5191,9 @@ def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidenc
         y = map_y0 - 12
 
         headers = ["Name", "Latitude", "Longitude", "Description"]
-        xpos = [50, 200, 270, 340]
+        # The description carries the source path and the capture time, so it
+        # gets the widest column and wraps; one line cut the time off.
+        xpos = [50, 160, 215, 270]
 
         def _draw_geo_header_row(y):
             c.setFont("Helvetica-Bold", 8)
@@ -5143,11 +5213,15 @@ def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidenc
                 c.showPage()
                 y = 750
                 y = _draw_geo_header_row(y)
-            c.drawString(xpos[0], y, (p['name'] or '(unnamed)')[:26])
+            c.drawString(xpos[0], y, _pdf_fit(p['name'] or '(unnamed)', 105, "Helvetica", 7.5))
             c.drawString(xpos[1], y, f"{p['lat']:.6f}")
             c.drawString(xpos[2], y, f"{p['lon']:.6f}")
-            c.drawString(xpos[3], y, (p['description'] or '').replace('\n', ' ')[:38])
-            y -= 10
+            desc = _pdf_wrap(' '.join((p['description'] or '').split()), PDF_RIGHT_MARGIN - xpos[3], "Helvetica", 7.5)
+            if len(desc) > 3:
+                desc = desc[:2] + [_pdf_fit(' '.join(desc[2:]), PDF_RIGHT_MARGIN - xpos[3], "Helvetica", 7.5)]
+            for i, desc_line in enumerate(desc or ['']):
+                c.drawString(xpos[3], y - 9 * i, desc_line)
+            y -= 9 * max(1, len(desc)) + 1
         if len(all_placemarks) > len(shown_placemarks):
             if y < 60:
                 c.showPage()
@@ -5157,11 +5231,9 @@ def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidenc
             c.setFillColorRGB(0.45, 0.45, 0.45)
             # Wrapped rather than clipped: a truncation notice that is itself
             # cut off at the page margin is worse than no notice at all.
-            for line in textwrap.wrap(
-                    _geo_table_truncation_note(len(all_placemarks), len(shown_placemarks),
-                                               entry['name']), 118):
-                c.drawString(50, y, line)
-                y -= 9
+            y = _draw_pdf_wrapped_text(
+                c, y, _geo_table_truncation_note(len(all_placemarks), len(shown_placemarks), entry['name']),
+                font="Helvetica-Oblique", size=7.5, leading=9)
             c.setFillColorRGB(0, 0, 0)
         y -= 14
 
@@ -5277,7 +5349,7 @@ def _draw_pdf_pattern_of_life_block(c, y, case_folder, title="Pattern of Life: C
                     c.setFont("Helvetica", 7.5)
                 a, b = pair.get("contacts", [None, None])
                 line = f"  {name_by_key.get(a, a)} <-> {name_by_key.get(b, b)} - {pair.get('count', 0)} shared communication(s)"
-                c.drawString(50, y, line[:110])
+                c.drawString(50, y, line)
                 y -= 10
             y -= 6
 
@@ -5437,6 +5509,19 @@ def _pdf_unicode_font_for(builtin_name):
     return _pdf_unicode_fonts.get(builtin_name) or _pdf_unicode_fonts.get('Helvetica')
 
 
+def _pdf_drawable_text(text, builtin):
+    """(text, font) as they will be drawn: unchanged when the built-in font
+    covers it, else in the Unicode font, else with [U+XXXX] markers."""
+    if _pdf_fits_builtin_font(text):
+        return text, builtin
+    alt = _pdf_unicode_font_for(builtin)
+    if alt:
+        from reportlab.pdfbase import pdfmetrics
+        covered = pdfmetrics.getFont(alt).face.charToGlyph
+        return ''.join(ch if ord(ch) in covered or ch.isspace() else f"[U+{ord(ch):04X}]" for ch in text), alt
+    return ''.join(ch if _pdf_fits_builtin_font(ch) else f"[U+{ord(ch):04X}]" for ch in text), builtin
+
+
 def _pdf_fits_builtin_font(text):
     try:
         text.encode('cp1252')
@@ -5502,21 +5587,19 @@ def _numbered_canvas_class(header=None):
             redactor = _ACTIVE_REDACTOR.get()
             if redactor is not None:
                 text = redactor(text)
-            if _pdf_fits_builtin_font(text):
-                return method(self, x, y, text, *args, **kwargs)
             builtin, size = self._fontname, self._fontsize
-            alt = _pdf_unicode_font_for(builtin)
-            if alt:
-                from reportlab.pdfbase import pdfmetrics
-                covered = pdfmetrics.getFont(alt).face.charToGlyph
-                text = ''.join(ch if ord(ch) in covered or ch.isspace() else f"[U+{ord(ch):04X}]" for ch in text)
-                self.setFont(alt, size)
-                try:
-                    return method(self, x, y, text, *args, **kwargs)
-                finally:
-                    self.setFont(builtin, size)
-            text = ''.join(ch if _pdf_fits_builtin_font(ch) else f"[U+{ord(ch):04X}]" for ch in text)
-            return method(self, x, y, text, *args, **kwargs)
+            # Backstop for every one-line value: nothing may run off the paper,
+            # and a cut is marked rather than silent.
+            if method is canvas.Canvas.drawString and x < PDF_RIGHT_MARGIN:
+                text = _pdf_fit(text, PDF_RIGHT_MARGIN + 12 - x, builtin, size)
+            text, font = _pdf_drawable_text(text, builtin)
+            if font == builtin:
+                return method(self, x, y, text, *args, **kwargs)
+            self.setFont(font, size)
+            try:
+                return method(self, x, y, text, *args, **kwargs)
+            finally:
+                self.setFont(builtin, size)
 
         def drawString(self, x, y, text, *args, **kwargs):
             return self._draw_text(canvas.Canvas.drawString, x, y, text, *args, **kwargs)
@@ -5721,7 +5804,7 @@ def _draw_pdf_key_findings(c, y, events, hash_status_by_event, findings, exhibit
         c.drawString(50, y, label)
         if problem:
             c.setFillColorRGB(0.75, 0.0, 0.05)
-        y = _draw_pdf_wrapped_text(c, y, value, x=190, width_chars=70, size=9, leading=12)
+        y = _draw_pdf_wrapped_text(c, y, value, x=190, size=9, leading=12)
         c.setFillColorRGB(0, 0, 0)
         y -= 4
     return y - 6
@@ -5753,7 +5836,7 @@ def _draw_pdf_glossary(c, y, title="Glossary"):
         c.setFont("Helvetica-Bold", 9)
         c.drawString(50, y, term)
         y -= 12
-        y = _draw_pdf_wrapped_text(c, y, definition, x=62, width_chars=100, size=8.5, leading=11)
+        y = _draw_pdf_wrapped_text(c, y, definition, x=62, size=8.5, leading=11)
         y -= 4
     return y - 6
 
@@ -6055,7 +6138,7 @@ def _build_pdf_report_standard(pdf_path, header, events, urls, files, audit_entr
     header_text = (branding.get('header_text') or '').strip()
     if header_text:
         c.setFont("Helvetica", 10)
-        c.drawString(50, 730, header_text[:120])
+        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
         title_bottom = 720
     logo_path = branding.get('logo_path') or ''
     if logo_path and os.path.exists(logo_path):
@@ -6156,7 +6239,7 @@ def _build_pdf_report_dfir(pdf_path, header, events, urls, files, audit_entries,
     header_text = (branding.get('header_text') or '').strip()
     if header_text:
         c.setFont("Helvetica", 10)
-        c.drawString(50, 730, header_text[:120])
+        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
         title_bottom = 720
     logo_path = branding.get('logo_path') or ''
     if logo_path and os.path.exists(logo_path):
@@ -6267,7 +6350,7 @@ def _build_pdf_report_police(pdf_path, header, events, urls, files, audit_entrie
     header_text = (branding.get('header_text') or '').strip()
     if header_text:
         c.setFont("Helvetica", 10)
-        c.drawString(50, 730, header_text[:120])
+        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
         title_bottom = 720
     logo_path = branding.get('logo_path') or ''
     if logo_path and os.path.exists(logo_path):
@@ -6378,7 +6461,7 @@ def _build_pdf_report_caseuco(pdf_path, header, events, urls, files, audit_entri
     header_text = (branding.get('header_text') or '').strip()
     if header_text:
         c.setFont("Helvetica", 10)
-        c.drawString(50, 730, header_text[:120])
+        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
         title_bottom = 720
     logo_path = branding.get('logo_path') or ''
     if logo_path and os.path.exists(logo_path):
@@ -7129,12 +7212,16 @@ def _html_report_style_block():
     three places."""
     return (
         '<style>'
-        'body{font-family:Arial,Helvetica,sans-serif;color:#111;max-width:900px;margin:2em auto;padding:0 1em;}'
+        'body{font-family:Arial,Helvetica,sans-serif;color:#111;max-width:900px;margin:2em auto;padding:0 1em;overflow-wrap:break-word;}'
         'h1{font-size:1.4em;border-bottom:2px solid #333;padding-bottom:.3em;}'
         'h2{font-size:1.15em;margin-top:1.6em;border-bottom:1px solid #999;padding-bottom:.2em;}'
         'h3{font-size:1em;margin:.8em 0 .3em;}'
         'table{border-collapse:collapse;width:100%;margin:.4em 0;}'
         'td,th{border:1px solid #ccc;padding:4px 8px;text-align:left;font-size:.9em;vertical-align:top;}'
+        # A hash, path or unbroken name wraps in its cell instead of pushing the
+        # page wider than the screen or the paper (2026-12-29).
+        'td{overflow-wrap:anywhere;}'
+        '@media screen and (max-width:640px){table{display:block;overflow-x:auto;}}'
         '.job{margin-top:1.2em;padding:.8em;border:1px solid #ccc;border-radius:6px;}'
         '.muted{color:#666;font-size:.85em;}'
         '.mono{font-family:"Courier New",monospace;}'

@@ -429,7 +429,7 @@
                                                     </div>
                                                     <div class="mb-2">
                                                         <label class="telemetry-grid-label d-block mb-1">Link to Exhibit(s) (optional):</label>
-                                                        <div id="newCaseNoteLinkedFiles" class="small" style="max-height: 100px; overflow-y: auto;">
+                                                        <div id="newCaseNoteLinkedFiles" class="small border border-secondary rounded-2 p-2" style="max-height: 168px; overflow-y: auto;">
                                                             <span class="text-subtle small italic">No exhibits attached yet - see the Files &amp; Artifacts tab.</span>
                                                         </div>
                                                     </div>
@@ -470,7 +470,7 @@
                                                         <textarea id="newCustodyNotes" class="form-control form-control-sm mb-2" rows="2" placeholder="Notes (optional)"></textarea>
                                                         <div class="mb-2">
                                                             <label class="telemetry-grid-label d-block mb-1">Which Exhibit(s) Changed Hands (optional):</label>
-                                                            <div id="newCustodyLinkedFiles" class="small" style="max-height: 100px; overflow-y: auto;">
+                                                            <div id="newCustodyLinkedFiles" class="small border border-secondary rounded-2 p-2" style="max-height: 168px; overflow-y: auto;">
                                                                 <span class="text-subtle small italic">No exhibits attached yet - see the Files &amp; Artifacts tab.</span>
                                                             </div>
                                                         </div>
@@ -886,11 +886,11 @@
                                                             <details id="previousExportsBox" class="mb-2" ontoggle="if (this.open) loadPreviousExports()">
                                                                 <summary class="small fw-bold text-info">Previous exports</summary>
                                                                 <div class="small text-subtle my-1">Every export (PDF, HTML, Raw JSON, Evidence Inventory CSV) is kept in this case's folder with its SHA-256 and a Custody Log entry. Download gets the saved file back; Verify re-hashes it and compares it with the hash recorded when it was exported.</div>
-                                                                <div id="previousExportsList" class="small"></div>
+                                                                <div id="previousExportsList" class="small" style="max-height: 340px; overflow-y: auto;" tabindex="0" role="region" aria-label="Previous exports"></div>
                                                             </details>
                                                         </div>
                                                         <div class="col-md-4">
-                                                            <div class="bg-app-dark border border-secondary rounded-2 p-3 h-100">
+                                                            <div class="bg-app-dark border border-secondary rounded-2 p-3">
                                                                 <h2 class="text-success fw-bold fs-6 mb-2">
                                                                     <i class="bi bi-file-earmark-zip-fill me-1"></i>Case Bundle Export (Full Archive)
                                                                     <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"

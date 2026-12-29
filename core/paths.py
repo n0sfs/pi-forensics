@@ -326,7 +326,11 @@ FILE_VIEW_EXTENSION_CATEGORIES = ('images', 'videos', 'audio', 'archives', 'docu
 _CASE_ROLE_BACKUP_SUFFIXES = ('.pre_consolidation_backup', '.pre_restore_backup')
 # Report exports are versioned since 2026-09-27 ({slug}_case_{stamp}.pdf and
 # its .sha256) - an earlier issued report is never overwritten.
-_CASE_ROLE_VERSIONED_REPORT_RE = re.compile(r'_case_\d{8}-\d{6}(_\d+)?\.(pdf|html)(\.sha256)?$', re.IGNORECASE)
+# Redacted copies, Raw JSON and the inventory CSV are named the same way and were
+# missed here until 2026-12-29, so past exports were offered as evidence.
+_CASE_ROLE_VERSIONED_REPORT_RE = re.compile(
+    r'_case_\d{8}-\d{6}(_\d+)?(_REDACTED)?\.(pdf|html|json)(\.sha256)?$'
+    r'|_case_\d{8}-\d{6}(_\d+)?_evidence_inventory\.csv(\.sha256)?$', re.IGNORECASE)
 _CASE_ROLE_REPORT_SUFFIXES = (
     '_case.json', '_case.pdf', '_case.html', '_case_index.db',
     # The examiner-decision backup sidecar (2026-09-20) - same role as the

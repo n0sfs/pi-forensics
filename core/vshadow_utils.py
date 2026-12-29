@@ -133,6 +133,12 @@ def list_shadow_copies(image_path, partition_offset):
             })
         return {"success": True, "error": None, "stores": stores}
     except Exception as e:
+        # libvshadow names its own C functions in the message; for the ordinary
+        # case (no shadow copies there) say that instead (2026-12-29).
+        if 'volume identifier' in str(e) or 'signature' in str(e).lower():
+            return {"success": False, "stores": [],
+                    "error": "No Volume Shadow Copies here: this partition has no shadow copy header. "
+                             f"Only Windows NTFS volumes can hold them. (Detail: {e})"}
         return {"success": False, "error": str(e), "stores": []}
     finally:
         if vol:

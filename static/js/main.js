@@ -9888,7 +9888,7 @@ const IMAGE_JOB_COMPLETION_MESSAGES = {
     image_hash_manifest: (status, data) => imageToolJobFinishedMessage('Hash Manifest', status, data, '*_hash_manifest_sha256.txt'),
     image_yara_sweep: (status, data) => imageToolJobFinishedMessage('YARA Rule Sweep', status, data, '*_yara_sweep.txt'),
     image_recover_deleted: (status, data) => imageToolJobFinishedMessage('Recover Deleted Files', status, data, '*_recovered_deleted folder'),
-    image_geolocation_kml: (status) => `Geolocation scan finished: ${status}\n\nCheck the case folder for the generated *_geolocation_export.kml file (only written if GPS-tagged photos were found).`,
+    image_geolocation_kml: (status, data) => imageToolJobFinishedMessage('Geolocation Scan', status, data, '*_geolocation_export.kml file, written when GPS-tagged photos are found'),
     image_conversion: (status) => `Image conversion finished: ${status}\n\nSee the report event's "Hash Verified" field for whether the independently-computed source/output hashes matched.`,
     memory_forensics_scan: (status) => `Memory forensics scan finished: ${status}\n\nClick a *_vol3_<plugin>.json file next to the image in File Explorer to view its results.`,
     mquire_scan: (status) => `mquire memory forensics scan finished: ${status}\n\nClick a *_mquire_<table>.json file next to the image in File Explorer to view its results.`,
@@ -17420,10 +17420,10 @@ async function renderCaseDashboard() {
 // guarding is needed here the way the tile-number code above needs it.
 const CASE_COMPOSITION_BARS = [
     { key: 'evidenceItems', label: 'Evidence Items', color: '#00f2fe', tab: 'repJobsTab' },
-    { key: 'exhibits', label: 'Exhibits Attached', color: '#38bdf8', tab: 'repFilesTab' },
+    { key: 'exhibits', label: 'Exhibits', color: '#38bdf8', tab: 'repFilesTab' },
     { key: 'taggedItems', label: 'Tagged Items', color: '#f59e0b', tab: 'repFilesTab' },
     { key: 'notes', label: 'Case Notes', color: '#a78bfa', tab: 'repCaseNotesTab' },
-    { key: 'parsedArtifacts', label: 'Parsed Artifacts', color: '#34d399', tab: 'repJobsTab' },
+    { key: 'parsedArtifacts', label: 'Artifacts', color: '#34d399', tab: 'repJobsTab' },
     { key: 'keywordHits', label: 'Keyword Hits', color: '#f87171', tab: 'repJobsTab' },
 ];
 
@@ -17438,8 +17438,9 @@ function renderCaseCompositionChart(counts) {
     // canvas wrapper below would have no flex container to grow within.
     card.style.display = 'flex';
 
-    const labels = CASE_COMPOSITION_BARS.map((b) => b.label);
     const values = CASE_COMPOSITION_BARS.map((b) => counts[b.key] || 0);
+    // The count is in the label: next to 1,500 parsed records a bar of 7 exhibits is a hairline.
+    const labels = CASE_COMPOSITION_BARS.map((b, i) => `${b.label}: ${values[i].toLocaleString()}`);
     const colors = CASE_COMPOSITION_BARS.map((b) => b.color);
 
     // A new case is all zeros: an empty 200px+ chart with a 0-1 axis said nothing.
@@ -17451,6 +17452,7 @@ function renderCaseCompositionChart(counts) {
     if (allZero) return;
 
     if (caseCompositionChart) {
+        caseCompositionChart.data.labels = labels;
         caseCompositionChart.data.datasets[0].data = values;
         caseCompositionChart.update();
         return;
@@ -17458,7 +17460,7 @@ function renderCaseCompositionChart(counts) {
 
     caseCompositionChart = new Chart(canvas.getContext('2d'), {
         type: 'bar',
-        data: { labels, datasets: [{ data: values, backgroundColor: colors, hoverBackgroundColor: colors }] },
+        data: { labels, datasets: [{ data: values, backgroundColor: colors, hoverBackgroundColor: colors, minBarLength: 3 }] },
         options: {
             indexAxis: 'y',
             responsive: true,
@@ -18815,9 +18817,10 @@ function renderCaseNotesList() {
         card.className = 'mb-2 pb-2 border-bottom border-secondary';
 
         const headerLine = document.createElement('div');
-        headerLine.className = 'd-flex justify-content-between align-items-start gap-2 mb-1';
+        headerLine.className = 'd-flex flex-wrap justify-content-between align-items-start gap-2 mb-1';
 
         const left = document.createElement('div');
+        left.style.cssText = 'flex: 1 1 200px; min-width: 0;';
         const catBadge = document.createElement('span');
         catBadge.className = 'badge bg-info text-dark me-2';
         catBadge.textContent = note.category || 'General';
@@ -19942,7 +19945,7 @@ function renderExportItemsList() {
     [...events].sort((a, b) => (b.timestamp_start || '').localeCompare(a.timestamp_start || '')).forEach(ev => {
         const meta = ev.case_metadata || {};
         const row = document.createElement('label');
-        row.className = 'list-group-item list-group-item-action bg-dark text-light border-secondary py-2 d-flex align-items-start gap-2';
+        row.className = 'list-group-item list-group-item-action bg-dark text-light border-secondary py-2 d-flex align-items-start gap-2 flex-shrink-0';
 
         const cb = document.createElement('input');
         cb.type = 'checkbox';
@@ -19951,6 +19954,7 @@ function renderExportItemsList() {
         cb.dataset.eventId = ev.event_id || '';
 
         const textWrap = document.createElement('div');
+        textWrap.style.minWidth = '0';
         const line1 = document.createElement('div');
         line1.className = 'small';
         line1.appendChild(document.createTextNode(`${(ev.tool || '--').toUpperCase()}  ${meta.evidence_id || '--'}`)); // untrusted evidence data - text node only
@@ -20010,11 +20014,11 @@ async function renderExportFilesList() {
 
     const addRow = (label, sublabel, kind, value, checked) => {
         const row = document.createElement('label');
-        row.className = 'list-group-item list-group-item-action bg-dark text-light border-secondary py-2 d-flex align-items-start gap-2';
+        row.className = 'list-group-item list-group-item-action bg-dark text-light border-secondary py-2 d-flex align-items-start gap-2 flex-shrink-0';
 
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.className = 'form-check-input export-attach-check mt-1';
+        cb.className = 'form-check-input export-attach-check mt-1 flex-shrink-0';
         cb.checked = checked;
         cb.dataset.kind = kind;
         cb.dataset.value = value;
@@ -20032,13 +20036,14 @@ async function renderExportFilesList() {
         }
 
         const textWrap = document.createElement('div');
+        textWrap.style.minWidth = '0';
         const line1 = document.createElement('div');
         line1.className = 'small text-break';
         line1.textContent = label; // untrusted (url/filename) - text node only
         textWrap.appendChild(line1);
         if (sublabel) {
             const line2 = document.createElement('div');
-            line2.className = 'text-subtle small';
+            line2.className = 'text-subtle small text-break';
             line2.textContent = sublabel;
             textWrap.appendChild(line2);
         }
@@ -20120,19 +20125,21 @@ async function loadPreviousExports() {
         list.textContent = '';
         if (!data.success) { list.textContent = data.error || 'Could not list exports.'; return; }
         if (!data.exports.length) { list.textContent = 'No exports yet.'; return; }
-        const table = document.createElement('table');
-        table.className = 'table table-sm table-dark mb-0';
         for (const exp of data.exports) {
-            const tr = table.insertRow();
-            const nameCell = tr.insertCell();
+            const row = document.createElement('div');
+            row.className = 'd-flex flex-wrap align-items-center justify-content-end py-2 px-2 border-bottom border-secondary';
+            row.style.columnGap = '0.5rem';
+            const nameCell = document.createElement('div');
+            nameCell.className = 'text-break';
+            nameCell.style.cssText = 'flex: 1 1 220px; min-width: 0;';
             nameCell.textContent = exp.name;
             const meta = document.createElement('div');
             meta.className = 'text-subtle font-monospace';
             meta.textContent = `${exp.modified} · ${exp.size < 1024 ? `${exp.size} B` : `${(exp.size / 1024).toFixed(0)} KiB`} · SHA-256 ${exp.sha256 || '(no .sha256 file)'}`;
             meta.style.wordBreak = 'break-all';
             nameCell.appendChild(meta);
-            const actCell = tr.insertCell();
-            actCell.className = 'text-end';
+            const actCell = document.createElement('div');
+            actCell.className = 'd-flex flex-wrap align-items-center justify-content-end gap-1';
             const result = document.createElement('div');
             const btn = document.createElement('button');
             btn.type = 'button';
@@ -20143,14 +20150,16 @@ async function loadPreviousExports() {
             btn.onclick = () => verifyPreviousExport(reportPath, exp.path, btn, result);
             // Download the saved file itself (2026-11-20) - re-exporting makes a new file with a new hash.
             const dl = document.createElement('a');
-            dl.className = 'btn btn-xs btn-outline-info me-1';
+            dl.className = 'btn btn-xs btn-outline-info d-inline-flex align-items-center';
             dl.textContent = 'Download';
             dl.href = `/api/report_exports/download?report_path=${encodeURIComponent(reportPath)}&path=${encodeURIComponent(exp.path)}`;
             dl.setAttribute('download', exp.name);
             dl.title = 'Download this saved export (recorded in the Custody Log)';
-            actCell.append(dl, btn, result);
+            actCell.append(dl, btn);
+            result.style.cssText = 'flex-basis: 100%; text-align: right; overflow-wrap: anywhere;';
+            row.append(nameCell, actCell, result);
+            list.appendChild(row);
         }
-        list.appendChild(table);
     } catch (err) {
         list.textContent = `Could not list exports: ${err.message}`;
     }

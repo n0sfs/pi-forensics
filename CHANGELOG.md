@@ -229,6 +229,20 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 below add records those scans missed. For iPhone backups and Android databases, re-run Parse Mobile
 Chat/App Artifacts, and re-run Extract Geolocation to give existing photo maps their capture times.
 
+- **PDF reports no longer lose text off the right-hand edge.** Long file names, exhibit paths and
+  keyword samples ran past the paper and were cut without a mark. Text now wraps by its real width,
+  which also lets ordinary paragraphs use the full page. The photo location table prints the path
+  and capture time in full, and its headings no longer land on the page footer.
+- **Redaction also covers a name that falls across two lines of a PDF paragraph.**
+- **HTML reports fit the screen and the paper.** One long hash or file name made the whole page
+  about three times wider than the window.
+- **Earlier exports are not offered as evidence.** Redacted copies, Raw JSON and Evidence Inventory
+  files in the case folder are now recognised as the station's own reports.
+- **Export screen:** the file list no longer squashes its rows, previous exports keep their buttons
+  in line on every screen size, and saved narrative text opens at full length.
+- **Overview chart shows each count,** so small numbers can be read next to large ones.
+- **Clearer results inside disk images:** the geolocation scan says how many photos had GPS and where
+  the map was saved, and a partition without shadow copies says so in plain words.
 - **iPhone messages with no plain text are no longer dropped.** Recent iOS versions often store a
   message only in a second, formatted field, and the scan skipped those rows without saying so. It now
   reads that field. Photo-only messages, and empty Android texts, are kept with their sender and time.

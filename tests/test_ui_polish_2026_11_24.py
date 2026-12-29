@@ -108,7 +108,8 @@ def test_explorer_rows_stay_on_one_line_and_listing_is_tall_enough():
     # Four date columns wrapping to 3 lines made touch rows 70px: the kiosk showed 1 of 30 rows.
     assert re.search(r"#explorerContainer tbody td \{ white-space: nowrap;", INDEX)
     tab = _read("templates", "tabs", "file_explorer.html")
-    assert 'id="explorerContainer" class="file-pane" style="height: clamp(220px, 46vh, 480px);"' in tab
+    # 276px is the 46vh it had on the 600px kiosk; 41vh lets the Details pane fit a 900px screen (2026-12-29).
+    assert 'id="explorerContainer" class="file-pane" style="height: clamp(276px, 41vh, 480px);"' in tab
 
 
 def test_explorer_breadcrumb_crumbs_are_target_sized():
