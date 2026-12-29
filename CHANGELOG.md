@@ -248,6 +248,18 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 **Re-run Parse Registry Hives, Event Logs, SRUM, Windows Search, IE/Edge WebCache and Browser
 Artifacts on every open Windows case.** See the next entries.
 
+- **The Evidence Timeline shows what people did.** Program runs, logons and opened files have their own
+  filters and chart colours instead of sharing "Device & System" with service events. Picking a period or
+  searching loads every matching record, also past the 20,000-event limit. Repeats within one second fold
+  into one line, and each record says what its time means when that is not when it happened.
+- **File times made by copying the evidence no longer fill the timeline.** The station's own accessed and
+  changed times are always the newest, so in a large folder they pushed out the real modified times. They
+  are kept apart, hidden until asked for, and left out of reports with a count.
+- **The timeline flags more, and says why:** a clock moved by a minute or more, PsExec, Windows Defender
+  finding malware or being turned off, a changed audit policy, and hash or watch list matches. Before, only
+  a cleared log was marked.
+- **A busy station no longer refuses a good keyword list as "too slow".** The safety check timed patterns by
+  the clock, which also counted waiting for other jobs. It now counts processor time.
 - **PDF reports print Chinese, Japanese and Korean text,** and Arabic and Hebrew in reading order with
   joined letters. They came out as [U+XXXX] codes or back to front. Existing stations need
   `sudo apt install fonts-dejavu-core fonts-droid-fallback` once, or a re-run of the installer.

@@ -841,9 +841,13 @@ changes still pending, so nothing gets lost silently.
 - **Evidence Timeline** — every acquired image's filesystem (MACB) timeline (plus real file
   timestamps from a mobile pull/backup or Logical Acquisition folder — anything with no walkable
   disk image still gets a timeline from its own copied files) merged with parsed artifact
-  timestamps, shown as a stacked density chart by source (click a bar to filter the table
+  timestamps, shown as a stacked density chart by category (click a bar to filter the table
   below it) plus a filterable, exportable table, with **Year** and **Month** drop-downs to narrow
-  a case spanning years down to one period. For an Android pull specifically, the timeline uses
+  a case spanning years down to one period. A case with more than 20,000 events first loads the
+  newest of its largest record types; picking a period or searching fetches everything for that
+  choice. **Flagged** shows records that say something is wrong (a cleared log, a clock moved by a
+  minute or more, malware, PsExec), each with its reason. **Station copy times** are file times set
+  when this station copied or read the files; they start hidden and are left out of reports. For an Android pull specifically, the timeline uses
   each file's genuine on-device modification time (captured from the phone directly via `adb
   shell` right after the pull, since `adb pull` itself does not carry original timestamps across
   the transfer) — a pull made before this shipped, or one where the device disconnected before

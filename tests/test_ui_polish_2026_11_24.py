@@ -171,6 +171,9 @@ def test_reporting_header_puts_save_beside_the_title_on_short_widths():
     assert "#reportHeaderCaseMeta { order: 3; flex-basis: 100%; }" in m.group(1)
 
 
-def test_phone_timeline_table_keeps_a_readable_detail_column():
-    m = re.search(r"@media \(max-width: 575\.98px\) \{\s*\.case-timeline-scroll \{ overflow-x: auto; \}\s*\.case-timeline-table \{ min-width: 38rem; \}", INDEX)
-    assert m, "phone timeline min-width rule missing"
+def test_phone_timeline_events_are_cards():
+    """Three fixed columns left the Detail column a few pixels wide. Each event
+    is a card on a phone, with the detail across its full width."""
+    m = re.search(r"@media \(max-width: 575\.98px\) \{\s*\.case-timeline-table, \.case-timeline-table tbody \{ display: block; \}", INDEX)
+    assert m, "phone timeline card layout missing"
+    assert ".case-timeline-table tbody td:nth-child(n+3), .case-timeline-table tbody td[colspan] { flex: 1 1 100%; }" in INDEX

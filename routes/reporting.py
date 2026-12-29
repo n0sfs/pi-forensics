@@ -81,6 +81,7 @@ from core.jobs import (mark_job_slot_claimed, _read_case_file, _write_case_file,
                        is_case_record_path)
 from core.case_file import refuses_read_only_case
 from core.pdf_text import visual_order
+from core.windows_activity_utils import format_seconds
 from core.redaction import Redactor, RedactionError, REDACTION_MARK
 from core.case_index_db import (
     _tags_for_paths, _analysis_results_for_paths, _auto_tag_case_artifact,
@@ -1158,6 +1159,15 @@ def _walk_files_with_stat(root):
 # _tsk_resolve_filesystems now lives in core/tsk_utils.py (imported at the
 # top of this file) - see the Step 0 core/ extraction.
 
+def _station_epoch(value):
+    """A job's own "YYYY-MM-DD HH:MM:SS" (this station's local time) as Unix
+    seconds, or None."""
+    try:
+        return time.mktime(time.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
+
+
 def _collect_case_timeline(events, case_folder=None):
     """Builds a combined MACB timeline across every acquired disk image AND
     every folder-based acquisition (mobile pull/backup, Logical Acquisition)
@@ -1455,6 +1465,11 @@ def _collect_case_timeline(events, case_folder=None):
         source_label = f"{event.get('tool', 'acquisition')} (real filesystem)"
         real_device_label = f"{event.get('tool', 'acquisition')} (real device timestamp)"
         manifest_files = device_timestamp_manifests.get(dest_path)
+        copy_started = _station_epoch(event.get('timestamp_start'))
+        # adb pull gives every file the time it was pulled. Other copies keep
+        # the modified time, but reading and creating the files here still
+        # sets the accessed and changed times.
+        copied_fields = 'MACB' if event.get('tool') == 'android_pull' else 'AC'
         manifest_fallback_count = 0
         count = 0
         files_walked = 0
@@ -1506,10 +1521,12 @@ def _collect_case_timeline(events, case_folder=None):
             for ts_attr, label in ts_fields:
                 ts = getattr(st, ts_attr, None)
                 if ts:
+                    station_time = copy_started is not None and label in copied_fields and ts >= copy_started
                     all_events.append({"timestamp": ts, "activity": label, "path": rel_path,
                                         "evidence_id": evidence_id, "filesystem": source_label,
-                                        "deleted": False})
-                    count += 1
+                                        "deleted": False, "station_time": station_time})
+                    if not station_time or label == 'M':
+                        count += 1  # copy times must not use up the room for real ones
             if count >= per_source_budget:
                 truncated = True
                 break
@@ -1537,8 +1554,10 @@ def _collect_case_timeline(events, case_folder=None):
     # surviving rows still span 2019-2026 so nothing looks missing. Kept
     # separate from the recency cut below so each can be stated accurately.
     by_walk_order = truncated
-    all_events.sort(key=lambda e: e['timestamp'], reverse=True)
-    by_recency = len(all_events) > TSK_MAX_TIMELINE_ENTRIES
+    # Copy times go last whatever their date. They are newer than anything the
+    # evidence holds, so a plain newest-first cut kept only them.
+    all_events.sort(key=lambda e: (not e.get('station_time'), e['timestamp']), reverse=True)
+    by_recency = sum(1 for e in all_events if not e.get('station_time')) > TSK_MAX_TIMELINE_ENTRIES
     return {"events": all_events[:TSK_MAX_TIMELINE_ENTRIES], "notes": notes,
             "truncated": by_walk_order or by_recency,
             "by_walk_order": by_walk_order, "by_recency": by_recency}
@@ -1548,6 +1567,7 @@ def _collect_case_timeline(events, case_folder=None):
 # filters in memory and draws 200 at a time, so 20,000 is comfortable on the
 # kiosk; a wider case is narrowed on the server instead (see case_timeline()).
 CASE_TIMELINE_MAX_TOTAL_ENTRIES = 20000
+CASE_TIMELINE_VALUE_CHARS = 300
 # The exported report prints every row it is given, so it keeps a smaller cap.
 REPORT_TIMELINE_MAX_ENTRIES = 6000
 # Artifact types flagged "suspicious" in the interactive Evidence Timeline -
@@ -1556,7 +1576,36 @@ REPORT_TIMELINE_MAX_ENTRIES = 6000
 # every "could theoretically matter" event type, to avoid the flag becoming
 # noise (e.g. a failed logon is common and rarely itself evidence of
 # tampering, unlike an audit log being cleared).
-CASE_TIMELINE_SUSPICIOUS_ARTIFACT_TYPES = {'evtx_audit_log_cleared'}
+CASE_TIMELINE_FLAG_REASONS = {
+    'evtx_audit_log_cleared': 'The event log was erased, so earlier events may be missing',
+    'evtx_audit_policy_changed': 'What Windows writes to its security log was changed',
+    'linux_ld_preload': 'A library is loaded into every program on this system',
+    'live_collection_hash_list_match': 'The file matches a hash list',
+    'evtx_defender': 'Windows Defender found malware, was turned off or lost its history',
+    'browser_url_ioc_match': 'The address matches a watch list',
+}
+# Windows corrects its clock by a fraction of a second all day long.
+CASE_TIMELINE_CLOCK_CHANGE_SECONDS = 60
+
+
+def _timeline_flag(artifact_type, title, value, extra):
+    """Why a record deserves a second look, or None. Kept to records that say
+    so themselves: a flag on routine events teaches people to ignore it."""
+    if artifact_type in CASE_TIMELINE_FLAG_REASONS:
+        return CASE_TIMELINE_FLAG_REASONS[artifact_type]
+    if artifact_type == 'evtx_time_changed':
+        try:
+            before, after = (datetime.datetime.fromisoformat(str(extra[k])[:19]) for k in ('PreviousTime', 'NewTime'))
+        except (KeyError, ValueError):
+            return None
+        moved = (after - before).total_seconds()
+        if abs(moved) < CASE_TIMELINE_CLOCK_CHANGE_SECONDS:
+            return None
+        return (f"The clock was moved {'forward' if moved > 0 else 'back'} by {format_seconds(abs(moved))}, "
+                f"so times around it may be wrong")
+    if artifact_type in ('evtx_service_installed', 'registry_service') and 'psexesvc' in f"{title} {value}".lower():
+        return 'PsExec ran a command here from another computer'
+    return None
 
 
 def _timeline_source_budgets(macb_count, artifact_count, max_total):
@@ -1602,7 +1651,8 @@ def _timeline_type_quotas(counts, budget):
 # explicitly listed here falls back to "Device & System", a safe generic
 # catch-all, never silently dropped from the timeline.
 CASE_TIMELINE_DEFAULT_CATEGORY = "Device & System"
-CASE_TIMELINE_CATEGORIES = ["Communications", "Web Activity", "Social Media", CASE_TIMELINE_DEFAULT_CATEGORY, "Filesystem"]
+CASE_TIMELINE_CATEGORIES = ["Communications", "Web Activity", "Social Media", "Programs", "Logons & Accounts",
+                            "Files Opened", CASE_TIMELINE_DEFAULT_CATEGORY, "Filesystem"]
 CASE_TIMELINE_ACTIVITY_CATEGORY = {
     # Communications - native SMS/MMS/calls + email, distinct from an app's
     # own in-app messaging (which reads as "Social Media" below).
@@ -1668,6 +1718,25 @@ CASE_TIMELINE_ACTIVITY_CATEGORY = {
     # image saw nothing and could reasonably conclude the machine had no
     # browser history at all.
     "webcache_entry": "Web Activity",
+    "browser_form_entry": "Web Activity", "browser_search_term": "Web Activity",
+    "browser_saved_login": "Web Activity",
+    # What ran, who signed in and what was opened (2026-12-29). All of it sat in
+    # "Device & System", under thousands of service events.
+    **dict.fromkeys((
+        "prefetch_execution", "registry_amcache", "registry_shimcache", "registry_bam_dam", "registry_userassist",
+        "registry_run_history", "srum_app_usage", "windows_program_launch", "windows_timeline_activity",
+        "macos_app_usage", "leapp_app_usage", "evtx_process_creation", "evtx_powershell_script",
+        "powershell_console_history", "linux_shell_history", "live_collection_process"), "Programs"),
+    **dict.fromkeys((
+        "evtx_logon_success", "evtx_logon_failure", "evtx_explicit_credentials", "evtx_account_created",
+        "evtx_account_change", "evtx_remote_desktop_session", "evtx_workstation_locked",
+        "evtx_workstation_unlocked", "linux_wtmp_login", "linux_auth_log", "linux_passwd_account",
+        "registry_user_account", "registry_user_profile", "registry_rdp_server", "registry_rdp_mru",
+        "live_collection_logged_on_user"), "Logons & Accounts"),
+    **dict.fromkeys((
+        "registry_recent_docs", "registry_shellbag", "registry_wordwheelquery", "office_mru_file", "office_mru_place",
+        "jumplist_automatic_entry", "jumplist_custom_shortcut", "lnk_shortcut", "winsearch_indexed_item"),
+        "Files Opened"),
     "macos_quarantine_event": "Web Activity",
     # Typed URLs are the user's own keyboard input into the address bar -
     # among the strongest web-activity signals the registry holds.
@@ -1687,7 +1756,8 @@ def _timeline_row_category(source, activity):
 
 
 def _build_enriched_case_timeline(case_folder, events, max_total=None, categories=None,
-                                  activities=None, ts_from=None, ts_to=None):
+                                  activities=None, ts_from=None, ts_to=None, terms=None,
+                                  file_times=True, station_times=True):
     """Shared enrichment core behind both the interactive /api/cases/timeline
     route and the exported report's own Timeline section (2026-09-08) -
     merges _collect_case_timeline()'s existing MACB aggregation (unmodified,
@@ -1706,7 +1776,10 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
     categories/activities narrow the rows BEFORE the cap (either one matching
     is enough), and ts_from/ts_to limit the range to [from, to). A narrowed
     request therefore gets up to the full cap of what it asked for, where a
-    filter applied afterwards only searches what survived."""
+    filter applied afterwards only searches what survived. terms keeps parsed
+    records whose title or value holds every word. file_times=False leaves the
+    filesystem walk out. station_times=False drops file times that only say
+    when this station made its copy, with a note of how many."""
     max_total = max_total or CASE_TIMELINE_MAX_TOTAL_ENTRIES
 
     def _wanted(source, activity):
@@ -1734,19 +1807,25 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
         if contact.get("normalized_email"):
             contact_key_by_email[contact["normalized_email"]] = key
 
-    if _wanted("macb", None):
+    if file_times and _wanted("macb", None):
         macb = _collect_case_timeline(events, case_folder=case_folder)
     else:
         # Nothing asked for file times, so skip the slow filesystem walk.
         macb = {"events": [], "notes": [], "truncated": False, "by_walk_order": False, "by_recency": False}
     macb_rows = []
     same_moment = {}
+    copy_times_left_out = 0
     for row in macb["events"]:
         if not _in_range(row["timestamp"]):
             continue
+        station_time = bool(row.get("station_time"))
+        if station_time and not station_times:
+            copy_times_left_out += 1
+            continue
         # One file's Modified, Changed and Created times are often the same
         # second. One row saying so reads better than three, and leaves room.
-        moment = (int(row["timestamp"]), row["path"], row["evidence_id"], row["filesystem"], row.get("deleted", False))
+        moment = (int(row["timestamp"]), row["path"], row["evidence_id"], row["filesystem"], row.get("deleted", False),
+                  station_time)
         if moment in same_moment:
             earlier = same_moment[moment]
             earlier["activity"] = ''.join(k for k in 'MACB' if k in earlier["activity"] + row["activity"])
@@ -1755,7 +1834,7 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
             "timestamp": row["timestamp"], "source": "macb",
             "activity": row["activity"], "detail": row["path"],
             "evidence_id": row["evidence_id"], "deleted": row.get("deleted", False),
-            "suspicious": False, "category": "Filesystem",
+            "suspicious": False, "category": "Filesystem", "station_time": station_time,
             # 2026-08-29: row['filesystem'] (the exported PDF/HTML report's own
             # per-row source label, e.g. "android_pull (real device timestamp)"
             # vs "... (real filesystem)") was never carried into this JSON
@@ -1767,6 +1846,9 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
             "content_preview": None,  # a filesystem MACB event has no message text
         })
         same_moment[moment] = macb_rows[-1]
+    if copy_times_left_out:
+        macb["notes"].append(f"Left out {copy_times_left_out:,} file time(s) that only show when this station "
+                             f"copied or read the files.")
 
     # Resolves a parsed_artifacts row's own image_path column back to the
     # evidence_id of whichever acquisition produced it, mirroring
@@ -1799,6 +1881,9 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
     if ts_to is not None:
         range_sql += " AND timestamp < ?"
         range_args.append(ts_to)
+    for term in terms or ():
+        range_sql += " AND (instr(lower(coalesce(title, '')), ?) OR instr(lower(coalesce(value, '')), ?))"
+        range_args += [term.lower()] * 2
     conn = _case_index_open_readonly(case_folder)
     if conn:
         try:
@@ -1817,11 +1902,11 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
             quotas = _timeline_type_quotas(available, artifact_budget)
             for row in itertools.chain.from_iterable(
                     conn.execute(
-                        f"SELECT artifact_type, title, value, timestamp, image_path, source_path, extra_json "
+                        f"SELECT rowid, artifact_type, title, value, timestamp, image_path, source_path, extra_json "
                         f"FROM parsed_artifacts WHERE artifact_type = ? AND timestamp IS NOT NULL{range_sql} "
                         f"ORDER BY timestamp DESC LIMIT ?", [activity, *range_args, quota])
                     for activity, quota in quotas.items() if quota):
-                artifact_type, title, value, ts, image_path, source_path, extra_json = row
+                row_id, artifact_type, title, value, ts, image_path, source_path, extra_json = row
                 try:
                     extra = json.loads(extra_json) if extra_json else {}
                 except (json.JSONDecodeError, TypeError, AttributeError):
@@ -1854,16 +1939,23 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
                     for normalized_email in _extract_email_counterparts(artifact_type, value, extra):
                         if normalized_email in contact_key_by_email:
                             counterparts.add(contact_key_by_email[normalized_email])
+                flag = _timeline_flag(artifact_type, title, value, extra)
+                preview = _comm_content_preview(artifact_type, value, extra)
                 artifact_rows.append({
-                    "timestamp": ts, "source": "parsed_artifact",
+                    "id": row_id, "timestamp": ts, "source": "parsed_artifact",
                     "activity": artifact_type, "detail": title or value or '',
+                    # The rest of the record, unless it is already shown.
+                    "value": (value or '')[:CASE_TIMELINE_VALUE_CHARS] if title and value != title and not preview else '',
+                    # A shimcache or registry key time is not when a program ran.
+                    "time_is": extra.get('timestamp_is') or (
+                        'file modified time' if extra.get('timestamp_is_file_mtime') else ''),
                     "evidence_id": _resolve_row_evidence_id(
                         image_path, source_path, image_path_to_evidence_id, source_path_to_evidence_id),
                     "deleted": is_deleted,
-                    "suspicious": artifact_type in CASE_TIMELINE_SUSPICIOUS_ARTIFACT_TYPES,
+                    "suspicious": bool(flag), "flag": flag,
                     "category": _timeline_row_category("parsed_artifact", artifact_type),
                     "counterparts": sorted(counterparts),
-                    "content_preview": _comm_content_preview(artifact_type, value, extra),
+                    "content_preview": preview,
                 })
         finally:
             conn.close()
@@ -1871,7 +1963,8 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
     macb_budget, _ = _timeline_source_budgets(len(macb_rows), sum(available.values()), max_total)
     combined = macb_rows[:macb_budget] + artifact_rows
     combined.sort(key=lambda r: r["timestamp"], reverse=True)
-    capped_types = [{"activity": activity, "shown": quotas.get(activity, 0), "total": count}
+    capped_types = [{"activity": activity, "category": _timeline_row_category("parsed_artifact", activity),
+                     "shown": quotas.get(activity, 0), "total": count}
                     for activity, count in sorted(available.items(), key=lambda kv: -kv[1])
                     if quotas.get(activity, 0) < count]
     by_recency = bool(macb.get("by_recency")) or macb_budget < len(macb_rows) or bool(capped_types)
@@ -1919,7 +2012,8 @@ def case_timeline():
     contribution alone can run to thousands of rows.
 
     Optional query arguments narrow the rows before the cap is applied:
-    categories and activities (comma-separated), from and to (Unix seconds)."""
+    categories and activities (comma-separated), from and to (Unix seconds),
+    q (repeatable, all words must match) and file_times=0 (records only)."""
     case_folder = safe_path(request.args.get('case_folder'))
     if not case_folder or not case_consolidated_path(case_folder):
         return jsonify({"success": False, "error": "Not a valid consolidated case folder."}), 400
@@ -1936,7 +2030,8 @@ def case_timeline():
     ts_to = request.args.get('to', type=float)
     combined, truncated, notes, contacts_summary, truncation_reasons = _build_enriched_case_timeline(
         case_folder, events, categories=_names('categories'), activities=_names('activities'),
-        ts_from=ts_from, ts_to=ts_to)
+        ts_from=ts_from, ts_to=ts_to, terms=[t for t in request.args.getlist('q')[:10] if t],
+        file_times=request.args.get('file_times') != '0')
     return jsonify({
         "success": True, "events": combined,
         "notes": notes, "truncated": truncated,
@@ -4753,6 +4848,14 @@ def _timeline_event_label(entry):
     return PARSED_ARTIFACT_TYPE_LABELS.get(activity, activity)
 
 
+def _timeline_report_detail(entry):
+    """The row's detail, with why it is flagged and what its time means."""
+    text = str(entry.get('detail') or '')
+    if entry.get('time_is'):
+        text += f" (time shown: {entry['time_is']})"
+    return f"{text} - {entry['flag']}" if entry.get('flag') else text
+
+
 def _timeline_limit_sentences(reasons):
     """What a truncated timeline leaves out, for the reader of the report."""
     out = []
@@ -4808,7 +4911,7 @@ def _draw_pdf_timeline_block(c, y, events, title="Evidence Timeline", case_folde
 
     if case_folder:
         timeline_events, truncated, notes, contacts_summary, reasons = _build_enriched_case_timeline(
-            case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES)
+            case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES, station_times=False)
     else:
         macb = _collect_case_timeline(events)
         timeline_events = [
@@ -4864,7 +4967,7 @@ def _draw_pdf_timeline_block(c, y, events, title="Evidence Timeline", case_folde
             activity_label = _timeline_event_label(entry)
             if entry.get('suspicious'):
                 activity_label = '[!] ' + activity_label
-            detail_text = str(entry.get('detail', ''))
+            detail_text = _timeline_report_detail(entry)
             counterpart_names = [contact_name_by_key.get(k, k) for k in entry.get('counterparts', [])]
             if counterpart_names:
                 detail_text = f"{detail_text} - [{', '.join(counterpart_names)}]"
@@ -6830,7 +6933,7 @@ def _html_timeline_block(events, title="Evidence Timeline", anchor_id=None, case
 
     if case_folder:
         timeline_events, truncated, notes, contacts_summary, reasons = _build_enriched_case_timeline(
-            case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES)
+            case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES, station_times=False)
     else:
         macb = _collect_case_timeline(events)
         timeline_events = [
@@ -6866,7 +6969,7 @@ def _html_timeline_block(events, title="Evidence Timeline", anchor_id=None, case
                 f'<tr><td class="when">{esc(format_epoch(entry.get("timestamp")) or "N/A")}</td>'
                 f'<td class="when">{esc(activity_label)}</td>'
                 f'<td class="id">{esc(str(entry.get("evidence_id") or "N/A"))}</td>'
-                f'<td class="mono">{esc(str(entry.get("detail", "")))}{counterpart_html}</td></tr>'
+                f'<td class="mono">{esc(_timeline_report_detail(entry))}{counterpart_html}</td></tr>'
             )
             if include_previews and entry.get("content_preview"):
                 parts.append(

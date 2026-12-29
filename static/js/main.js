@@ -1168,7 +1168,7 @@ const FAQ_GROUPS = [
             },
             {
                 q: "What's the Evidence Timeline tab?",
-                a: "Reporting's \"Evidence Timeline\" merges every acquired image's own filesystem (MACB - Modified/Accessed/Changed/Born) timeline with the timestamps from any parsed artifacts (Registry, Event Logs, browser history, and more), shown as a stacked chart by source (click a bar to filter the table below it) plus a filterable, exportable table. Anti-forensic indicators (like a cleared audit log) and deleted-file entries are flagged directly in it."
+                a: "Reporting's \"Evidence Timeline\" merges every acquired image's own filesystem (MACB - Modified/Accessed/Changed/Born) timeline with the timestamps from any parsed artifacts (Registry, Event Logs, browser history, and more), shown as a stacked chart by category (click a bar to filter the table below it) plus a filterable, exportable table. Pick a year or search to load every record for that choice. Flagged shows records that say something is wrong, such as a cleared log or a moved clock, and why. Station copy times are set by this station while copying files, so they start hidden."
             },
         ]
     },
@@ -17816,20 +17816,16 @@ function _caseTimelineTruncationText(cache) {
     }
     return parts.join(' ');
 }
-const CASE_TIMELINE_SOURCE_BADGE = {
-    macb: 'bg-info text-dark', parsed_artifact: 'bg-secondary',
-};
 const CASE_TIMELINE_SOURCE_LABEL = {
     macb: 'Filesystem', parsed_artifact: 'Artifact',
 };
-// Same sources as the badges above, as real hex values for Chart.js
-// (Bootstrap's actual default palette for info/secondary) - kept as a
-// separate map rather than deriving from the badge classes so the chart
-// never depends on parsing a computed CSS color at render time.
-const CASE_TIMELINE_SOURCE_COLOR = {
-    macb: '#0dcaf0', parsed_artifact: '#6c757d',
+// One fixed colour per category (never by rank), checked for colour-blind
+// separation on this background. File times are the bulk of most cases and stay grey.
+const CASE_TIMELINE_CATEGORY_COLOR = {
+    'Communications': '#3987e5', 'Web Activity': '#d95926', 'Social Media': '#199e70',
+    'Programs': '#c98500', 'Logons & Accounts': '#d55181', 'Files Opened': '#008300',
+    'Device & System': '#9085e9', 'Filesystem': '#7b8794',
 };
-const CASE_TIMELINE_SOURCES = ['macb', 'parsed_artifact'];
 // Category filter (2026-09-01) - lets an examiner narrow a phone's timeline
 // down to just Communications/Web Activity/Social Media instead of scanning
 // every raw activity string by eye. The category itself is computed server-
@@ -17837,10 +17833,6 @@ const CASE_TIMELINE_SOURCES = ['macb', 'parsed_artifact'];
 // rides along in each event's own "category" field - this is presentation-
 // only (a badge color + the quick-filter buttons' own hardcoded category
 // lists), never a second copy of the classification logic itself.
-const CASE_TIMELINE_CATEGORY_BADGE = {
-    'Communications': 'bg-primary', 'Web Activity': 'bg-warning text-dark',
-    'Social Media': 'bg-success', 'Device & System': 'bg-secondary', 'Filesystem': 'bg-info text-dark',
-};
 // Spelled-out labels for the single-letter MACB codes and the raw
 // artifact_type strings, used only when rendering the interactive table -
 // the underlying data (and the PDF/HTML report's own Filesystem Timeline
@@ -17932,6 +17924,8 @@ async function _buildCaseTimeline(body, key) {
     // file from the CURRENT case, producing a download labelled case B
     // containing case A's evidence.
     caseTimelineCache = null;
+    caseTimelineScope = null;
+    caseTimelineFlaggedOnly = false;
     caseTimelineCacheKey = null;
     caseTimelineBuiltAt = null;
     _caseTimelineUpdateBuiltLabel();
@@ -17961,7 +17955,7 @@ async function _buildCaseTimeline(body, key) {
         _caseTimelineUpdateBuiltLabel();
         renderCaseTimelineCategoryFilters(data.categories || []);
         populateCaseTimelineEvidenceFilter(data.events);
-        populateCaseTimelineYearFilter(data.events);
+        populateCaseTimelineYearFilter(data);
         populateCaseTimelineContactFilter(data.contacts || []);
         renderCaseTimeline();
     } catch (err) {
@@ -18002,7 +17996,7 @@ function renderCaseTimelineCategoryFilters(categories) {
     host.innerHTML = '';
     (categories || []).forEach((category) => {
         const label = document.createElement('label');
-        label.className = 'text-subtle me-3';
+        label.className = 'text-subtle case-timeline-chip';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.className = 'form-check-input me-1 case-timeline-category-check';
@@ -18010,6 +18004,7 @@ function renderCaseTimelineCategoryFilters(categories) {
         cb.checked = !previouslyUnchecked.has(category);
         cb.onchange = () => renderCaseTimeline();
         label.appendChild(cb);
+        label.appendChild(_caseTimelineSwatch(category));
         label.appendChild(document.createTextNode(category));  // server-supplied label - text node only
         host.appendChild(label);
     });
@@ -18065,10 +18060,14 @@ function populateCaseTimelineEvidenceFilter(events) {
 // year is picked - a hierarchical drill-down (year, then month within it),
 // not an independent "every March across every year" filter, which would be
 // a different, more surprising feature.
-function populateCaseTimelineYearFilter(events) {
+function populateCaseTimelineYearFilter(data) {
     const yearSel = document.getElementById('caseTimelineYearSelect');
     if (!yearSel) return;
-    const years = [...new Set(events.map((e) => new Date(e.timestamp * 1000).getFullYear()))].sort((a, b) => b - a);
+    // The server's list includes years whose records did not all fit.
+    const years = [...new Set([
+        ...data.events.map((e) => new Date(e.timestamp * 1000).getFullYear()),
+        ...((data.truncation_reasons || {}).years || []),
+    ])].sort((a, b) => b - a);
     yearSel.innerHTML = '';
     const allOpt = document.createElement('option');
     allOpt.value = '__all__';
@@ -18136,7 +18135,10 @@ function pickTimelineGranularity(minTs, maxTs) {
     if (spanSeconds <= 2 * DAY) return 'hour';
     if (spanSeconds <= 60 * DAY) return 'day';
     if (spanSeconds <= 2 * 365 * DAY) return 'week';
-    return 'month';
+    // 15 years of months is 180 bars. One wrong clock (1980, 2098) used to
+    // stretch a case into hundreds of hairlines; Zoom In reaches the months.
+    if (spanSeconds <= 15 * 365 * DAY) return 'month';
+    return 'year';
 }
 
 function timelineBucketStart(epochMs, granularity) {
@@ -18146,6 +18148,7 @@ function timelineBucketStart(epochMs, granularity) {
     if (granularity === 'day') return d;
     if (granularity === 'week') { d.setDate(d.getDate() - d.getDay()); return d; } // week starts Sunday
     d.setDate(1); // month
+    if (granularity === 'year') d.setMonth(0);
     return d;
 }
 
@@ -18154,6 +18157,7 @@ function timelineBucketEnd(start, granularity) {
     if (granularity === 'hour') d.setHours(d.getHours() + 1);
     else if (granularity === 'day') d.setDate(d.getDate() + 1);
     else if (granularity === 'week') d.setDate(d.getDate() + 7);
+    else if (granularity === 'year') d.setFullYear(d.getFullYear() + 1);
     else d.setMonth(d.getMonth() + 1);
     return d;
 }
@@ -18162,6 +18166,7 @@ function timelineBucketLabel(start, granularity) {
     if (granularity === 'hour') return start.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric' });
     if (granularity === 'day') return start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
     if (granularity === 'week') return `Wk of ${start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+    if (granularity === 'year') return String(start.getFullYear());
     return start.toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
 }
 
@@ -18187,7 +18192,7 @@ function renderCaseTimelineChart(rows) {
     const granularity = pickTimelineGranularity(minTs, maxTs);
     caseTimelineGranularity = granularity;
 
-    const bucketMap = new Map(); // bucket-start epoch ms -> {start, end, label, counts:{source:n}, suspiciousCount}
+    const bucketMap = new Map(); // bucket-start epoch ms -> {start, end, label, counts:{category:n}, suspiciousCount}
     rows.forEach((e) => {
         const start = timelineBucketStart(e.timestamp * 1000, granularity);
         const key = start.getTime();
@@ -18195,7 +18200,7 @@ function renderCaseTimelineChart(rows) {
             bucketMap.set(key, { start, end: timelineBucketEnd(start, granularity), label: timelineBucketLabel(start, granularity), counts: {}, suspiciousCount: 0 });
         }
         const bucket = bucketMap.get(key);
-        bucket.counts[e.source] = (bucket.counts[e.source] || 0) + 1;
+        bucket.counts[e.category] = (bucket.counts[e.category] || 0) + 1;
         if (e.suspicious) bucket.suspiciousCount += 1;
     });
     // EMPTY BUCKETS ARE FILLED IN (2026-09-15). bucketMap only ever held
@@ -18238,10 +18243,11 @@ function renderCaseTimelineChart(rows) {
     // so the chart shows which period the table below is showing.
     const sel = caseTimelineBucketFilter;
     const isSelected = (b) => !sel || b.start.getTime() / 1000 === sel.start;
-    const datasets = CASE_TIMELINE_SOURCES.map((src) => ({
-        label: CASE_TIMELINE_SOURCE_LABEL[src],
-        data: caseTimelineBuckets.map((b) => b.counts[src] || 0),
-        backgroundColor: caseTimelineBuckets.map((b) => CASE_TIMELINE_SOURCE_COLOR[src] + (isSelected(b) ? '' : '40')),
+    const datasets = (caseTimelineCache.categories || []).map((category) => ({
+        label: category,
+        data: caseTimelineBuckets.map((b) => b.counts[category] || 0),
+        backgroundColor: caseTimelineBuckets.map((b) => _caseTimelineColor(category) + (isSelected(b) ? '' : '40')),
+        maxBarThickness: 48,
         // Thin bars are hard to hit with a finger - let the click land on the
         // whole category slot, not just the drawn bar.
         categoryPercentage: 1.0, barPercentage: 0.85,
@@ -18253,7 +18259,7 @@ function renderCaseTimelineChart(rows) {
         // Refreshed on reuse - the chart object outlives a case switch, and a
         // stale "Incomplete" banner on a complete case is its own small lie.
         if (caseTimelineChart.options.plugins && caseTimelineChart.options.plugins.title) {
-            caseTimelineChart.options.plugins.title.display = !!(caseTimelineCache && caseTimelineCache.truncated);
+            caseTimelineChart.options.plugins.title.display = _caseTimelineIncomplete();
         }
         caseTimelineChart.update();
         return;
@@ -18272,7 +18278,7 @@ function renderCaseTimelineChart(rows) {
             onHover: (evt, elements) => { if (evt.native && evt.native.target) evt.native.target.style.cursor = elements.length ? 'pointer' : 'default'; },
             scales: {
                 x: { stacked: true, ticks: { color: '#94a3b8', maxRotation: 0, autoSkip: true }, grid: { display: false } },
-                y: { stacked: true, beginAtZero: true, ticks: { color: '#94a3b8', precision: 0 }, grid: { color: 'rgba(255,255,255,0.06)' } },
+                y: { stacked: true, beginAtZero: true, grace: '10%', ticks: { color: '#94a3b8', precision: 0 }, grid: { color: 'rgba(255,255,255,0.06)' } },
             },
             plugins: {
                 // The legend is the colour swatch on each source checkbox above
@@ -18288,18 +18294,20 @@ function renderCaseTimelineChart(rows) {
                 // an artefact of the walk. Whoever reads the picture has to
                 // see the caveat in the picture.
                 title: {
-                    display: !!(caseTimelineCache && caseTimelineCache.truncated),
-                    text: 'Incomplete - not every event in this case is plotted (see the note below the table)',
+                    display: _caseTimelineIncomplete(),
+                    text: 'Incomplete, see the note below',
                     color: '#fbbf24',
                     font: { size: 11, weight: 'normal' },
                     padding: { top: 0, bottom: 6 },
                 },
                 tooltip: {
+                    filter: (item) => item.raw > 0,
+                    itemSort: (a, b) => b.raw - a.raw,
                     callbacks: {
                         title: (items) => (items[0] ? caseTimelineBuckets[items[0].dataIndex]?.label : '') || '',
                         afterBody: (items) => {
                             const b = items[0] ? caseTimelineBuckets[items[0].dataIndex] : null;
-                            return b && b.suspiciousCount ? [`⚠ ${b.suspiciousCount} suspicious event(s) in this bucket`] : [];
+                            return b && b.suspiciousCount ? [`⚠ ${b.suspiciousCount} flagged event(s) here`] : [];
                         },
                     },
                 },
@@ -18316,8 +18324,7 @@ function renderCaseTimelineChart(rows) {
             },
         },
         // A small red dot above any bucket containing a "suspicious" event
-        // (currently just an EVTX 1102 audit-log-cleared record - see
-        // CASE_TIMELINE_SUSPICIOUS_ARTIFACT_TYPES in routes/reporting.py).
+        // (see _timeline_flag() in routes/reporting.py).
         // A plain Chart.js plugin, not a new dependency - reads
         // caseTimelineBuckets fresh on every draw, so it stays correct
         // across both chart creation and every later .update() call with no
@@ -18366,7 +18373,6 @@ function _caseTimelineActiveFilterSummary() {
             parts.push(`${label} limited to: ${boxes.filter((b) => b.checked).map((b) => b.value).join(', ') || '(none)'}`);
         }
     };
-    described('.case-timeline-source-check', 'Sources');
     described('.case-timeline-category-check', 'Categories');
     const selects = [
         ['caseTimelineEvidenceSelect', 'Evidence item'],
@@ -18383,6 +18389,7 @@ function _caseTimelineActiveFilterSummary() {
     });
     const searchEl = document.getElementById('caseTimelineSearchInput');
     if (searchEl && searchEl.value.trim()) parts.push(`Search: "${searchEl.value.trim()}"`);
+    if (caseTimelineFlaggedOnly) parts.push('Flagged records only');
     if (caseTimelineZoomStack.length) {
         parts.push(`Zoomed to: ${caseTimelineZoomStack.map((z) => z.label).join(' > ')}`);
     }
@@ -18408,6 +18415,108 @@ function setCaseTimelineCategoryFilter(categories) {
         el.checked = categories === null || categories.includes(el.value);
     });
     renderCaseTimeline();
+}
+
+function _caseTimelineColor(category) {
+    return CASE_TIMELINE_CATEGORY_COLOR[category] || '#6c757d';
+}
+
+function _caseTimelineSwatch(category) {
+    const s = document.createElement('span');
+    s.className = 'ctl-swatch';
+    s.style.backgroundColor = _caseTimelineColor(category);
+    s.setAttribute('aria-hidden', 'true');
+    return s;
+}
+
+let caseTimelineFlaggedOnly = false;
+function toggleCaseTimelineFlagged() {
+    caseTimelineFlaggedOnly = !caseTimelineFlaggedOnly;
+    renderCaseTimeline();
+}
+
+function _renderCaseTimelineToggles(all) {
+    const flagged = all.filter((e) => e.flag).length;
+    const copied = all.filter((e) => e.station_time).length;
+    const btn = document.getElementById('caseTimelineFlaggedBtn');
+    if (btn) {
+        btn.style.display = flagged || caseTimelineFlaggedOnly ? '' : 'none';
+        btn.classList.toggle('active', caseTimelineFlaggedOnly);
+        btn.setAttribute('aria-pressed', String(caseTimelineFlaggedOnly));
+        btn.querySelector('.timeline-flag-count').textContent = flagged.toLocaleString();
+    }
+    const wrap = document.getElementById('caseTimelineCopyTimesWrap');
+    if (wrap) {
+        wrap.style.display = copied ? '' : 'none';
+        wrap.querySelector('.timeline-copy-count').textContent = copied.toLocaleString();
+    }
+}
+
+// --- Loading what the cap left out (2026-12-29) ---
+// A case past the cap holds only the newest records of its largest types. When
+// the examiner narrows to a period or searches, the records for exactly that
+// are fetched and merged in, so the narrowed view is complete. File times are
+// not fetched again: that would repeat the slow walk of every image.
+let caseTimelineScope = null; // null | {key, data, events, failed}
+
+function _caseTimelineScopeParams(zoom) {
+    const capped = ((caseTimelineCache && caseTimelineCache.truncation_reasons) || {}).capped_types || [];
+    if (!capped.length) return null;
+    let from = null, to = null;
+    if (caseTimelineYearFilter !== '__all__') {
+        const y = Number(caseTimelineYearFilter);
+        const m = caseTimelineMonthFilter === '__all__' ? null : Number(caseTimelineMonthFilter);
+        from = new Date(y, m || 0, 1).getTime() / 1000;
+        to = (m === null ? new Date(y + 1, 0, 1) : new Date(y, m + 1, 1)).getTime() / 1000;
+    }
+    const range = caseTimelineBucketFilter || zoom;
+    if (range) { from = range.start; to = range.end; }
+    if (from === null && !caseTimelineSearchTerms.length) return null;
+    const params = new URLSearchParams({ case_folder: activeCase.case_folder, file_times: '0' });
+    if (from !== null) { params.set('from', from); params.set('to', to); }
+    caseTimelineSearchTerms.forEach((t) => params.append('q', t));
+    return params.toString();
+}
+
+function _loadCaseTimelineScope(zoom) {
+    const key = _caseTimelineScopeParams(zoom);
+    if (!key) { caseTimelineScope = null; return; }
+    if (caseTimelineScope && caseTimelineScope.key === key) return;
+    const scope = { key, data: null, events: null, failed: false };
+    caseTimelineScope = scope;
+    fetch(`/api/cases/timeline?${key}`).then((res) => res.json()).then((data) => {
+        if (caseTimelineScope !== scope) return; // a newer choice replaced it
+        if (!data.success) throw new Error(data.error || 'Request failed.');
+        const have = new Set(caseTimelineCache.events.map((e) => e.id).filter(Boolean));
+        const added = data.events.filter((e) => !have.has(e.id));
+        scope.data = data;
+        scope.events = added.length
+            ? [...caseTimelineCache.events, ...added].sort((a, b) => b.timestamp - a.timestamp) : caseTimelineCache.events;
+        renderCaseTimeline();
+    }).catch(() => {
+        if (caseTimelineScope !== scope) return;
+        scope.failed = true; // the note keeps saying the view is incomplete
+        renderCaseTimeline();
+    });
+}
+
+function _caseTimelineEvents() {
+    return (caseTimelineScope && caseTimelineScope.events) || (caseTimelineCache && caseTimelineCache.events) || [];
+}
+
+// What is missing from the view on screen: the period's own record caps once
+// they are loaded, plus whatever the file-time walk left out.
+function _caseTimelineScopeData() {
+    const base = (caseTimelineCache && caseTimelineCache.truncation_reasons) || {};
+    const loaded = caseTimelineScope && caseTimelineScope.data ? caseTimelineScope.data.truncation_reasons : base;
+    const hidden = new Set([...document.querySelectorAll('.case-timeline-category-check:not(:checked)')].map((el) => el.value));
+    return { truncation_reasons: { ...base, capped_types: (loaded.capped_types || []).filter((c) => !hidden.has(c.category)) } };
+}
+
+function _caseTimelineIncomplete() {
+    if (!caseTimelineCache || !caseTimelineCache.truncated) return false;
+    const r = _caseTimelineScopeData().truncation_reasons;
+    return !!(r.by_walk_order || r.by_recency || r.capped_types.length);
 }
 
 // --- Paged rendering, search, sort, zoom (2026-11-21) ---
@@ -18436,7 +18545,7 @@ function _caseTimelineHay(e) {
     if (hay === undefined) {
         hay = [
             _caseTimelineActivityLabel(e), e.activity, e.detail, e.evidence_id, e.category,
-            e.content_preview, ...(e.counterparts || []).map((k) => caseTimelineContactLabel[k] || k),
+            e.content_preview, e.value, e.flag, ...(e.counterparts || []).map((k) => caseTimelineContactLabel[k] || k),
             ...(e.counterparts || []),
         ].filter(Boolean).join('\n').toLowerCase();
         caseTimelineHaystack.set(e, hay);
@@ -18513,7 +18622,7 @@ function _caseTimelineUpdateSortButton() {
 function resetCaseTimelineFilters() {
     const search = document.getElementById('caseTimelineSearchInput');
     if (search) search.value = '';
-    document.querySelectorAll('.case-timeline-source-check, .case-timeline-category-check').forEach((el) => { el.checked = true; });
+    document.querySelectorAll('.case-timeline-category-check').forEach((el) => { el.checked = true; });
     ['caseTimelineEvidenceSelect', 'caseTimelineYearSelect', 'caseTimelineContactSelect'].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.value = '__all__';
@@ -18521,6 +18630,9 @@ function resetCaseTimelineFilters() {
     populateCaseTimelineMonthFilter();
     caseTimelineBucketFilter = null;
     caseTimelineZoomStack = [];
+    caseTimelineFlaggedOnly = false;
+    const copyTimes = document.getElementById('caseTimelineCopyTimes');
+    if (copyTimes) copyTimes.checked = false;
     caseTimelineSortAsc = false;
     _caseTimelineUpdateSortButton();
     renderCaseTimeline();
@@ -18561,8 +18673,7 @@ function _buildCaseTimelineRows(e) {
     tsTd.textContent = _caseTimelineFormatTs(e.timestamp);
     tsTd.title = new Date(e.timestamp * 1000).toISOString().replace('.000Z', 'Z') + ' (UTC)';
 
-    // Type: source + category + flags. The category badge is skipped when it
-    // would only repeat the source ("Filesystem Filesystem" on every MACB row).
+    // Type: the category in its chart colour, then flags.
     const typeTd = document.createElement('td');
     typeTd.className = 'ctl-type';
     const addBadge = (cls, text, title) => {
@@ -18572,18 +18683,21 @@ function _buildCaseTimelineRows(e) {
         if (title) b.title = title;
         typeTd.appendChild(b);
     };
-    const srcLabel = CASE_TIMELINE_SOURCE_LABEL[e.source] || e.source;
-    addBadge(CASE_TIMELINE_SOURCE_BADGE[e.source] || 'bg-secondary', srcLabel);
-    if (e.category && e.category !== 'Filesystem') addBadge(CASE_TIMELINE_CATEGORY_BADGE[e.category] || 'bg-secondary', e.category);
+    const catEl = document.createElement('div');
+    catEl.className = 'ctl-cat';
+    catEl.appendChild(_caseTimelineSwatch(e.category));
+    catEl.appendChild(document.createTextNode(e.category || ''));
+    typeTd.appendChild(catEl);
     if (e.deleted) addBadge('bg-danger', 'Deleted');
     // A mobile-pull 'M' can be a genuine device-captured mtime rather than
     // the copy-time fallback (2026-08-29) - this badge is the only on-screen
     // way to tell the two apart.
     if (e.real_device_timestamp) addBadge('bg-success', 'Device Time', 'Captured directly from the device via adb shell right after the pull - not the file\'s copy-time.');
+    if (e.station_time) addBadge('bg-secondary', 'Copy Time', 'Set when this station copied or read the file, not by anything on the evidence.');
 
     const actTd = document.createElement('td');
     const activityLabel = _caseTimelineActivityLabel(e) || '';
-    _caseTimelineAppendHighlighted(actTd, e.suspicious ? `⚠ ${activityLabel}` : activityLabel);
+    _caseTimelineAppendHighlighted(actTd, e.suspicious ? `⚠ ${activityLabel}` : activityLabel, true);
 
     const detailTd = document.createElement('td');
     if (e.evidence_id) {
@@ -18596,10 +18710,24 @@ function _buildCaseTimelineRows(e) {
     if (e.source === 'macb') main.className = 'font-monospace'; // paths read best fixed-width; message text does not
     _caseTimelineAppendHighlighted(main, e.detail || '', e.source === 'macb');
     detailTd.appendChild(main);
+    const sub = (text, cls) => {
+        const div = document.createElement('div');
+        div.className = `ctl-sub ${cls}`;
+        _caseTimelineAppendHighlighted(div, text, true);
+        detailTd.appendChild(div);
+    };
+    // Message text waits behind its button. Any other record's own text is
+    // shown at once, with a button only when it runs past two lines.
+    const isMessage = e.category === 'Communications' || e.category === 'Social Media';
+    const inlineText = e.value || (isMessage ? '' : e.content_preview);
+    if (inlineText && inlineText !== e.detail) sub(inlineText, 'ctl-value');
+    const wantsButton = !!e.content_preview && (isMessage || e.content_preview.length > 160);
+    if (e.flag) sub(e.flag, 'ctl-flag');
+    if (e.time_is) sub(`Time shown: ${e.time_is}`, '');
 
     let previewRow = null;
     const hasContacts = e.counterparts && e.counterparts.length;
-    if (hasContacts || e.content_preview) {
+    if (hasContacts || wantsButton) {
         const meta = document.createElement('div');
         meta.className = 'ctl-sub d-flex flex-wrap align-items-center gap-2 mt-1';
         if (hasContacts) {
@@ -18610,7 +18738,7 @@ function _buildCaseTimelineRows(e) {
         }
         // e.content_preview: real message/email/note text (2026-09-07),
         // collapsed into its own row until asked for.
-        if (e.content_preview) {
+        if (wantsButton) {
             previewRow = document.createElement('tr');
             previewRow.style.display = 'none';
             const pTd = document.createElement('td');
@@ -18621,14 +18749,12 @@ function _buildCaseTimelineRows(e) {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'btn btn-xs btn-outline-info';
-            // "Message" only where the text is one; a web visit or a log line is not.
-            const isMessage = e.category === 'Communications' || e.category === 'Social Media';
             btn.title = isMessage ? 'Show this event\'s recovered message/email/note text' : 'Show the full recovered text of this event';
             btn.innerHTML = isMessage ? '<i class="bi bi-chat-left-text me-1"></i>Message' : '<i class="bi bi-card-text me-1"></i>Full text';
             btn.setAttribute('aria-expanded', 'false');
             btn.onclick = () => {
                 const open = previewRow.style.display === 'none';
-                previewRow.style.display = open ? 'table-row' : 'none';
+                previewRow.style.display = open ? '' : 'none';
                 btn.setAttribute('aria-expanded', String(open));
                 btn.classList.toggle('active', open);
             };
@@ -18644,28 +18770,63 @@ function _buildCaseTimelineRows(e) {
     return previewRow ? [tr, previewRow] : [tr];
 }
 
+const CASE_TIMELINE_RUN_SHOWN = 3;
+function _caseTimelineSameRun(a, b) {
+    return a.activity === b.activity && a.source === b.source && a.evidence_id === b.evidence_id
+        && Math.floor(a.timestamp) === Math.floor(b.timestamp) && !a.flag && !b.flag;
+}
+
+function _buildCaseTimelineRunRow(hidden) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 4;
+    td.className = 'ctl-run';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-xs btn-outline-light';
+    btn.textContent = `Show ${hidden.length.toLocaleString()} more at ${_caseTimelineFormatTs(hidden[0].timestamp).slice(11)}: ${_caseTimelineActivityLabel(hidden[0])}`;
+    btn.onclick = () => {
+        const frag = document.createDocumentFragment();
+        hidden.forEach((e) => _buildCaseTimelineRows(e).forEach((r) => frag.appendChild(r)));
+        tr.replaceWith(frag);
+    };
+    td.appendChild(btn);
+    tr.appendChild(td);
+    return tr;
+}
+
 function appendCaseTimelinePage() {
     const body = document.getElementById('caseTimelineBody');
     if (!body) return;
     const rows = caseTimelineFilteredRows;
     const end = Math.min(rows.length, caseTimelineRenderedCount + CASE_TIMELINE_PAGE_SIZE);
     const frag = document.createDocumentFragment();
-    for (let i = caseTimelineRenderedCount; i < end; i++) {
-        _buildCaseTimelineRows(rows[i]).forEach((r) => frag.appendChild(r));
+    let i = caseTimelineRenderedCount;
+    while (i < end) {
+        // Windows writes 200 usage records in one second, and a file copy
+        // touches 500 files. Past the first few they fold into one line.
+        let runEnd = i + 1;
+        while (runEnd < rows.length && _caseTimelineSameRun(rows[i], rows[runEnd])) runEnd += 1;
+        const shown = runEnd - i > CASE_TIMELINE_RUN_SHOWN + 2 ? CASE_TIMELINE_RUN_SHOWN : runEnd - i;
+        rows.slice(i, i + shown).forEach((e) => _buildCaseTimelineRows(e).forEach((r) => frag.appendChild(r)));
+        if (shown < runEnd - i) frag.appendChild(_buildCaseTimelineRunRow(rows.slice(i + shown, runEnd)));
+        i = runEnd;
     }
     body.appendChild(frag);
-    caseTimelineRenderedCount = end;
+    caseTimelineRenderedCount = i;
     _caseTimelineUpdateSummary();
 }
 
 function _caseTimelineUpdateSummary() {
     const total = caseTimelineFilteredRows.length;
     const loaded = caseTimelineCache ? caseTimelineCache.events.length : 0;
+    const day = (e) => _caseTimelineFormatTs(e.timestamp).slice(0, 10).replace(/-/g, '\u2011'); // no wrap inside a date
+    const [first, last] = total ? [caseTimelineFilteredRows[0], caseTimelineFilteredRows[total - 1]].map(day).sort() : [];
     const summary = document.getElementById('caseTimelineSummary');
     if (summary) {
         summary.textContent = loaded === 0 ? '' : total === 0 ? `0 of ${loaded.toLocaleString()} events match`
-            : `Showing ${caseTimelineRenderedCount.toLocaleString()} of ${total.toLocaleString()} matching`
-              + (total === loaded ? ' events' : ` (${loaded.toLocaleString()} loaded)`);
+            : `${caseTimelineRenderedCount.toLocaleString()} of ${total.toLocaleString()} events, `
+              + (first === last ? first : `${first} to ${last}`);
     }
     const more = document.getElementById('caseTimelineMore');
     if (more) {
@@ -18695,13 +18856,6 @@ function renderCaseTimeline() {
     const notesEl = document.getElementById('caseTimelineNotes');
     if (!body || !caseTimelineCache) return;
     _bindCaseTimelineScroll();
-    document.querySelectorAll('.ctl-swatch[data-source]').forEach((el) => {
-        el.style.backgroundColor = CASE_TIMELINE_SOURCE_COLOR[el.dataset.source] || '#6c757d';
-    });
-
-    const enabledSources = new Set(
-        [...document.querySelectorAll('.case-timeline-source-check:checked')].map((el) => el.value)
-    );
     const enabledCategories = new Set(
         [...document.querySelectorAll('.case-timeline-category-check:checked')].map((el) => el.value)
     );
@@ -18718,7 +18872,13 @@ function renderCaseTimeline() {
     caseTimelineSearchTerms = [...((searchEl && searchEl.value) || '').toLowerCase().matchAll(/"([^"]+)"|(\S+)/g)]
         .map((m) => (m[1] || m[2] || '').replace(/"/g, '')).filter(Boolean);
 
-    let rows = caseTimelineCache.events.filter((e) => enabledSources.has(e.source) && enabledCategories.has(e.category));
+    const zoom = caseTimelineZoomStack[caseTimelineZoomStack.length - 1];
+    _loadCaseTimelineScope(zoom);
+    const all = _caseTimelineEvents();
+    _renderCaseTimelineToggles(all);
+    const showCopyTimes = !!document.getElementById('caseTimelineCopyTimes')?.checked;
+    let rows = all.filter((e) => enabledCategories.has(e.category) && (showCopyTimes || !e.station_time)
+        && (!caseTimelineFlaggedOnly || e.flag));
     if (caseTimelineEvidenceFilter !== '__all__') {
         rows = rows.filter((e) => e.evidence_id === caseTimelineEvidenceFilter);
     }
@@ -18736,7 +18896,6 @@ function renderCaseTimeline() {
     if (caseTimelineSearchTerms.length) {
         rows = rows.filter((e) => { const hay = _caseTimelineHay(e); return caseTimelineSearchTerms.every((t) => hay.includes(t)); });
     }
-    const zoom = caseTimelineZoomStack[caseTimelineZoomStack.length - 1];
     if (zoom) rows = rows.filter((e) => e.timestamp >= zoom.start && e.timestamp < zoom.end);
     // The chart gets everything except the bar-click drill-down below, so
     // every bar stays clickable; pickTimelineGranularity() re-buckets from
@@ -18770,7 +18929,7 @@ function renderCaseTimeline() {
 
     if (notesEl) {
         const noteLines = [...(caseTimelineCache.notes || [])];
-        if (caseTimelineCache.truncated) noteLines.push(_caseTimelineTruncationText(caseTimelineCache));
+        if (_caseTimelineIncomplete()) noteLines.unshift(_caseTimelineTruncationText(_caseTimelineScopeData()));
         notesEl.textContent = noteLines.join(' ');
         notesEl.style.display = noteLines.length ? 'block' : 'none';
     }
@@ -18785,7 +18944,7 @@ function renderCaseTimeline() {
     if (timelineTable) timelineTable.classList.toggle('is-empty', rows.length === 0);
     if (rows.length === 0) {
         body.innerHTML = caseTimelineCache.events.length
-            ? '<tr><td colspan="4" class="text-subtle p-2">No timeline entries match the current filters.</td></tr>'
+            ? `<tr><td colspan="4" class="text-subtle p-2">${caseTimelineScope && !caseTimelineScope.data && !caseTimelineScope.failed ? 'Loading...' : 'No timeline entries match the current filters.'}</td></tr>`
             : '<tr><td colspan="4" class="text-subtle p-2">This case has no timeline events yet - they appear once an acquisition, mobile pull or artifact parse writes into the case.</td></tr>';
         _caseTimelineUpdateSummary();
         return;
@@ -18812,7 +18971,7 @@ function exportCaseTimelineCsv() {
     // only a browser-locale string with no zone, so the same row read
     // differently to an analyst elsewhere and could not be interpreted with
     // certainty from the file alone.
-    const header = ['Timestamp (UTC)', 'Timestamp (Local)', 'Source', 'Category', 'Activity', 'Detail', 'Contact(s)', 'Content Preview', 'Evidence ID', 'Deleted', 'Suspicious', 'Device Time'];
+    const header = ['Timestamp (UTC)', 'Timestamp (Local)', 'Source', 'Category', 'Activity', 'Detail', 'Contact(s)', 'Content Preview', 'Evidence ID', 'Deleted', 'Flagged Because', 'Time Shown Is', 'More'];
     const lines = [header];
     caseTimelineFilteredRows.forEach((e) => {
         const activityLabel = e.source === 'macb' ? _macbLabel(e.activity)
@@ -18825,8 +18984,9 @@ function exportCaseTimelineCsv() {
             CASE_TIMELINE_SOURCE_LABEL[e.source] || e.source,
             e.category || '',
             activityLabel || '', e.detail || '', contactLabel, e.content_preview || '', e.evidence_id || '',
-            e.deleted ? 'Yes' : 'No', e.suspicious ? 'Yes' : 'No',
-            e.real_device_timestamp ? 'Yes' : 'No',
+            e.deleted ? 'Yes' : 'No', e.flag || '',
+            e.time_is || (e.station_time ? 'copy time on this station' : e.real_device_timestamp ? 'read from the device' : ''),
+            e.value || '',
         ]);
     });
     let csvText = lines.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
@@ -18835,8 +18995,13 @@ function exportCaseTimelineCsv() {
     // assumption about which rows were dropped. See
     // _caseTimelineTruncationText() for why the old wording was worse than
     // no note at all.
-    if (caseTimelineCache && caseTimelineCache.truncated) {
-        csvText += csvCell('NOTE: ' + _caseTimelineTruncationText(caseTimelineCache)) + '\r\n';
+    if (_caseTimelineIncomplete()) {
+        csvText += csvCell('NOTE: ' + _caseTimelineTruncationText(_caseTimelineScopeData())) + '\r\n';
+    }
+    const copyTimes = caseTimelineFilteredRows.some((e) => e.station_time)
+        ? 0 : _caseTimelineEvents().filter((e) => e.station_time).length;
+    if (copyTimes) {
+        csvText += csvCell(`NOTE: ${copyTimes} file times that only show when this station copied or read the files are left out.`) + '\r\n';
     }
     // An export also silently inherited whatever filters were on screen, under
     // a filename that reads as the case's whole evidence timeline. A recipient

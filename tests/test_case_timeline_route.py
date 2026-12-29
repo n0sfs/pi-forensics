@@ -117,6 +117,8 @@ def test_communications_web_and_social_media_categories_assigned_correctly(clien
     # Deliberately-uncategorized type - must fall back to the safe generic
     # bucket, never be dropped from the timeline or crash the route.
     _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": os.path.join(case_folder, "SYSTEM")}, [
+        {"artifact_type": "registry_usb_history", "title": "USB stick", "url": "", "value": "1234",
+         "timestamp": 1786784400.0, "extra": {}},
         {"artifact_type": "registry_amcache", "title": "notepad.exe", "url": "", "value": "notepad.exe",
          "timestamp": 1786784400.0, "extra": {}},
     ])
@@ -124,12 +126,14 @@ def test_communications_web_and_social_media_categories_assigned_correctly(clien
     res = client.get(f"/api/cases/timeline?case_folder={case_folder}")
     data = res.get_json()
     assert data["success"] is True
-    assert data["categories"] == ["Communications", "Web Activity", "Social Media", "Device & System", "Filesystem"]
+    assert data["categories"] == ["Communications", "Web Activity", "Social Media", "Programs",
+                                  "Logons & Accounts", "Files Opened", "Device & System", "Filesystem"]
     by_activity = {r["activity"]: r["category"] for r in data["events"] if r["source"] == "parsed_artifact"}
     assert by_activity["leapp_sms_message"] == "Communications"
     assert by_activity["chrome_history"] == "Web Activity"
     assert by_activity["leapp_whatsapp_message"] == "Social Media"
-    assert by_activity["registry_amcache"] == "Device & System"
+    assert by_activity["registry_amcache"] == "Programs"
+    assert by_activity["registry_usb_history"] == "Device & System"
 
 
 def test_apple_export_types_get_the_same_category_as_their_native_counterpart(client, evidence_root):
@@ -489,7 +493,8 @@ def test_newer_system_events_do_not_push_out_older_messages(client, evidence_roo
     assert len(kinds) == 100
     assert data["truncated"] is True
     reasons = data["truncation_reasons"]
-    assert reasons["capped_types"] == [{"activity": "evtx_service_state_change", "shown": 88, "total": 300}]
+    assert reasons["capped_types"] == [{"activity": "evtx_service_state_change", "category": "Device & System",
+                                        "shown": 88, "total": 300}]
     assert reasons["years"] == [2023, 2014]
     times = [r["timestamp"] for r in data["events"]]
     assert times == sorted(times, reverse=True)
@@ -514,3 +519,47 @@ def test_a_narrowed_request_gets_the_whole_cap_for_what_it_asked(client, evidenc
     data = client.get(f"/api/cases/timeline?case_folder={case_folder}&from=1700000010&to=1700000020").get_json()
     assert [r["timestamp"] for r in data["events"]] == [1700000019.0 - i for i in range(10)]
     assert data["truncated"] is False
+
+
+def test_a_search_reaches_records_the_cap_left_out(client, evidence_root, monkeypatch):
+    monkeypatch.setattr(reporting_module, "CASE_TIMELINE_MAX_TOTAL_ENTRIES", 100)
+    case_folder = _busy_case(evidence_root)
+    url = f"/api/cases/timeline?case_folder={case_folder}"
+    assert "svc 5" not in {r["detail"] for r in client.get(url).get_json()["events"]}
+    data = client.get(f"{url}&file_times=0&q=SVC&q=5").get_json()
+    found = {r["detail"] for r in data["events"]}
+    assert "svc 5" in found and all("svc" in d and "5" in d for d in found)
+    assert data["truncated"] is False
+    # Wildcards are text here, not patterns.
+    assert client.get(f"{url}&file_times=0&q=%25").get_json()["events"] == []
+
+
+def _flag(artifact_type, title="", value="", **extra):
+    return reporting_module._timeline_flag(artifact_type, title, value, extra)
+
+
+def test_only_a_real_clock_change_is_flagged():
+    moved = _flag("evtx_time_changed", PreviousTime="2015-08-08 06:58:30.343750+00:00",
+                  NewTime="2015-08-08 16:58:30.139999+00:00")
+    assert "forward by 10 h" in moved
+    assert _flag("evtx_time_changed", PreviousTime="2015-08-08 06:58:30.34+00:00",
+                 NewTime="2015-08-08 06:58:30.99+00:00") is None
+    assert _flag("evtx_time_changed") is None
+    assert _flag("evtx_time_changed", PreviousTime="garbage", NewTime="2015-08-08 06:58:30") is None
+
+
+def test_flags_name_their_reason_and_routine_records_get_none():
+    assert "erased" in _flag("evtx_audit_log_cleared")
+    assert "PsExec" in _flag("evtx_service_installed", "Service Installed: PSEXESVC", "ImagePath=x")
+    assert _flag("evtx_service_installed", "Service Installed: DNS Server", "ImagePath=x") is None
+    assert _flag("chrome_history", "psexesvc") is None
+
+
+def test_a_row_says_what_its_time_means(client, evidence_root):
+    case_folder = _make_real_case(evidence_root)
+    _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": os.path.join(case_folder, "SYSTEM")}, [
+        {"artifact_type": "registry_shimcache", "title": "C:\\a.exe", "url": "", "value": "flag set",
+         "timestamp": 1500000000.0, "extra": {"timestamp_is": "file modified time, not run time"}}])
+    row = client.get(f"/api/cases/timeline?case_folder={case_folder}").get_json()["events"][0]
+    assert row["time_is"] == "file modified time, not run time"
+    assert "file modified time, not run time" in reporting_module._timeline_report_detail(row)

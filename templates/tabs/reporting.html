@@ -771,7 +771,7 @@
                                                          were added; the table renders in pages of CASE_TIMELINE_PAGE_SIZE
                                                          rows instead of all 6,000 at once. -->
                                                     <div class="d-flex align-items-center gap-2 mb-2 small text-subtle">
-                                                        <span>Filesystem (MACB) timestamps merged with parsed artifacts from every evidence item in this case.</span>
+                                                        <span>File times and parsed records from every evidence item in this case, in one list.</span>
                                                         <i class="bi bi-info-circle" style="cursor:help;" data-bs-toggle="tooltip" data-bs-placement="bottom" tabindex="0" role="button"
                                                            title="Every acquired image's MACB filesystem timeline (plus real file timestamps from a mobile pull/backup or Logical Acquisition folder), merged with parsed browser/registry/event-log/mobile-app artifacts - evidence pulled from the drive/phone itself, not examiner workflow entries (see the Case Notes &amp; Custody Log tab for those). A large image's MACB data can run to thousands of rows: search, or narrow by category, evidence item, year/month or contact. Click a bar in the chart to filter the table to that period, then Zoom In to re-plot the chart at a finer scale."></i>
                                                     </div>
@@ -803,14 +803,14 @@
                                                              `categories` list by renderCaseTimelineCategoryFilters() (2026-09-15),
                                                              never hardcoded here - a second copy of routes/reporting.py's
                                                              CASE_TIMELINE_CATEGORIES is the two-copies trap CLAUDE.md warns about. -->
-                                                        <label class="text-subtle case-timeline-chip"><input type="checkbox" class="form-check-input me-1 case-timeline-source-check" value="macb" checked onchange="renderCaseTimeline()"><span class="ctl-swatch" data-source="macb" aria-hidden="true"></span>Filesystem (MACB)</label>
-                                                        <label class="text-subtle case-timeline-chip"><input type="checkbox" class="form-check-input me-1 case-timeline-source-check" value="parsed_artifact" checked onchange="renderCaseTimeline()"><span class="ctl-swatch" data-source="parsed_artifact" aria-hidden="true"></span>Parsed Artifacts</label>
-                                                        <span class="vr text-secondary mx-1"></span>
                                                         <span id="caseTimelineCategoryFilters" style="display:contents;"></span>
-                                                        <span class="d-inline-flex gap-2 text-nowrap">
-                                                            <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(['Communications','Web Activity','Social Media'])">Phone Activity Only</button>
-                                                            <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(null)">All Categories</button>
-                                                        </span>
+                                                    </div>
+                                                    <div class="case-timeline-presets d-flex flex-wrap align-items-center gap-2 mb-2 small">
+                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(null)">All</button>
+                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(['Communications','Web Activity','Social Media'])">Phone activity</button>
+                                                        <button type="button" class="btn btn-xs btn-outline-light" onclick="setCaseTimelineCategoryFilter(['Web Activity','Programs','Logons &amp; Accounts','Files Opened'])">Computer activity</button>
+                                                        <button type="button" id="caseTimelineFlaggedBtn" class="btn btn-xs btn-outline-danger text-nowrap" style="display:none;" aria-pressed="false" onclick="toggleCaseTimelineFlagged()" title="Records that say something is wrong: a cleared log, a moved clock, malware, a watch list match"><i class="bi bi-flag me-1"></i>Flagged <span class="timeline-flag-count"></span></button>
+                                                        <label id="caseTimelineCopyTimesWrap" class="text-subtle" style="display:none;" title="Accessed and changed times set when this station copied or read the files. They say nothing about the evidence, so they start hidden."><input type="checkbox" id="caseTimelineCopyTimes" class="form-check-input me-1" onchange="renderCaseTimeline()">Station copy times (<span class="timeline-copy-count"></span>)</label>
                                                     </div>
                                                     <div class="case-timeline-chart-box border border-secondary rounded-2 mb-2 p-2 bg-app-dark"><canvas id="caseTimelineChart"></canvas></div>
                                                     <div id="caseTimelineZoomIndicator" class="small mb-2 d-none align-items-center flex-wrap gap-2">

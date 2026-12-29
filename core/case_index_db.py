@@ -321,12 +321,14 @@ def _redos_growth_worker(pattern_bytes, flags, out_queue):
         timings = []
         for length in REDOS_GROWTH_LENGTHS:
             data = unit * (length // len(unit)) + b"!"
-            start = _time.perf_counter()
+            # CPU time, not the clock: on a busy station the clock also
+            # counts the wait for a core, and refused good keyword lists.
+            start = _time.process_time()
             try:
                 list(compiled.finditer(data))
             except Exception:
                 pass
-            timings.append(_time.perf_counter() - start)
+            timings.append(_time.process_time() - start)
         results.append((unit, timings[0], timings[1]))
     out_queue.put(results)
 

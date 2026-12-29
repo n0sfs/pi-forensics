@@ -435,3 +435,55 @@ def test_root_manifest_without_manifest_path_is_still_listed(evidence_root):
     result = _collect_case_timeline([_make_event("PIXEL-02", "android_pull", output_destination=root)])
     assert {e["path"] for e in result["events"]} == {"/manifest.json"}
     assert not any("container manifest" in n for n in result["notes"])
+
+
+# --- Times this station set while copying (2026-12-29) ----------------------
+from routes import reporting as reporting_module  # noqa: E402
+
+
+def _logical_folder(evidence_root, count, tool="logical_acquisition"):
+    dest = os.path.join(evidence_root, "PC-01_logical")
+    os.makedirs(dest)
+    for i in range(count):
+        _touch(os.path.join(dest, f"f{i}.txt"), 1500000000 + i)
+        os.utime(os.path.join(dest, f"f{i}.txt"), (os.stat(dest).st_ctime, 1500000000 + i))
+    return _make_event("PC-01", tool, output_destination=dest, timestamp_start="2020-01-01 00:00:00")
+
+
+def test_copy_times_are_marked_and_real_modified_times_are_not(evidence_root):
+    events = _collect_case_timeline([_logical_folder(evidence_root, 1)])["events"]
+    assert {e["activity"]: e["station_time"] for e in events} == {"M": False, "A": True, "C": True}
+
+
+def test_copy_times_never_push_out_real_ones(evidence_root, monkeypatch):
+    """Copy times are always the newest, so the newest-first cut kept only them."""
+    monkeypatch.setattr(reporting_module, "TSK_MAX_TIMELINE_ENTRIES", 20)
+    monkeypatch.setattr(reporting_module, "TIMELINE_MIN_PER_FS_BUDGET", 20)
+    result = _collect_case_timeline([_logical_folder(evidence_root, 15)])
+    assert sum(1 for e in result["events"] if e["activity"] == "M") == 15
+    assert result["truncated"] is False
+
+
+def test_every_time_from_an_adb_pull_without_a_manifest_is_a_copy_time(evidence_root):
+    dest = os.path.join(evidence_root, "PHONE_android_pull")
+    os.makedirs(dest)
+    open(os.path.join(dest, "a.jpg"), "w").close()
+    event = _make_event("PHONE", "android_pull", output_destination=dest, timestamp_start="2020-01-01 00:00:00")
+    assert all(e["station_time"] for e in _collect_case_timeline([event])["events"])
+
+
+def test_an_unreadable_start_time_marks_nothing(evidence_root):
+    event = _logical_folder(evidence_root, 1)
+    event["timestamp_start"] = "unknown"
+    assert not any(e["station_time"] for e in _collect_case_timeline([event])["events"])
+
+
+def test_the_report_leaves_copy_times_out_and_says_so(evidence_root):
+    event = _logical_folder(evidence_root, 2)
+    case_folder = os.path.join(evidence_root, "CASE")
+    os.makedirs(case_folder)
+    with open(os.path.join(case_folder, "CASE_case.json"), "w") as f:
+        json.dump({"events": [event]}, f)
+    rows, _, notes, _, _ = reporting_module._build_enriched_case_timeline(case_folder, [event], station_times=False)
+    assert [r["activity"] for r in rows] == ["M", "M"]
+    assert any("Left out" in n and "copied" in n for n in notes)
