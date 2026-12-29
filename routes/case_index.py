@@ -217,6 +217,9 @@ def case_index_summary():
 PARSED_ARTIFACT_TYPE_LABELS = {
     "chrome_history": "Chrome/Chromium History", "chrome_downloads": "Chrome/Chromium Downloads",
     "chrome_bookmarks": "Chrome/Chromium Bookmarks", "chrome_cookies": "Chrome/Chromium Cookies",
+    "browser_search_term": "Browser: Search Term",
+    "browser_form_entry": "Browser: Web Form Entry",
+    "browser_saved_login": "Browser: Saved Login (no password)",
     "firefox_history": "Firefox History", "firefox_downloads": "Firefox Downloads",
     "firefox_bookmarks": "Firefox Bookmarks", "firefox_cookies": "Firefox Cookies",
     "safari_history": "Safari History", "safari_downloads": "Safari Downloads",
@@ -233,6 +236,15 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     "evtx_logon_success": "Event Log: Successful Logons", "evtx_logon_failure": "Event Log: Failed Logons",
     "evtx_process_creation": "Event Log: Process Creation", "evtx_account_created": "Event Log: Account Created",
     "evtx_service_installed": "Event Log: Service Installed", "evtx_audit_log_cleared": "Event Log: Audit Log Cleared",
+    "evtx_time_changed": "Event Log: System Time Changed",
+    "evtx_explicit_credentials": "Event Log: Logon With Other Credentials",
+    "evtx_audit_policy_changed": "Event Log: Audit Policy Changed",
+    "evtx_account_change": "Event Log: Account or Group Change",
+    "evtx_scheduled_task_change": "Event Log: Scheduled Task Change",
+    "evtx_remote_desktop_session": "Event Log: Remote Desktop Session",
+    "evtx_defender": "Event Log: Microsoft Defender",
+    "evtx_power_event": "Event Log: Startup, Shutdown or Sleep",
+    "evtx_powershell_script": "Event Log: PowerShell Script",
     # 2026-09-03: closing the "not globally unique" gap found while
     # building Live Collection USB's own live .evtx export (see
     # core/evtx_utils.py's EVENT_ID_ALLOWLIST comment).
@@ -247,6 +259,7 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     # about above.
     "registry_amcache": "Registry: Amcache Application Inventory",
     "prefetch_execution": "Prefetch: Program Execution",
+    "windows_program_launch": "Program Compatibility: Last Launch (Windows 11)",
     "recyclebin_deleted_file": "Recycle Bin: Deleted Files",
     "jumplist_automatic_entry": "Jump List: Automatic Destinations",
     "jumplist_custom_shortcut": "Jump List: Custom Destinations",
@@ -268,6 +281,7 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     "linux_ssh_authorized_key": "Linux: SSH Authorized Key",
     "linux_ssh_known_host": "Linux: SSH Known Host",
     "linux_ld_preload": "Linux: ld.so.preload Library",
+    "linux_package_change": "Linux: Software Installed or Removed",
     # URL Lists (2026-08-26) - a flagged match between a parsed browser
     # history/bookmark/download URL and a station-wide known-bad URL list
     # (e.g. an imported URLhaus feed).
@@ -448,10 +462,14 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     "windows_timeline_activity": "Windows Timeline (Activity History)",
     "srum_app_usage": "SRUM: Application Resource Usage",
     "srum_network_usage": "SRUM: Network Data Usage",
+    "srum_network_connection": "SRUM: Network Connection",
     "powershell_console_history": "PowerShell Console History",
     "firewall_connection_log": "Windows Firewall Connection Log",
     "macos_launchd_item": "macOS: LaunchAgent/LaunchDaemon (Persistence)",
     "macos_quarantine_event": "macOS: Downloaded File (Quarantine Event)",
+    "macos_software_install": "macOS: Software Installed",
+    "macos_privacy_permission": "macOS: Privacy Permission (TCC)",
+    "macos_app_usage": "macOS/iOS: App Usage (KnowledgeC)",
     "windows_scheduled_task": "Windows Scheduled Task",
     # Windows Search/WebCache/BITS (2026-09-01, tool-survey reconsidered +
     # newly-identified items) - all three are ESE-format (pyesedb-backed)

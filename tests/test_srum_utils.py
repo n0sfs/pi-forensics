@@ -1,126 +1,32 @@
-"""core/srum_utils.py - SRUM (SRUDB.dat) parsing, the first ESE/.edb-
-format artifact this app has ever parsed.
-
-Disclosed limitation, matching this module's own docstring: no genuine
-SRUDB.dat file was available this session to parse end-to-end (ESE/.edb
-has no simple text-based construction path, and no writer library exists
-in this ecosystem - pyesedb, like every other libyal binding this app
-uses, is read-only). Instead, this file verifies parse_srum_file()'s
-field-extraction/record-shaping/id-resolution/timestamp-conversion logic
-against a stand-in object mirroring pyesedb's real, live-confirmed API
-surface (pyesedb.file().open()/get_table_by_name(), a table's
-get_number_of_columns()/get_column(i).get_name()/get_number_of_records()/
-get_record(i), and a record's get_value_data_as_integer(idx)/
-get_value_data_as_floating_point(idx)/get_value_data_as_string(idx)/
-get_value_data(idx) - all confirmed via help()/dir() against the real
-installed package on the deployed Pi before this module was written) -
-matching tests/test_prefetch_utils.py's own established pattern for
-exactly this situation.
-
-Skipped (not failed) if libesedb-python isn't installed - a genuinely
-optional pip dependency.
-"""
+"""SRUM (SRUDB.dat) parsing."""
 import pytest
 
-pyesedb_real = pytest.importorskip("pyesedb", reason="libesedb-python not installed")
+pytest.importorskip("pyesedb", reason="libesedb-python not installed")
 
+import core.ese_utils as ese
 import core.srum_utils as su
+from tests.fake_ese import DATE, INT32, INT64, LARGE_BINARY, FakeDatabase, FakeTable
 
 
-class _FakeColumn:
-    def __init__(self, name):
-        self._name = name
-
-    def get_name(self):
-        return self._name
-
-
-class _FakeRecord:
-    def __init__(self, columns, row):
-        self._columns = columns
-        self._row = row
-
-    def _val(self, idx):
-        return self._row.get(self._columns[idx])
-
-    def get_value_data_as_integer(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, int) else None
-
-    def get_value_data_as_floating_point(self, idx):
-        v = self._val(idx)
-        return float(v) if isinstance(v, (int, float)) else None
-
-    def get_value_data_as_string(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, str) else None
-
-    def get_value_data(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, bytes) else None
+@pytest.fixture
+def tables(monkeypatch):
+    db = FakeDatabase()
+    monkeypatch.setattr(ese.pyesedb, 'file', lambda: db)
+    yield db.tables
+    assert db.closed or db.path is None
 
 
-class _FakeTable:
-    def __init__(self, columns, rows):
-        self._columns = columns
-        self._rows = rows
-
-    def get_number_of_columns(self):
-        return len(self._columns)
-
-    def get_column(self, i):
-        return _FakeColumn(self._columns[i])
-
-    def get_number_of_records(self):
-        return len(self._rows)
-
-    def get_record(self, i):
-        return _FakeRecord(self._columns, self._rows[i])
+_USAGE = {'AutoIncId': INT32, 'TimeStamp': DATE, 'AppId': INT32, 'UserId': INT32, 'FaceTime': INT64,
+          'ForegroundBytesRead': INT64, 'ForegroundBytesWritten': INT64, 'BackgroundBytesRead': INT64}
+_NETWORK = {'TimeStamp': DATE, 'AppId': INT32, 'UserId': INT32, 'BytesSent': INT64, 'BytesRecvd': INT64}
+_WHEN = 43132.5  # 2018-02-01 12:00 UTC
+_SID = bytes.fromhex('010500000000000515000000010000000200000003000000e9030000')
 
 
-class _FakeEsedbFile:
-    """Stands in for a real pyesedb.file() instance. Reads its own tables
-    from the module-level _FAKE_TABLES dict a test sets up before calling
-    parse_srum_file() - the real class has no constructor args (a real
-    caller does pyesedb.file() then .open(path) separately), so per-test
-    configuration has to happen through a side channel like this, mirroring
-    tests/test_prefetch_utils.py's own use of a mutated class attribute
-    for verification (opened_path) - just extended to real per-test data."""
-    opened_path = None
-    open_should_raise = False
-
-    def open(self, path):
-        _FakeEsedbFile.opened_path = path
-        if _FakeEsedbFile.open_should_raise:
-            raise IOError("not a valid ESE database")
-
-    def close(self):
-        pass
-
-    def get_table_by_name(self, name):
-        return _FAKE_TABLES.get(name)
-
-
-_FAKE_TABLES = {}
-
-
-@pytest.fixture(autouse=True)
-def _reset_fake_state(monkeypatch):
-    global _FAKE_TABLES
-    _FAKE_TABLES = {}
-    _FakeEsedbFile.opened_path = None
-    _FakeEsedbFile.open_should_raise = False
-    monkeypatch.setattr(su.pyesedb, "file", _FakeEsedbFile)
-    yield
-
-
-def _id_map_table(rows):
-    """rows: [(id_index, id_blob_string_or_None, id_blob_bytes_or_None), ...]"""
-    columns = ['IdType', 'IdIndex', 'IdBlob']
-    table_rows = []
-    for id_index, blob_str, blob_bytes in rows:
-        table_rows.append({'IdType': 0, 'IdIndex': id_index, 'IdBlob': blob_str if blob_str is not None else blob_bytes})
-    return _FakeTable(columns, table_rows)
+def _ids(**blobs):
+    rows = [{'IdType': b'\x00', 'IdIndex': int(k[1:]), 'IdBlob': v if isinstance(v, bytes) else (v + '\0').encode('utf-16-le')}
+            for k, v in blobs.items()]
+    return FakeTable({'IdIndex': INT32, 'IdBlob': LARGE_BINARY}, rows)
 
 
 def test_ole_automation_date_to_unix_known_reference_value():
@@ -153,115 +59,47 @@ def test_ole_automation_date_to_unix_handles_none_and_zero():
     assert su.ole_automation_date_to_unix(-5) is None
 
 
-def test_parse_srum_file_resolves_app_and_user_and_converts_timestamp(tmp_path):
-    _FAKE_TABLES[su.SRUM_ID_MAP_TABLE_NAME] = _id_map_table([
-        (10, None, 'C:\\Program Files\\Chrome\\chrome.exe\x00'.encode('utf-16-le')),
-        (20, 'S-1-5-21-1111111111-2222222222-3333333333-1001', None),
-    ])
-    ts = 46246.5  # a real-shaped OLE Automation Date
-    app_columns = ['AutoIncId', 'TimeStamp', 'AppId', 'UserId', 'ForegroundCycleTime', 'BackgroundCycleTime',
-                   'ForegroundBytesRead', 'ForegroundBytesWritten', 'BackgroundBytesRead', 'BackgroundBytesWritten']
-    _FAKE_TABLES[su.SRUM_APP_RESOURCE_TABLE_GUID] = _FakeTable(app_columns, [
-        {'AutoIncId': 1, 'TimeStamp': ts, 'AppId': 10, 'UserId': 20,
-         'ForegroundCycleTime': 5000, 'BackgroundCycleTime': 100,
-         'ForegroundBytesRead': 2048, 'ForegroundBytesWritten': 512,
-         'BackgroundBytesRead': 0, 'BackgroundBytesWritten': 0},
-    ])
-
-    records = su.parse_srum_file(str(tmp_path / su.SRUM_FILENAME))
-    assert len(records) == 1
-    r = records[0]
-    assert r["artifact_type"] == "srum_app_usage"
-    assert r["title"] == 'C:\\Program Files\\Chrome\\chrome.exe'
-    assert r["timestamp"] == su.ole_automation_date_to_unix(ts)
-    assert r["extra"]["user"] == 'S-1-5-21-1111111111-2222222222-3333333333-1001'
-    assert r["extra"]["foreground_cycle_time"] == 5000
-    assert r["extra"]["app_id"] == 10
-    assert _FakeEsedbFile.opened_path == str(tmp_path / su.SRUM_FILENAME)
+def test_application_usage_has_its_time_program_and_user(tables):
+    tables[su.SRUM_ID_MAP_TABLE_NAME] = _ids(i1='\\Device\\HarddiskVolume2\\Tools\\x.exe', i2=_SID)
+    tables[su.SRUM_APP_RESOURCE_TABLE_GUID] = FakeTable(_USAGE, [
+        {'TimeStamp': _WHEN, 'AppId': 1, 'UserId': 2, 'FaceTime': 853 * 10**7, 'ForegroundBytesRead': 1000,
+         'BackgroundBytesRead': 234, 'ForegroundBytesWritten': b'********'}])
+    (r,) = su.parse_srum_file('SRUDB.dat')
+    assert (r['artifact_type'], r['title'], r['timestamp']) == ('srum_app_usage', 'x.exe', 1517486400.0)
+    assert r['value'] == 'on screen 14 min 13 s, read 1,234 bytes, wrote ? bytes'
+    assert r['extra']['user'] == 'S-1-5-21-1-2-3-1001'
+    assert r['extra']['application'].endswith('\\Tools\\x.exe')
+    assert 'end of the recorded period' in r['extra']['timestamp_is']
 
 
-def test_parse_srum_file_network_usage_table(tmp_path):
-    _FAKE_TABLES[su.SRUM_ID_MAP_TABLE_NAME] = _id_map_table([
-        (5, None, 'firefox.exe\x00'.encode('utf-16-le')),
-    ])
-    net_columns = ['AutoIncId', 'TimeStamp', 'AppId', 'UserId', 'InterfaceLuid', 'BytesSent', 'BytesRecvd']
-    _FAKE_TABLES[su.SRUM_NETWORK_TABLE_GUID] = _FakeTable(net_columns, [
-        {'AutoIncId': 1, 'TimeStamp': 46200.0, 'AppId': 5, 'UserId': None,
-         'InterfaceLuid': 12345, 'BytesSent': 90210, 'BytesRecvd': 555000},
-    ])
-
-    records = su.parse_srum_file(str(tmp_path / su.SRUM_FILENAME))
-    assert len(records) == 1
-    r = records[0]
-    assert r["artifact_type"] == "srum_network_usage"
-    assert r["title"] == 'firefox.exe'
-    assert r["extra"]["bytes_sent"] == 90210
-    assert r["extra"]["bytes_recvd"] == 555000
-    assert r["extra"]["user"] == "(unknown)"
+def test_network_usage_and_connections(tables):
+    tables[su.SRUM_ID_MAP_TABLE_NAME] = _ids(i1='!!vim.exe!2011/03/19:19:37:14!187828!')
+    tables[su.SRUM_NETWORK_TABLE_GUID] = FakeTable(_NETWORK, [
+        {'TimeStamp': _WHEN, 'AppId': 1, 'UserId': 9, 'BytesSent': 2048, 'BytesRecvd': 0}])
+    tables[su.SRUM_CONNECTIVITY_TABLE_GUID] = FakeTable(
+        {'TimeStamp': DATE, 'InterfaceLuid': INT64, 'ConnectedTime': INT32, 'ConnectStartTime': INT64},
+        [{'TimeStamp': _WHEN, 'InterfaceLuid': 71 << 48, 'ConnectedTime': 7266, 'ConnectStartTime': 131619600000000000}])
+    usage, connection = su.parse_srum_file('SRUDB.dat')
+    assert (usage['title'], usage['value']) == ('vim.exe', 'sent 2,048 bytes, received 0 bytes')
+    assert usage['extra']['user'] == '[unresolved id 9]'
+    assert connection['value'] == 'Wi-Fi connection, connected for 2 h 1 min'
+    assert connection['timestamp'] == 1517486400.0
 
 
-def test_parse_srum_file_unresolvable_id_falls_back_to_placeholder(tmp_path):
-    # No SruDbIdMapTable at all - AppId 99 can never resolve.
-    app_columns = ['AutoIncId', 'TimeStamp', 'AppId', 'UserId']
-    _FAKE_TABLES[su.SRUM_APP_RESOURCE_TABLE_GUID] = _FakeTable(app_columns, [
-        {'AutoIncId': 1, 'TimeStamp': 46200.0, 'AppId': 99, 'UserId': 1},
-    ])
-    records = su.parse_srum_file(str(tmp_path / su.SRUM_FILENAME))
-    assert len(records) == 1
-    assert records[0]["title"] == "[unresolved id 99]"
+def test_the_newest_rows_are_kept_when_a_table_is_over_the_limit(tables, monkeypatch):
+    monkeypatch.setattr(su, 'SRUM_MAX_RECORDS_PER_TABLE', 3)
+    tables[su.SRUM_NETWORK_TABLE_GUID] = FakeTable(_NETWORK, [
+        {'TimeStamp': _WHEN + i, 'AppId': 1, 'UserId': 1, 'BytesSent': i, 'BytesRecvd': 0} for i in range(10)])
+    assert [r['extra']['bytes_sent'] for r in su.parse_srum_file('SRUDB.dat')] == [7, 8, 9]
 
 
-def test_parse_srum_file_missing_network_table_is_not_an_error(tmp_path):
-    # Only the App Resource table exists - a real, possible partial-schema
-    # state (a different Windows build) that must degrade gracefully, not
-    # crash or silently produce zero results for the table that IS present.
-    app_columns = ['AutoIncId', 'TimeStamp', 'AppId', 'UserId']
-    _FAKE_TABLES[su.SRUM_APP_RESOURCE_TABLE_GUID] = _FakeTable(app_columns, [
-        {'AutoIncId': 1, 'TimeStamp': 46200.0, 'AppId': 1, 'UserId': 1},
-    ])
-    records = su.parse_srum_file(str(tmp_path / su.SRUM_FILENAME))
-    assert len(records) == 1
-    assert records[0]["artifact_type"] == "srum_app_usage"
+def test_a_file_without_the_tables_or_not_a_database_gives_nothing(tables):
+    assert su.parse_srum_file('SRUDB.dat') == []
+    assert su.parse_srum_file('x.broken') == []
 
 
-def test_parse_srum_file_neither_table_present_returns_empty(tmp_path):
-    records = su.parse_srum_file(str(tmp_path / su.SRUM_FILENAME))
-    assert records == []
-
-
-def test_parse_srum_file_open_failure_returns_empty_not_raises(tmp_path):
-    _FakeEsedbFile.open_should_raise = True
-    assert su.parse_srum_file(str(tmp_path / su.SRUM_FILENAME)) == []
-
-
-def test_parse_srum_file_caps_records_per_table(tmp_path):
-    app_columns = ['AutoIncId', 'TimeStamp', 'AppId', 'UserId']
-    rows = [{'AutoIncId': i, 'TimeStamp': 46200.0, 'AppId': 1, 'UserId': 1}
-            for i in range(su.SRUM_MAX_RECORDS_PER_TABLE + 250)]
-    _FAKE_TABLES[su.SRUM_APP_RESOURCE_TABLE_GUID] = _FakeTable(app_columns, rows)
-    records = su.parse_srum_file(str(tmp_path / su.SRUM_FILENAME))
-    assert len(records) == su.SRUM_MAX_RECORDS_PER_TABLE
-
-
-def test_decode_id_blob_binary_sid_falls_back_to_hex_summary():
-    # A real raw SID binary structure (revision, sub-auth count, 6-byte
-    # authority, 3x 4-byte sub-authorities, RID) - genuinely not readable
-    # UTF-16LE text. Verified directly against a standalone copy of this
-    # function before trusting it as a test fixture: this exact byte
-    # pattern decodes to mostly non-printable/undefined code points and
-    # correctly falls through to the hex-summary branch, unlike a naive
-    # bytes(range(N)) fixture, which turned out to decode into a string
-    # Python's own str.isprintable() still counts as "printable" (BMP
-    # combining marks/exotic-but-assigned code points) - a real, caught-
-    # before-shipping mistake in this test's own first draft.
-    sid_bytes = bytes([1, 5, 0, 0, 0, 0, 0, 5] + [21, 0, 0, 0] * 3 + [0xE9, 3, 0, 0])
-    result = su._decode_id_blob(None, sid_bytes)
-    assert result.startswith('0x')
-    assert 'binary' in result
-
-
-def test_decode_id_blob_prefers_string_getter_when_available():
-    assert su._decode_id_blob('C:\\real\\path.exe', b'ignored raw bytes') == 'C:\\real\\path.exe'
+def test_unknown_binary_identifiers_are_shown_as_hex():
+    assert su._decode_id_blob(bytes([1, 5, 0, 0, 0, 0, 0, 5]) + b'\x15\0\0\0' * 3).endswith('(binary)')
 
 
 def test_find_srum_files_matches_exact_basename_case_insensitively(tmp_path):

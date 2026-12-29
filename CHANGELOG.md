@@ -72,6 +72,14 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   line.
 
 ### Added
+- **More from evidence you already parse.** Browser scans add every visit (not just the last), search
+  terms, typed form text and sites with a saved login (never the password). Event Logs add Microsoft
+  Defender, Remote Desktop sessions, scheduled task and account changes, PowerShell scripts, use of
+  other credentials, time changes, startup and shutdown. Prefetch gives each of the last eight runs
+  and the program's path, and reads Windows 11's launched-program list. SRUM adds network connections.
+- **Three macOS sources:** app usage (knowledgeC), privacy permissions (TCC) and install history.
+- **Linux package logs** (dpkg, apt, dnf): what was installed or removed, when, and by whom.
+- **Windows XP Recycle Bin lists** (INFO2), and shortcuts that point to a network share or a folder.
 - Report export: optional redaction for PDF/HTML ("Redact before export" in Reporting > Export). Masks listed names/terms plus emails, phone numbers and Luhn-valid card numbers as `[REDACTED]` while keeping hashes, IPs and dates. Output is marked REDACTED COPY (banner + PDF footer), saved with a `_REDACTED` suffix, and the custody entry records only the replacement count, never the terms. JSON/CSV exports are refused while redaction is set.
 
 - **You can extend the VPN/Tor app list.** Pattern of Life's privacy-tools panel matches installed
@@ -232,7 +240,18 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 
 ### Fixed
 
-**Re-run Parse Registry Hives on every open Windows case.** See the next two entries.
+**Re-run Parse Registry Hives, Event Logs, SRUM, Windows Search, IE/Edge WebCache and Browser
+Artifacts on every open Windows case.** See the next entries.
+
+- **SRUM records have their times, and Windows Search and IE/Edge WebCache find records at all.** On
+  real files, SRUM gave no record a time and the other two scans came back empty.
+- **A cleared audit log is found.** Event 1102 was looked for under the wrong name and never matched.
+- **Busy event logs keep their newest events.** Each log stopped at its first 5,000 matches, so
+  frequent service messages could push out logons. The limit now applies to each type of event.
+- **Large evidence folders are searched to the end.** Several Windows scans stopped after 20,000 files,
+  and the Event Log scan after 20 logs, where Windows keeps about 400.
+- **Cookies and downloads from older Chrome versions are read,** and Firefox download paths on Linux
+  and macOS are whole.
 
 - **Shimcache, BAM, Amcache and ShellBags are read from real PCs.** These four found nothing, or only
   "(unreadable)", in a hive copied from a disk: the scan expected the layout a running Windows shows.

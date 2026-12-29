@@ -33,7 +33,7 @@ _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 CRYPTO_WALLET_MAX_CANDIDATES = 100
-CRYPTO_WALLET_MAX_WALKED = 20_000
+CRYPTO_WALLET_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 
 # Curated, not exhaustive - matches this project's existing curation
 # philosophy (Volatility3's plugin list, the Registry-hive key list,

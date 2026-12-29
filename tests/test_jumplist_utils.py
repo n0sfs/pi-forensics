@@ -448,3 +448,12 @@ def test_dispatch_uses_filename_override_not_path_basename(monkeypatch):
     monkeypatch.setattr(ju, "parse_jumplist_automatic", lambda p: calls.append(p) or [])
     ju.parse_jumplist_file("/tmp/xyz123.tmp", filename="real_app.automaticDestinations-ms")
     assert calls == ["/tmp/xyz123.tmp"]
+
+
+def test_an_entry_without_a_file_target_shows_the_listed_address(tmp_path):
+    path = str(tmp_path / f'aaaa{ju.JUMPLIST_AUTOMATIC_EXTENSION}')
+    destlist = [{'entry_number': 1, 'hostname': 'PC', 'modified': datetime.datetime(2026, 1, 1),
+                 'pin_status': -1, 'path': 'https://a.example/page'}]
+    _build_automatic_destinations_file(path, {'1': _build_lnk_bytes(target='', description='')}, destlist_entries=destlist)
+    (r,) = ju.parse_jumplist_automatic(path)
+    assert r['title'] == r['url'] == r['value'] == 'https://a.example/page'

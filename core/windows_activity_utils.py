@@ -78,7 +78,7 @@ _SQLITE_SIDECAR_SUFFIXES = ('-wal', '-shm')
 WINDOWS_ACTIVITY_FILENAMES = {WPNDATABASE_FILENAME, ACTIVITIESCACHE_FILENAME}
 
 WINDOWS_ACTIVITY_SCAN_MAX_CANDIDATES = 20
-WINDOWS_ACTIVITY_SCAN_MAX_WALKED = 20_000
+WINDOWS_ACTIVITY_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 WINDOWS_NOTIFICATION_MAX_ROWS = 3_000
 WINDOWS_TIMELINE_MAX_ROWS = 5_000
 
@@ -345,7 +345,7 @@ def _activity_timestamp(raw):
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        return float(raw) if raw else None  # 0 marks an activity with no end
     try:
         return float(raw)
     except (TypeError, ValueError):
@@ -392,7 +392,7 @@ def parse_activitiescache_file(path, filename=None):
                     "value": summary if summary else f"(activity type {row_dict.get('ActivityType')})",
                     "timestamp": start_ts,
                     "extra": {
-                        "activity_id": row_dict.get('Id'),
+                        "activity_id": row_dict['Id'].hex() if isinstance(row_dict.get('Id'), bytes) else row_dict.get('Id'),
                         "activity_type": row_dict.get('ActivityType'),
                         "activity_status": row_dict.get('ActivityStatus'),
                         "start_timestamp": start_ts,

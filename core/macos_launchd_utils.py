@@ -43,7 +43,7 @@ import os
 import plistlib
 import sqlite3
 
-from core.browser_artifacts import _open_sqlite_readonly
+from core.browser_artifacts import _open_sqlite_readonly, _plist_date_to_unix
 from core.evidence_walk import walk_evidence
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
@@ -72,7 +72,7 @@ def is_launchd_plist_candidate(name, containing_dir):
 def find_launchd_plist_files(root_dir):
     """Recursively finds real LaunchAgents/LaunchDaemons .plist files
     (matched by extension + immediate parent directory name) and
-    QuarantineEventsV2 databases anywhere under root_dir. Returns (paths, truncated)."""
+    the files in _BY_NAME anywhere under root_dir. Returns (paths, truncated)."""
     found = []
     walked = 0
     for root, dirs, files in walk_evidence(root_dir):
@@ -97,10 +97,6 @@ def find_launchd_plist_files(root_dir):
 QUARANTINE_FILENAME = 'com.apple.LaunchServices.QuarantineEventsV2'
 QUARANTINE_MAX_ROWS = 20_000
 _MAC_EPOCH_OFFSET = 978307200  # 2001-01-01 UTC
-
-
-def is_quarantine_candidate(name):
-    return name == QUARANTINE_FILENAME
 
 
 def parse_quarantine_file(path, filename=None):
@@ -140,14 +136,121 @@ def parse_quarantine_file(path, filename=None):
     return records
 
 
+# --- Installed software, privacy permissions, app usage ---
+
+def _record(artifact_type, title, value, timestamp, url='', **extra):
+    return {"artifact_type": artifact_type, "title": title or '(no name)', "url": url, "value": value,
+            "timestamp": timestamp, "extra": {k: v for k, v in extra.items() if v not in (None, '')}}
+
+
+def _mac_time(value):
+    return value + _MAC_EPOCH_OFFSET if isinstance(value, (int, float)) and value > 0 else None
+
+
+def _read_rows(path, table, columns, order, limit, where=''):
+    """Rows as dicts, with None for a column this macOS version lacks."""
+    try:
+        conn, cleanup = _open_sqlite_readonly(path)
+        try:
+            present = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if not present or order not in present:
+                return []
+            select = ', '.join(c if c in present else 'NULL' for c in columns)
+            return [dict(zip(columns, r)) for r in conn.execute(
+                f"SELECT {select} FROM {table} {where} ORDER BY {order} DESC LIMIT ?", (limit,))]
+        finally:
+            conn.close()
+            cleanup()
+    except (sqlite3.Error, UnicodeDecodeError) as e:
+        print(f"Warning: could not read {path}: {e}")
+        return []
+
+
+def parse_install_history_file(path, filename=None):
+    """/Library/Receipts/InstallHistory.plist: every installer and system
+    update that ran, with its time."""
+    try:
+        with open(path, 'rb') as f:
+            entries = plistlib.load(f)
+    except Exception as e:
+        print(f"Warning: could not read {path}: {e}")
+        return []
+    return [_record("macos_software_install", f"{e.get('displayName') or '(no name)'} {e.get('displayVersion') or ''}".strip(),
+                    f"Installed by {e.get('processName') or 'an unknown installer'}", _plist_date_to_unix(e.get('date')),
+                    packages=', '.join(map(str, e.get('packageIdentifiers') or []))[:500])
+            for e in (entries if isinstance(entries, list) else []) if isinstance(e, dict)]
+
+
+_TCC_NAMES = {
+    'SystemPolicyAllFiles': 'full disk access', 'ScreenCapture': 'screen recording', 'Accessibility': 'control of this computer',
+    'ListenEvent': 'keyboard monitoring', 'PostEvent': 'sending keystrokes', 'Microphone': 'microphone', 'Camera': 'camera',
+    'AddressBook': 'contacts', 'Calendar': 'calendar', 'Photos': 'photos', 'AppleEvents': 'control of other apps',
+    'SystemPolicyDesktopFolder': 'Desktop folder', 'SystemPolicyDocumentsFolder': 'Documents folder',
+    'SystemPolicyDownloadsFolder': 'Downloads folder', 'SystemPolicyRemovableVolumes': 'removable drives',
+    'SystemPolicyNetworkVolumes': 'network drives', 'Ubiquity': 'iCloud', 'Liverpool': 'iCloud (CloudKit)', 'Location': 'location',
+}
+
+
+def parse_tcc_file(path, filename=None):
+    """TCC.db: which app was allowed or refused the camera, microphone,
+    screen, full disk and so on."""
+    records = []
+    for r in _read_rows(path, 'access', ['service', 'client', 'allowed', 'auth_value', 'indirect_object_identifier', 'last_modified'],
+                        'last_modified', QUARANTINE_MAX_ROWS):
+        service = (r['service'] or '').removeprefix('kTCCService')
+        answer = r['auth_value'] if r['auth_value'] is not None else 2 if r['allowed'] else 0
+        target = r['indirect_object_identifier']
+        records.append(_record(
+            "macos_privacy_permission", r['client'],
+            f"{ {0: 'Refused', 2: 'Allowed', 3: 'Allowed (limited)'}.get(answer, 'Not decided')}: {_TCC_NAMES.get(service, service)}"
+            + (f" ({target})" if target and target != 'UNUSED' else ''),
+            float(r['last_modified']) if r['last_modified'] else None, service=service))
+    return records
+
+
+_KNOWLEDGE_STREAMS = {'/app/inFocus': 'In use', '/app/usage': 'In use', '/app/webUsage': 'Web use', '/app/install': 'App installed',
+                      '/safari/history': 'Safari page', '/device/isLocked': None, '/device/isPluggedIn': None}
+
+
+def parse_knowledgec_file(path, filename=None):
+    """knowledgeC.db (macOS, and iPhone full extractions): how long each app was
+    in front, Safari pages, and when the device was locked or charging."""
+    records = []
+    where = "WHERE ZSTREAMNAME IN (" + ', '.join(f"'{s}'" for s in _KNOWLEDGE_STREAMS) + ")"
+    for r in _read_rows(path, 'ZOBJECT', ['ZSTREAMNAME', 'ZVALUESTRING', 'ZVALUEINTEGER', 'ZSTARTDATE', 'ZENDDATE', 'ZSECONDSFROMGMT'],
+                        'ZSTARTDATE', KNOWLEDGEC_MAX_ROWS, where):
+        stream, subject, start, end = r['ZSTREAMNAME'], r['ZVALUESTRING'], _mac_time(r['ZSTARTDATE']), _mac_time(r['ZENDDATE'])
+        if stream.startswith('/device/'):
+            state = {'/device/isLocked': ('Unlocked', 'Locked'), '/device/isPluggedIn': ('Unplugged', 'Plugged in')}[stream]
+            subject, value = 'Device ' + state[1 if r['ZVALUEINTEGER'] else 0].lower(), ''
+        else:
+            value = _KNOWLEDGE_STREAMS[stream]
+        seconds = round(end - start) if start and end and end >= start else None
+        if seconds:
+            value = f"{value} for {seconds // 60} min {seconds % 60} s".strip() if seconds >= 60 else f"{value} for {seconds} s".strip()
+        records.append(_record("macos_app_usage", subject, value or subject, start,
+                               url=subject if stream == '/safari/history' and subject else '', stream=stream, end_timestamp=end,
+                               seconds=seconds, utc_offset_seconds=r['ZSECONDSFROMGMT']))
+    return records
+
+
+KNOWLEDGEC_MAX_ROWS = 40_000
+_BY_NAME = {
+    QUARANTINE_FILENAME: parse_quarantine_file,
+    'InstallHistory.plist': parse_install_history_file,
+    'TCC.db': parse_tcc_file,
+    'knowledgeC.db': parse_knowledgec_file,
+}
+
+
 def is_macos_artifact_candidate(name, containing_dir):
-    return is_quarantine_candidate(name) or is_launchd_plist_candidate(name, containing_dir)
+    return name in _BY_NAME or is_launchd_plist_candidate(name, containing_dir)
 
 
 def parse_macos_artifact_file(path, filename=None, evidence_path=None):
     name = filename or os.path.basename(path)
-    if is_quarantine_candidate(name):
-        return parse_quarantine_file(path, name)
+    if name in _BY_NAME:
+        return _BY_NAME[name](path, name)
     return parse_launchd_plist_file(path, name, evidence_path=evidence_path)
 
 
@@ -165,8 +268,12 @@ def _resolve_program_command(plist_data):
     program = plist_data.get('Program')
     args = plist_data.get('ProgramArguments')
     if isinstance(args, list) and args:
-        shown = args[:LAUNCHD_MAX_PROGRAM_ARGUMENTS_SHOWN]
-        cmd = ' '.join(str(a) for a in shown)
+        shown = [str(a) for a in args[:LAUNCHD_MAX_PROGRAM_ARGUMENTS_SHOWN]]
+        # With both keys, Program is what runs and the first argument is only
+        # the name it is given.
+        if program and shown[0] != str(program):
+            shown.insert(0, str(program))
+        cmd = ' '.join(shown)
         if len(args) > LAUNCHD_MAX_PROGRAM_ARGUMENTS_SHOWN:
             cmd += ' ...'
         return cmd

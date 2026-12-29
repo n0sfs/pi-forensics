@@ -625,3 +625,22 @@ def test_folder_scan_sorts_types_in_one_walk_and_reports_a_full_type(tmp_path, m
     found, gaps = la.find_linux_artifact_files(str(tmp_path), la.LINUX_ARTIFACT_DEFAULT_TYPES)
     assert sorted(k for k, _ in found) == ["passwd_account", "shell_history", "shell_history"]
     assert gaps == ["only the first 2 shell history files were read."]
+
+
+def test_package_logs(tmp_path):
+    apt = tmp_path / "var" / "log" / "apt"
+    apt.mkdir(parents=True)
+    (tmp_path / "history.log").write_text("Commandline: not apt\n")
+    (tmp_path / "dpkg.log").write_text("2023-11-14 10:00:00 startup archives unpack\n2023-11-14 10:00:01 install nmap:amd64 <none> 7.93\n"
+                                       "2023-11-14 10:00:02 status installed nmap:amd64 7.93\n2023-11-15 10:00:00 purge nmap:amd64 7.93 <none>\n")
+    (tmp_path / "dnf.rpm.log").write_text("2023-11-14T22:13:20+0000 SUBDEBUG Erased: wipe-0.23.x86_64\n")
+    with gzip.open(apt / "history.log.1.gz", "wt") as f:
+        f.write("\nStart-Date: 2023-11-14  10:00:00\nCommandline: apt install nmap\nRequested-By: ann (1000)\nEnd-Date: 2023-11-14  10:00:05\n")
+    found, _ = la.find_linux_artifact_files(str(tmp_path), ["package_log"])
+    assert len(found) == 3
+    records = [r for key, p in sorted(found, key=lambda f: f[1].rsplit("/", 1)[1]) for r in la.parse_linux_artifact(key, p)]
+    assert [(r["title"], r["value"]) for r in records] == [
+        ("wipe-0.23.x86_64", "Removed"), ("nmap:amd64", "Installed 7.93"), ("nmap:amd64", "Purged 7.93"),
+        ("apt install nmap", "Package manager command")]
+    assert records[0]["timestamp"] == 1700000000.0
+    assert records[-1]["extra"]["requested_by"] == "ann (1000)"

@@ -127,7 +127,7 @@ def test_parse_history_on_a_file_with_no_recognizable_tables_returns_empty_not_e
     conn.commit()
     conn.close()
     result = ba.parse_chrome_history_db(db_path)
-    assert result == {"history": [], "downloads": []}
+    assert result == {"history": [], "searches": [], "downloads": []}
 
 
 # --- Chrome Cookies ---
@@ -232,7 +232,7 @@ def test_parse_bookmarks_missing_roots_key_returns_empty(tmp_path):
 
 def test_dispatch_routes_by_exact_filename(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(ba, "parse_chrome_history_db", lambda p: calls.append(("history", p)) or {"history": [{"a": 1}], "downloads": []})
+    monkeypatch.setattr(ba, "parse_chrome_history_db", lambda p: calls.append(("history", p)) or {"history": [{"a": 1}], "searches": [], "downloads": []})
     monkeypatch.setattr(ba, "parse_chrome_cookies_db", lambda p: calls.append(("cookies", p)) or [{"b": 2}])
     monkeypatch.setattr(ba, "parse_chrome_bookmarks_json", lambda p: calls.append(("bookmarks", p)) or [{"c": 3}])
 
@@ -1079,3 +1079,89 @@ def test_one_badly_encoded_row_does_not_drop_the_rest(tmp_path):
     conn.close()
     titles = {r["title"] for r in ba.parse_browser_profile_file(str(p), "places.sqlite") if r["artifact_type"] == "firefox_history"}
     assert titles == {"t0", "b\ufffdd", "t2"}
+
+
+# --- 2026-12-29: one record per visit, searches, forms, saved logins, old schemas ---
+
+def _webkit(unix):
+    return ba.unix_to_webkit_time(unix)
+
+
+def _db(path, script, *inserts):
+    conn = sqlite3.connect(str(path))
+    conn.executescript(script)
+    for sql, rows in inserts:
+        conn.executemany(sql, rows)
+    conn.commit()
+    conn.close()
+    return str(path)
+
+
+def test_every_chrome_visit_is_a_record_and_pages_without_visits_are_kept(tmp_path):
+    path = _db(tmp_path / "History",
+               "CREATE TABLE urls(id INTEGER PRIMARY KEY, url, title, visit_count, last_visit_time);"
+               "CREATE TABLE visits(id INTEGER PRIMARY KEY, url, visit_time, transition);"
+               "CREATE TABLE keyword_search_terms(keyword_id, url_id, term);"
+               "CREATE TABLE downloads(id INTEGER PRIMARY KEY, full_path, url, start_time, received_bytes, total_bytes, state);",
+               ("INSERT INTO urls VALUES (?,?,?,?,?)", [(1, "https://a.example/?q=x", "A", 2, _webkit(200)), (2, "https://b.example/", "B", 1, _webkit(50))]),
+               ("INSERT INTO visits VALUES (?,?,?,?)", [(1, 1, _webkit(100), 0x30000001), (2, 1, _webkit(200), 0)]),
+               ("INSERT INTO keyword_search_terms VALUES (?,?,?)", [(1, 1, "how to x")]),
+               ("INSERT INTO downloads VALUES (?,?,?,?,?,?,?)", [(1, "/home/ann/f.exe", "http://c.example/f.exe", 300, 5, 5, 1)]))
+    records = ba.parse_browser_profile_file(path, "History")
+    visits = [(r["url"], r["timestamp"], r["value"]) for r in records if r["artifact_type"] == "chrome_history"]
+    assert visits == [("https://a.example/?q=x", 200.0, "2 visit(s)"),
+                      ("https://a.example/?q=x", 100.0, "2 visit(s), typed in the address bar"),
+                      ("https://b.example/", 50.0, "1 visit(s)")]
+    (term,) = [r for r in records if r["artifact_type"] == "browser_search_term"]
+    assert (term["title"], term["timestamp"]) == ("how to x", 200.0)
+    (download,) = [r for r in records if r["artifact_type"] == "chrome_downloads"]
+    assert (download["title"], download["timestamp"]) == ("f.exe", 300.0)
+
+
+def test_every_firefox_visit_is_a_record_and_download_paths_are_whole(tmp_path):
+    path = _db(tmp_path / "places.sqlite",
+               "CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url, title, visit_count, last_visit_date);"
+               "CREATE TABLE moz_historyvisits(id INTEGER PRIMARY KEY, place_id, visit_date, visit_type);"
+               "CREATE TABLE moz_anno_attributes(id INTEGER PRIMARY KEY, name);"
+               "CREATE TABLE moz_annos(id INTEGER PRIMARY KEY, place_id, anno_attribute_id, content, dateAdded);"
+               "INSERT INTO moz_anno_attributes VALUES (1, 'downloads/destinationFileURI');"
+               "INSERT INTO moz_places VALUES (1, 'https://a.example/', 'A', 2, 200000000);"
+               "INSERT INTO moz_historyvisits VALUES (1, 1, 100000000, 2), (2, 1, 200000000, 1);"
+               "INSERT INTO moz_annos VALUES (1, 1, 1, 'file:///home/ann/my%20file.zip', 1), (2, 1, 1, 'file:///C:/Users/ann/f.zip', 2);")
+    records = ba.parse_browser_profile_file(path, "places.sqlite")
+    assert [r["timestamp"] for r in records if r["artifact_type"] == "firefox_history"] == [200.0, 100.0]
+    assert [r["value"] for r in records if r["artifact_type"] == "firefox_downloads"] == ["C:/Users/ann/f.zip", "/home/ann/my file.zip"]
+
+
+def test_cookies_from_chrome_before_2018(tmp_path):
+    path = _db(tmp_path / "Cookies",
+               "CREATE TABLE cookies(creation_utc, host_key, name, value, path, expires_utc, secure, httponly);",
+               ("INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?)", [(_webkit(100), ".a.example", "id", "42", "/", 0, 1, 0)]))
+    (r,) = ba.parse_browser_profile_file(path, "Cookies")
+    assert (r["value"], r["timestamp"], r["extra"]["secure"]) == ("42", 100.0, True)
+
+
+def test_saved_logins_never_carry_a_password(tmp_path):
+    path = _db(tmp_path / "Login Data",
+               "CREATE TABLE logins(origin_url, username_value, password_value BLOB, date_created, times_used);",
+               ("INSERT INTO logins VALUES (?,?,?,?,?)", [("https://bank.example/", "ann", b"v10SECRET", _webkit(100), 3)]))
+    (r,) = ba.parse_browser_profile_file(path, "Login Data")
+    assert (r["title"], r["timestamp"]) == ("ann on https://bank.example/", 100.0)
+    assert "SECRET" not in repr(r)
+    firefox = tmp_path / "logins.json"
+    firefox.write_text(json.dumps({"logins": [{"hostname": "https://b.example", "encryptedPassword": "SECRET", "timeCreated": 100000}]}))
+    (r,) = ba.parse_browser_profile_file(str(firefox), "logins.json")
+    assert (r["url"], r["timestamp"]) == ("https://b.example", 100.0) and "SECRET" not in repr(r)
+
+
+def test_typed_form_text(tmp_path):
+    path = _db(tmp_path / "Web Data",
+               "CREATE TABLE autofill(name, value, date_created, date_last_used, count);"
+               "INSERT INTO autofill VALUES ('email', 'ann@example.com', 100, 200, 4);")
+    (r,) = ba.parse_browser_profile_file(path, "Web Data")
+    assert (r["title"], r["timestamp"], r["extra"]["first_used"]) == ("email: ann@example.com", 200.0, 100.0)
+    path = _db(tmp_path / "formhistory.sqlite",
+               "CREATE TABLE moz_formhistory(fieldname, value, timesUsed, firstUsed, lastUsed);"
+               "INSERT INTO moz_formhistory VALUES ('searchbar-history', 'cats', 1, 100000000, 200000000), ('city', 'Oslo', 1, 1, 1);")
+    assert [(r["artifact_type"], r["title"]) for r in ba.parse_browser_profile_file(path, "formhistory.sqlite")] == [
+        ("browser_search_term", "cats"), ("browser_form_entry", "city: Oslo")]

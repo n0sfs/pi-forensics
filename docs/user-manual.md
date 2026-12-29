@@ -491,17 +491,23 @@ a real folder or from inside an unmounted image — no extraction step required 
   the volume, including files created and deleted entirely between two `$MFT` snapshots, which leave
   no trace anywhere else on the volume.
 - **Event Logs** (`.evtx`) — a curated set of security-relevant event types: successful and
-  failed logons, process creation, account creation, service installation, and audit-log-cleared (a
-  classic anti-forensic indicator).
-- **Prefetch** (`.pf`) — which executables ran, how many times, and when.
+  failed logons (with how, and from which address), use of other credentials, process creation, account
+  and group changes, service installation and state, scheduled task changes, Remote Desktop sessions,
+  Microsoft Defender detections and switch-offs, PowerShell scripts, startup, shutdown and sleep,
+  system time changes, audit policy changes, and a cleared log (a classic anti-forensic indicator).
+  The newest 5,000 of each type are kept per log.
+- **Prefetch** (`.pf`) — which executables ran, from which path, how many times, and when: up to the
+  last eight runs, one record each. Windows 11's own list of launched programs
+  (`PcaAppLaunchDic.txt`) is read as well.
 - **Scheduled Tasks** (`System32\Tasks`) — each task's command, triggers, account, author, and whether it
   is hidden or disabled. Dated by the task file's modified time; the creation date written inside the task
   is shown separately, since whoever creates the task can set it to anything.
 - **Jump Lists** (`.automaticDestinations-ms`/`.customDestinations-ms`) — recently/frequently
   accessed files per application, with pin status and last-access time where available.
-- **Recycle Bin** (`$I*` metadata files) — a deleted file's original name, path, size, and
-  deletion time.
-- **LNK shortcuts** (`.lnk`) — target path, arguments, working directory, icon location, and the
+- **Recycle Bin** (`$I*` metadata files, and `INFO2` from Windows XP) — a deleted file's original name,
+  path, size, and deletion time.
+- **LNK shortcuts** (`.lnk`) — target path (including network shares and folders without a file path),
+  the drive's type and serial number, the computer the target was on, arguments, working directory, icon location, and the
   shortcut's own embedded timestamps. Parsed one file at a time, not scanned across a folder.
 - **Thumbcache** (`thumbcache_*.db`) — extracts every embedded thumbnail as a real, viewable image
   file. These can persist after the original photo or document has been deleted; the per-entry
@@ -517,8 +523,9 @@ a real folder or from inside an unmounted image — no extraction step required 
   made after Microsoft's January 2024 update will show much less activity history than a Windows 10
   image — that's a real change in what Windows itself records, not a parsing gap.
 - **SRUM** (`SRUDB.dat`) — one of the single highest-value modern Windows artifacts: per-application
-  network data usage and execution/timeline history, tracked over a rolling window, even for
-  applications that have since been uninstalled.
+  network data usage and execution/timeline history, and the networks the computer was connected to,
+  tracked over a rolling window, even for applications that have since been uninstalled. Windows writes
+  these about once an hour, so a time is when the use was recorded, not when the program started.
 - **PowerShell console history** (`ConsoleHost_history.txt` and similar) — every command typed at a
   PowerShell prompt, with multi-line pasted commands correctly reassembled into one entry. This file
   never records a timestamp at all — a real limitation of the format itself, not something missing
@@ -531,7 +538,7 @@ a real folder or from inside an unmounted image — no extraction step required 
   Windows itself extracted from inside it. Windows 11 moved this to a different (SQLite-based) format,
   not yet covered.
 - **Legacy Internet Explorer 10/11 and pre-Chromium Edge history/cookies**
-  (`WebCacheV01.dat`/`WebCacheV24.dat`) — a fourth browser family alongside the Chrome/Firefox/Safari
+  (`WebCacheV01.dat`/`WebCacheV24.dat`) — pages, downloads, cookies and site storage: a fourth browser family alongside the Chrome/Firefox/Safari
   support described above. Modern Chromium-based Edge is already covered by the Chrome-family parser
   instead.
 - **BITS job queue** (`qmgr.db`, Windows 10+) — BITS is a legitimate background-download service that
@@ -556,6 +563,8 @@ a real folder or from inside an unmounted image — no extraction step required 
 - **Login history** (`wtmp`, `btmp`, and Debian 13's `wtmp.db`) — logins with their logout time and
   session length, failed logins, boots and shutdowns. Works for x86/x86_64 and ARM64 systems. A file
   whose records don't look right in either format is reported as not parsed rather than guessed at.
+- **Package logs** (dpkg, apt, dnf/yum) — which software was installed, upgraded or removed, when, and
+  for apt the exact command and the user who ran it.
 - **`/etc/passwd`** accounts and **cron jobs**.
 - **systemd services and timers** — what each one runs, as which user, and on what schedule. Units from
   the distribution's own folders are included and marked `vendor_unit`.
@@ -575,8 +584,13 @@ time in the evidence.
   techniques Mac malware uses to survive a reboot.
 - **Download history** (`QuarantineEventsV2`) — every file macOS marked as downloaded: when, by which
   app, and from which address. It survives the browser history being cleared.
+- **App usage** (`knowledgeC.db`) — which app was in front, when and for how long, and when the device
+  was locked. Usually covers about the last four weeks.
+- **Privacy permissions** (`TCC.db`) — which apps were allowed or refused the camera, microphone,
+  contacts, full disk access and so on, and when.
+- **Installed software** (`InstallHistory.plist`) — what was installed, by which installer, and when.
 
-Both work on an extracted folder and inside a disk image (HFS+ and APFS). A FileVault-encrypted volume
+All work on an extracted folder and inside a disk image (HFS+ and APFS). A FileVault-encrypted volume
 can't be read.
 
 **Cross-platform / mobile**
@@ -633,12 +647,14 @@ and iLEAPP have a genuine, incompatible dependency requirement between them, so 
 to run them side by side in the same environment. Nothing about this needs any attention from you;
 it's set up once, automatically, the first time the station is installed or updated.
 
-Browser artifact parsing specifically extracts real history, bookmarks, downloads, and cookie
-metadata from any Chrome/Chromium or Firefox browser profile found within a folder or image. Cookie
+Browser artifact parsing specifically extracts history (one record per visit), bookmarks, downloads,
+cookie metadata, search terms, text typed into forms, and which sites have a saved login from any
+Chrome/Chromium or Firefox browser profile found within a folder or image. Saved passwords are never
+read. Cookie
 *values* from Chrome specifically can't be recovered — modern Chrome encrypts them with an OS-level
 key not present in the evidence file alone; this is disclosed honestly rather than fabricated.
-Firefox's cookie values, by contrast, are stored as plain text and *are* recoverable. Safari uses a
-different format and isn't covered.
+Firefox's cookie values, by contrast, are stored as plain text and *are* recoverable. Safari's
+history, downloads, bookmarks and cookies are read too.
 
 ### Mobile-app-specific tools
 

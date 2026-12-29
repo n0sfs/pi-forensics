@@ -32,77 +32,36 @@ record whose PropertyStore row lacks a resolved path property is shown
 with a disclosed "(path unavailable)" placeholder rather than attempting
 the more complex Gthr/GthrPth walk - a real, deliberate scope boundary.
 
-**A genuine, disclosed residual uncertainty, handled defensively rather
-than guessed at**: `SystemIndex_PropertyStore`'s real per-file property
-columns are widely known (from general Windows Search Index tooling
-experience) to sometimes carry a numeric/chunk-index prefix in their
-actual on-disk column name (ESE's sparse-property-store storage
-convention), and the exact prefixing scheme wasn't independently
-confirmed against a real Windows.edb file this session (none was
-available - see this module's own disclosed-gap note below). Column
-matching is therefore done via SUBSTRING search for each well-known
-System_* property name fragment (e.g. 'ItemPathDisplay') against every
-real column name this specific file's table actually has, rather than
-an exact-name lookup that could silently match nothing on a real file
-whose columns turn out to be prefixed differently than assumed.
-
-Well-known System_* properties looked for (general Windows Search Index
-domain knowledge, not independently re-confirmed byte-for-byte this
-session): ItemPathDisplay/ItemUrl (resolved path), ItemNameDisplay
-(filename), DateModified/DateCreated/DateAccessed (FILETIME), Size,
-Author, Title, Subject, and Search_AutoSummary (an indexed content
-preview snippet - genuinely useful, shows what text Windows itself
-extracted from the file's content).
-
-Disclosed, not silently skipped, matching this app's own established
-pattern for a native-dependency parser with no practical way to hand-
-construct a valid test file (Prefetch's .pf, SRUM's SRUDB.dat both hit
-the identical problem): no genuine Windows.edb was available to parse
-end-to-end this session. Field-extraction logic is unit-tested against
-a stand-in object mirroring pyesedb's real, live-confirmed API (the same
-technique already proven for core/srum_utils.py's own test suite).
-Flagged as an open item for the next time a real Vista/7/8/10 Windows.edb
-sample is available.
+Checked 2026-12-29 against a real Windows 7 Windows.edb (322 indexed items),
+which the first version read as empty: Vista and 7 call the table
+`SystemIndex_0A`, not `SystemIndex_PropertyStore`. On Windows 8 and later the
+columns carry a number in front ("4447-System_ItemPathDisplay"), so a column
+matches on its whole name after that number, never on a part of it. Dates and
+sizes are 8 raw bytes, high byte first on Windows 7 and low byte first since;
+the order that gives a believable date is the one used. Windows 7 also
+scrambles the content preview, which is then left out.
 """
 import os
 
-import pyesedb
-
+from core.ese_utils import ese_columns, ese_rows, ese_table, open_ese
 from core.registry_utils import filetime_to_unix
 from core.evidence_walk import walk_evidence
 
 WINSEARCH_FILENAME = 'Windows.edb'
 WINSEARCH_SCAN_MAX_CANDIDATES = 10
-WINSEARCH_SCAN_MAX_WALKED = 20_000
-WINSEARCH_MAX_RECORDS = 5_000
+WINSEARCH_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
+WINSEARCH_MAX_RECORDS = 50_000  # a case stores up to 60,000 records per file
 WINSEARCH_MAX_SUMMARY_LEN = 300
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
-_PROPERTY_STORE_TABLE_NAME = 'SystemIndex_PropertyStore'
+_TABLE_NAMES = ('SystemIndex_PropertyStore', 'SystemIndex_0A')
 
-# {internal_key: (name_fragment_to_search_for, kind)} - kind is one of
-# 'int'/'float'/'string'/'raw', matching core/srum_utils.py's own
-# _get_value() dispatch convention. Path/name/summary fields commonly
-# come back as LARGE_TEXT (needs the 'string' getter); dates as a raw
-# FILETIME integer (the 'int' getter, then run through filetime_to_unix()
-# below - Windows Search's own date properties ARE genuine FILETIME,
-# unlike SRUM's OLE-Automation-Date TimeStamp, confirmed by every real
-# source describing this schema as using standard Windows property-system
-# date encoding).
-_PROPERTY_FRAGMENTS = {
-    "path": ("ItemPathDisplay", "string"),
-    "url": ("ItemUrl", "string"),
-    "name": ("ItemNameDisplay", "string"),
-    "date_modified": ("DateModified", "int"),
-    "date_created": ("DateCreated", "int"),
-    "date_accessed": ("DateAccessed", "int"),
-    "size": ("System_Size", "int"),
-    "author": ("Author", "string"),
-    "title": ("Title", "string"),
-    "subject": ("Subject", "string"),
-    "summary": ("AutoSummary", "string"),
+_PROPERTIES = {
+    'System_ItemPathDisplay', 'System_ItemUrl', 'System_ItemNameDisplay', 'System_DateModified', 'System_DateCreated',
+    'System_DateAccessed', 'System_Size', 'System_Author', 'System_Title', 'System_Subject', 'System_Search_AutoSummary',
+    'System_Search_GatherTime', 'System_IsFolder', 'System_ItemTypeText',
 }
 
 
@@ -126,114 +85,72 @@ def find_winsearch_files(root_dir):
     return found, False
 
 
-def _column_index_map(table):
-    out = {}
-    for i in range(table.get_number_of_columns()):
-        try:
-            out[table.get_column(i).get_name()] = i
-        except Exception:
-            continue
-    return out
+def _property(column):
+    """'4447-System_ItemPathDisplay' -> 'System_ItemPathDisplay'"""
+    number, dash, name = column.partition('-')
+    return name if dash and number.isdigit() else column
 
 
-def _get_value(record, idx, kind):
-    if idx is None:
-        return None
-    try:
-        if kind == 'int':
-            return record.get_value_data_as_integer(idx)
-        if kind == 'string':
-            return record.get_value_data_as_string(idx)
-        return record.get_value_data(idx)
-    except Exception:
-        return None
+def _number(raw, order):
+    return int.from_bytes(raw, order) if isinstance(raw, bytes) and len(raw) == 8 else raw if isinstance(raw, int) else None
 
 
-def _resolve_property_columns(all_column_names):
-    """Real, disclosed defensive matching (see this module's own
-    docstring) - for each well-known property, finds the first real
-    column whose name CONTAINS the expected fragment, rather than an
-    exact-name match. Returns {internal_key: column_name_or_None}."""
-    resolved = {}
-    for key, (fragment, _kind) in _PROPERTY_FRAGMENTS.items():
-        match = next((name for name in all_column_names if fragment.lower() in name.lower()), None)
-        resolved[key] = match
-    return resolved
+def _byte_order(rows):
+    """See the module docstring: whichever order puts most dates between 1980
+    and 2100."""
+    def believable(order):
+        dates = (filetime_to_unix(_number(r.get(k), order)) for r in rows[:200]
+                 for k in ('System_DateModified', 'System_DateCreated', 'System_Search_GatherTime'))
+        return sum(1 for d in dates if d is not None and 315532800 < d < 4102444800)
+    return 'big' if believable('big') > believable('little') else 'little'
+
+
+def _text(value):
+    return value if isinstance(value, str) else None
 
 
 def parse_winsearch_file(path, filename=None):
-    """Parses a real Windows.edb into a list of
-    {artifact_type: "winsearch_indexed_item"} records, one per
-    SystemIndex_PropertyStore row. Returns [] on any failure to open the
-    file at all (not a real ESE database, corrupted, wrong format, or a
-    genuinely different Windows Search schema version this module's
-    column-fragment matching can't recognize at all) - the same best-
-    effort tolerance every other parser in this app already applies."""
-    esedb_file = pyesedb.file()
-    try:
-        esedb_file.open(path)
-    except Exception:
+    """One record per indexed item. [] when the file is not a readable
+    database or holds neither known table."""
+    db = open_ese(path)
+    if db is None:
         return []
     try:
-        try:
-            table = esedb_file.get_table_by_name(_PROPERTY_STORE_TABLE_NAME)
-        except Exception:
-            table = None
-        if table is None:
+        table_name = next((n for n in _TABLE_NAMES if ese_table(db, n) is not None), None)
+        if table_name is None:
             return []
-
-        col_map = _column_index_map(table)
-        resolved_cols = _resolve_property_columns(list(col_map.keys()))
-
-        try:
-            record_count = table.get_number_of_records()
-        except Exception:
-            return []
-
-        records = []
-        for i in range(min(record_count, WINSEARCH_MAX_RECORDS)):
-            try:
-                record = table.get_record(i)
-            except Exception:
-                continue
-
-            values = {}
-            for key, (fragment, kind) in _PROPERTY_FRAGMENTS.items():
-                col_name = resolved_cols.get(key)
-                idx = col_map.get(col_name) if col_name else None
-                values[key] = _get_value(record, idx, kind)
-
-            path_value = values.get("path") or values.get("url")
-            name_value = values.get("name")
-            title = name_value or (os.path.basename(path_value) if path_value else "(unknown item)")
-            display_path = path_value or "(path unavailable)"
-
-            summary = values.get("summary")
-            if summary and len(summary) > WINSEARCH_MAX_SUMMARY_LEN:
-                summary = summary[:WINSEARCH_MAX_SUMMARY_LEN] + '...'
-
-            timestamp = filetime_to_unix(values.get("date_modified"))
-            if timestamp is None:
-                timestamp = filetime_to_unix(values.get("date_created"))
-
-            records.append({
-                "artifact_type": "winsearch_indexed_item", "title": title, "url": "",
-                "value": display_path if not summary else f"{display_path} - {summary}",
-                "timestamp": timestamp,
-                "extra": {
-                    "path": path_value,
-                    "size": values.get("size"),
-                    "author": values.get("author"),
-                    "title_property": values.get("title"),
-                    "subject": values.get("subject"),
-                    "date_created": filetime_to_unix(values.get("date_created")),
-                    "date_accessed": filetime_to_unix(values.get("date_accessed")),
-                    "content_summary": summary,
-                },
-            })
-        return records
+        wanted = {c for c in ese_columns(ese_table(db, table_name)) if c and _property(c) in _PROPERTIES}
+        rows = [{_property(c): v for c, v in row.items()}
+                for row in ese_rows(db, table_name, wanted, newest=WINSEARCH_MAX_RECORDS)]
     finally:
-        try:
-            esedb_file.close()
-        except Exception:
-            pass
+        db.close()
+
+    order = _byte_order(rows)
+    records = []
+    for row in rows:
+        def date(name):
+            return filetime_to_unix(_number(row.get(name), order))
+        item_path = _text(row.get('System_ItemPathDisplay')) or _text(row.get('System_ItemUrl'))
+        name = _text(row.get('System_ItemNameDisplay'))
+        if not item_path and not name:
+            continue
+        summary = _text(row.get('System_Search_AutoSummary'))
+        if summary and len(summary) > WINSEARCH_MAX_SUMMARY_LEN:
+            summary = summary[:WINSEARCH_MAX_SUMMARY_LEN] + '...'
+        display_path = item_path or "(path unavailable)"
+        modified, created = date('System_DateModified'), date('System_DateCreated')
+        records.append({
+            "artifact_type": "winsearch_indexed_item",
+            "title": name or item_path.replace('/', '\\').rstrip('\\').rsplit('\\', 1)[-1], "url": "",
+            "value": f"{display_path} - {summary}" if summary else display_path,
+            "timestamp": modified if modified is not None else created,
+            "extra": {
+                "path": item_path, "item_type": _text(row.get('System_ItemTypeText')),
+                "size": _number(row.get('System_Size'), order),
+                "author": _text(row.get('System_Author')), "title_property": _text(row.get('System_Title')),
+                "subject": _text(row.get('System_Subject')), "date_created": created,
+                "date_accessed": date('System_DateAccessed'), "indexed_time": date('System_Search_GatherTime'),
+                "content_summary": summary,
+            },
+        })
+    return records

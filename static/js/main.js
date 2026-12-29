@@ -1103,7 +1103,7 @@ const FAQ_GROUPS = [
             },
             {
                 q: "Does this station recover browser history or bookmarks?",
-                a: "Yes - right-click a folder (or an acquired image) in File Explorer and choose \"Parse Browser Artifacts\" to extract history, bookmarks, downloads, and cookies from a Chrome/Chromium- or Firefox-family profile. Results show up under File Views' \"Parsed Artifacts\" category, alongside anything found by the Registry hive, Event Log (.evtx), Prefetch, Recycle Bin, Linux artifact, mobile chat/app, and .lnk shortcut parsers (also reached from the right-click menu). Safari isn't supported - its data lives inside an iOS/macOS backup rather than a portable profile folder."
+                a: "Yes - right-click a folder (or an acquired image) in File Explorer and choose \"Parse Browser Artifacts\" to extract history, searches, bookmarks, downloads, cookies, typed form text and saved-login sites (never passwords) from a Chrome/Chromium-, Firefox- or Safari-family profile. Results show up under File Views' \"Parsed Artifacts\" category, alongside anything found by the Registry hive, Event Log (.evtx), Prefetch, Recycle Bin, Linux artifact, mobile chat/app, and .lnk shortcut parsers (also reached from the right-click menu)."
             },
             {
                 q: "An Android device's data partition is F2FS-formatted - can I browse that?",
@@ -2950,6 +2950,9 @@ const FILE_VIEWS_HIT_LABELS = {
 const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     chrome_history: 'Chrome/Chromium History', chrome_downloads: 'Chrome/Chromium Downloads',
     chrome_bookmarks: 'Chrome/Chromium Bookmarks', chrome_cookies: 'Chrome/Chromium Cookies',
+    browser_search_term: 'Browser: Search Term',
+    browser_form_entry: 'Browser: Web Form Entry',
+    browser_saved_login: 'Browser: Saved Login (no password)',
     firefox_history: 'Firefox History', firefox_downloads: 'Firefox Downloads',
     firefox_bookmarks: 'Firefox Bookmarks', firefox_cookies: 'Firefox Cookies',
     safari_history: 'Safari History', safari_downloads: 'Safari Downloads',
@@ -2960,6 +2963,15 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     evtx_logon_success: 'Event Log: Successful Logons', evtx_logon_failure: 'Event Log: Failed Logons',
     evtx_process_creation: 'Event Log: Process Creation', evtx_account_created: 'Event Log: Account Created',
     evtx_service_installed: 'Event Log: Service Installed', evtx_audit_log_cleared: 'Event Log: Audit Log Cleared',
+    evtx_time_changed: 'Event Log: System Time Changed',
+    evtx_explicit_credentials: 'Event Log: Logon With Other Credentials',
+    evtx_audit_policy_changed: 'Event Log: Audit Policy Changed',
+    evtx_account_change: 'Event Log: Account or Group Change',
+    evtx_scheduled_task_change: 'Event Log: Scheduled Task Change',
+    evtx_remote_desktop_session: 'Event Log: Remote Desktop Session',
+    evtx_defender: 'Event Log: Microsoft Defender',
+    evtx_power_event: 'Event Log: Startup, Shutdown or Sleep',
+    evtx_powershell_script: 'Event Log: PowerShell Script',
     // 2026-09-03: see routes/case_index.py's matching comment.
     evtx_service_state_change: 'Event Log: Service Started/Stopped',
     evtx_workstation_locked: 'Event Log: Workstation Locked',
@@ -2975,6 +2987,7 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     // this map is consulted, since only the backend copy had been updated.
     registry_amcache: 'Registry: Amcache Application Inventory',
     prefetch_execution: 'Prefetch: Program Execution',
+    windows_program_launch: 'Program Compatibility: Last Launch (Windows 11)',
     recyclebin_deleted_file: 'Recycle Bin: Deleted Files',
     jumplist_automatic_entry: 'Jump List: Automatic Destinations',
     jumplist_custom_shortcut: 'Jump List: Custom Destinations',
@@ -2994,6 +3007,7 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     linux_ssh_authorized_key: 'Linux: SSH Authorized Key',
     linux_ssh_known_host: 'Linux: SSH Known Host',
     linux_ld_preload: 'Linux: ld.so.preload Library',
+    linux_package_change: 'Linux: Software Installed or Removed',
     browser_url_ioc_match: 'Browser: Known-Bad URL Match',
     crypto_wallet_file: 'Cryptocurrency Wallet File',
     mobile_sms_message: 'Mobile: SMS/iMessage',
@@ -3083,10 +3097,14 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     windows_timeline_activity: 'Windows Timeline (Activity History)',
     srum_app_usage: 'SRUM: Application Resource Usage',
     srum_network_usage: 'SRUM: Network Data Usage',
+    srum_network_connection: 'SRUM: Network Connection',
     powershell_console_history: 'PowerShell Console History',
     firewall_connection_log: 'Windows Firewall Connection Log',
     macos_launchd_item: 'macOS: LaunchAgent/LaunchDaemon (Persistence)',
     macos_quarantine_event: 'macOS: Downloaded File (Quarantine Event)',
+    macos_software_install: 'macOS: Software Installed',
+    macos_privacy_permission: 'macOS: Privacy Permission (TCC)',
+    macos_app_usage: 'macOS/iOS: App Usage (KnowledgeC)',
     windows_scheduled_task: 'Windows Scheduled Task',
     winsearch_indexed_item: 'Windows Search Index (Windows.edb)',
     webcache_entry: 'Legacy IE/Edge WebCache History (WebCacheV01/V24.dat)',

@@ -44,7 +44,7 @@ _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 RECYCLEBIN_SCAN_MAX_CANDIDATES = 2_000
-RECYCLEBIN_SCAN_MAX_WALKED = 40_000
+RECYCLEBIN_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 
 _HEADER_STRUCT = struct.Struct('<qqq')  # version, file_size, deletion_time (all int64 LE)
 
@@ -61,6 +61,37 @@ def _has_recyclebin_ancestor(dir_path):
     return any(p.lower() == '$recycle.bin' for p in parts)
 
 
+def is_recyclebin_metadata(folder, name):
+    """$I files under '$Recycle.Bin' (Vista and later), and the single INFO2
+    list that Windows 2000 and XP keep under 'RECYCLER'."""
+    if name.upper().startswith('$I'):
+        return _has_recyclebin_ancestor(folder)
+    return name.upper() == 'INFO2' and any(p.lower() in ('recycler', 'recycled') for p in folder.replace('\\', '/').split('/'))
+
+
+def _parse_info2(data):
+    """Windows 2000/XP: a 20-byte header, then one fixed-size entry per file.
+    The first byte of the ANSI path is blanked when a file leaves the bin."""
+    size = struct.unpack_from('<I', data, 12)[0] if len(data) >= 20 else 0
+    records = []
+    for at in range(20, len(data) - size + 1, size) if size in (280, 800) else ():
+        ansi = data[at:at + 260].split(b'\0', 1)[0].decode('cp1252', errors='replace')
+        index, _drive, deleted, file_size = struct.unpack_from('<IIQI', data, at + 260)
+        name = data[at + 280:at + 800].decode('utf-16-le', errors='replace').split('\0', 1)[0] if size == 800 else ''
+        gone = data[at] == 0
+        name = name or ansi or data[at + 1:at + 260].split(b'\0', 1)[0].decode('cp1252', errors='replace')
+        if not name:
+            continue
+        records.append({
+            "artifact_type": "recyclebin_deleted_file", "title": name, "url": "",
+            "value": f"{file_size:,} bytes" + (" (later restored or emptied from the bin)" if gone else ""),
+            "timestamp": filetime_to_unix(deleted),
+            "extra": {"file_size": file_size, "format_version": "INFO2", "bin_index": index, "no_longer_in_bin": gone,
+                      "recycle_bin_metadata_file": "INFO2"},
+        })
+    return records
+
+
 def find_recyclebin_files(root_dir):
     """Recursively finds real $I* metadata files anywhere under a
     '$Recycle.Bin' directory (case-insensitive - real-world casing/mount
@@ -73,13 +104,11 @@ def find_recyclebin_files(root_dir):
     walked = 0
     for root, dirs, files in walk_evidence(root_dir):
         dirs[:] = [d for d in dirs if d not in _SCAN_SKIP_DIR_NAMES and not d.endswith(_SCAN_SKIP_DIR_SUFFIXES)]
-        if not _has_recyclebin_ancestor(root):
-            continue
         for fname in files:
             walked += 1
             if walked > RECYCLEBIN_SCAN_MAX_WALKED:
                 return found, True
-            if fname.upper().startswith('$I'):
+            if is_recyclebin_metadata(root, fname):
                 found.append(os.path.join(root, fname))
                 if len(found) >= RECYCLEBIN_SCAN_MAX_CANDIDATES:
                     return found, True
@@ -97,6 +126,8 @@ def parse_recyclebin_file(path):
             data = f.read()
         if len(data) < 24:
             return []
+        if data[:4] == b'\x05\0\0\0' and struct.unpack_from('<I', data, 12)[0] in (280, 800):
+            return _parse_info2(data)
         version, file_size, deletion_time = _HEADER_STRUCT.unpack_from(data, 0)
         if version == 1:
             raw_path = data[24:24 + 520]

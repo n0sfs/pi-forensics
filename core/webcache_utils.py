@@ -20,24 +20,9 @@ table maps a container's own `Name` (e.g. "History", "Cookies",
 dynamically-named table `Container_<id>` via pyesedb's own
 get_table_by_name() - no fuzzy matching, a real, confirmed lookup.
 
-Scoped to the History, Cookies, and DOMStore containers specifically -
-the three container types explicitly named in the research as real,
-forensically-interesting targets - not every container this master table
-lists (WebCache also tracks raw disk-cache blob metadata and other
-lower-value internal bookkeeping containers this module doesn't attempt
-to parse).
-
-**A genuine, disclosed residual uncertainty, handled the identical
-defensive way core/winsearch_utils.py already established the same day
-for its own PropertyStore table**: the exact real column names inside a
-Container_<id> table (Url, AccessedTime, ModifiedTime, ExpiryTime,
-AccessCount) are well-known from general WebCache forensic-tooling
-experience, but weren't independently re-confirmed against a real
-on-disk file's own column names this session (no genuine WebCacheV01.dat
-was available - see this module's own disclosed-gap note below).
-Matched via substring search against each expected fragment, the same
-technique already proven correct for Windows Search's own PropertyStore
-column-naming uncertainty.
+Reads the History, MSHist (per-day history), iedownload, Cookies and DOMStore
+containers, plus Windows 10's CookieEntryEx_<id> tables, not the raw page
+cache (Content) or internal bookkeeping.
 
 A well-known, real WebCache convention worth recording: the `Url` column
 value is commonly prefixed with a colon-tagged marker indicating which
@@ -46,53 +31,33 @@ kind of entry it is (e.g. 'Visited: https://example.com/',
 - the prefix, when present, is stripped for the record's own title/value
 display but preserved verbatim in extra['raw_url'] so nothing is lost.
 
-Disclosed, not silently skipped, matching this app's now-repeated pattern
-for a native-dependency parser with no practical way to hand-construct a
-valid test file (Prefetch's .pf, SRUM's SRUDB.dat, and Windows Search's
-Windows.edb all hit the identical problem the same way): no genuine
-WebCacheV01.dat/WebCacheV24.dat was available to parse end-to-end this
-session. Field-extraction logic is unit-tested against a stand-in object
-mirroring pyesedb's real, live-confirmed API (the same technique already
-proven for core/srum_utils.py's and core/winsearch_utils.py's own test
-suites). Flagged as an open item for the next time a real sample is
-available - any real Windows 10/11 machine's own
-%LOCALAPPDATA%\\Microsoft\\Windows\\WebCache\\WebCacheV01.dat would work,
-even on a modern machine, since the legacy IE stack's own cache/cookie
-jar can still exist there independent of which browser is the current
-default.
+Checked 2026-12-29 against three real files, which the first version read as
+empty: it looked for the first column whose name contained "Url", and that is
+UrlHash. Columns are now matched by their whole name.
 """
 import os
+import re
 
-import pyesedb
-
+from core.ese_utils import ese_rows, open_ese
 from core.registry_utils import filetime_to_unix
 from core.evidence_walk import walk_evidence
 
 WEBCACHE_FILENAMES = {'webcachev01.dat', 'webcachev24.dat'}
 WEBCACHE_SCAN_MAX_CANDIDATES = 10
-WEBCACHE_SCAN_MAX_WALKED = 20_000
-WEBCACHE_MAX_RECORDS_PER_CONTAINER = 5_000
+WEBCACHE_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
+WEBCACHE_MAX_RECORDS_PER_CONTAINER = 10_000
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
-_CONTAINERS_TABLE_NAME = 'Containers'
-_TARGET_CONTAINER_NAMES = {'history', 'cookies', 'domstore'}
+_CONTAINER_KINDS = (('history', 'history'), ('mshist', 'history'), ('cookies', 'cookie'), ('domstore', 'site storage'),
+                    ('iedownload', 'download'))
+_ENTRY_COLUMNS = {'Url', 'AccessedTime', 'ModifiedTime', 'CreationTime', 'ExpiryTime', 'AccessCount', 'Filename',
+                  'ResponseHeaders'}
 
-_ROW_FIELD_FRAGMENTS = {
-    "url": ("Url", "string"),
-    "accessed_time": ("AccessedTime", "int"),
-    "modified_time": ("ModifiedTime", "int"),
-    "expiry_time": ("ExpiryTime", "int"),
-    "access_count": ("AccessCount", "int"),
-}
-_CONTAINER_ID_FRAGMENT = "ContainerId"
-_CONTAINER_NAME_FRAGMENT = "Name"
-
-# The real, well-known 'Visited: '/'Cookie:' style tag prefixes some
-# WebCache Url values carry (see this module's own docstring) - stripped
-# for display, preserved verbatim in extra['raw_url'].
-_URL_TAG_PREFIXES = ('visited: ', 'cookie:', 'downloaded:')
+# 'Visited: user@https://...', ':2014051220140513: user@https://...',
+# 'Cookie:user@site/', 'DOMStore:https://...', 'iedownload:{guid}'
+_URL_TAG = re.compile(r'(?:visited|cookie|domstore|downloaded|iedownload|:\d{16}):\s*(?:([^@/:?]*)@)?', re.IGNORECASE)
 
 
 def find_webcache_files(root_dir):
@@ -114,157 +79,93 @@ def find_webcache_files(root_dir):
     return found, False
 
 
-def _column_index_map(table):
-    out = {}
-    for i in range(table.get_number_of_columns()):
-        try:
-            out[table.get_column(i).get_name()] = i
-        except Exception:
-            continue
-    return out
+def _split_url_tag(raw_url):
+    """(address, Windows user name or None) from a WebCache Url value."""
+    tag = _URL_TAG.match(raw_url)
+    return (raw_url[tag.end():].strip(), tag.group(1)) if tag else (raw_url, None)
 
 
-def _get_value(record, idx, kind):
-    if idx is None:
-        return None
-    try:
-        if kind == 'int':
-            return record.get_value_data_as_integer(idx)
-        if kind == 'string':
-            return record.get_value_data_as_string(idx)
-        return record.get_value_data(idx)
-    except Exception:
-        return None
+def _download_strings(raw):
+    """The address and saved path an iedownload entry keeps, as UTF-16 text
+    after a binary header, inside its ResponseHeaders."""
+    text = (raw or b'').decode('utf-16-le', errors='replace')
+    address = re.search(r'(?:https?|ftp)://[^\x00\ufffd]+', text)
+    saved = re.search(r'[A-Za-z]:\\[^\x00\ufffd]+', text)
+    return address and address.group(), saved and saved.group()
 
 
-def _find_column(all_column_names, fragment):
-    return next((name for name in all_column_names if fragment.lower() in name.lower()), None)
-
-
-def _strip_url_tag(raw_url):
+def _entry(kind, container, row):
+    raw_url = row.get('Url')
     if not raw_url:
-        return raw_url
-    lowered = raw_url.lower()
-    for prefix in _URL_TAG_PREFIXES:
-        if lowered.startswith(prefix):
-            return raw_url[len(prefix):].strip()
-    return raw_url
+        return None
+    address, user = _split_url_tag(raw_url)
+    saved = None
+    if kind == 'download':
+        address, saved = _download_strings(row.get('ResponseHeaders'))
+        address = address or raw_url
+    if not address:
+        return None
+    accessed, modified = filetime_to_unix(row.get('AccessedTime')), filetime_to_unix(row.get('ModifiedTime'))
+    label = {'history': 'Visited', 'cookie': 'Cookie', 'site storage': 'Site storage', 'download': 'Downloaded'}[kind]
+    count = row.get('AccessCount')
+    detail = f"saved as {saved}" if saved else f"{count} access{'' if count == 1 else 'es'}" if count else ''
+    return {
+        "artifact_type": "webcache_entry", "title": f"{label}: {address}", "url": address,
+        "value": f"{address} ({detail})" if detail else address,
+        # The daily and weekly history lists hold ModifiedTime in local time;
+        # AccessedTime is UTC everywhere.
+        "timestamp": accessed if accessed is not None else modified,
+        "extra": {
+            "kind": kind, "container": container, "raw_url": raw_url, "windows_user": user, "saved_as": saved,
+            "accessed_timestamp": accessed, "modified_timestamp": modified,
+            "expiry_timestamp": filetime_to_unix(row.get('ExpiryTime')), "access_count": count,
+        },
+    }
 
 
-def _list_target_containers(esedb_file):
-    """Reads the master Containers table, returns
-    [(container_id, container_name), ...] for every container whose real
-    Name matches one of _TARGET_CONTAINER_NAMES (case-insensitive
-    substring, e.g. a real 'Content' or 'History' variant name). Returns
-    [] if the Containers table itself is missing/unreadable - not a real
-    WebCache file, or a genuinely different schema version this module's
-    column-fragment matching can't recognize."""
-    try:
-        table = esedb_file.get_table_by_name(_CONTAINERS_TABLE_NAME)
-    except Exception:
-        table = None
-    if table is None:
-        return []
-    col_map = _column_index_map(table)
-    id_col = col_map.get(_find_column(list(col_map.keys()), _CONTAINER_ID_FRAGMENT))
-    name_col = col_map.get(_find_column(list(col_map.keys()), _CONTAINER_NAME_FRAGMENT))
-    if id_col is None or name_col is None:
-        return []
-
-    try:
-        record_count = table.get_number_of_records()
-    except Exception:
-        return []
-
-    targets = []
-    for i in range(record_count):
-        try:
-            record = table.get_record(i)
-        except Exception:
-            continue
-        container_id = _get_value(record, id_col, 'int')
-        container_name = _get_value(record, name_col, 'string')
-        if container_id is None or not container_name:
-            continue
-        name_lower = container_name.lower()
-        if any(target in name_lower for target in _TARGET_CONTAINER_NAMES):
-            targets.append((container_id, container_name))
-    return targets
-
-
-def _parse_container_rows(esedb_file, container_id, container_name):
-    try:
-        table = esedb_file.get_table_by_name(f"Container_{container_id}")
-    except Exception:
-        table = None
-    if table is None:
-        return []
-    col_map = _column_index_map(table)
-    all_names = list(col_map.keys())
-    resolved = {key: _find_column(all_names, frag) for key, (frag, _kind) in _ROW_FIELD_FRAGMENTS.items()}
-
-    try:
-        record_count = table.get_number_of_records()
-    except Exception:
-        return []
-
-    records = []
-    for i in range(min(record_count, WEBCACHE_MAX_RECORDS_PER_CONTAINER)):
-        try:
-            record = table.get_record(i)
-        except Exception:
-            continue
-        values = {}
-        for key, (frag, kind) in _ROW_FIELD_FRAGMENTS.items():
-            col_name = resolved.get(key)
-            idx = col_map.get(col_name) if col_name else None
-            values[key] = _get_value(record, idx, kind)
-
-        raw_url = values.get("url")
-        display_url = _strip_url_tag(raw_url)
-        if not display_url:
-            continue
-
-        timestamp = filetime_to_unix(values.get("modified_time"))
-        if timestamp is None:
-            timestamp = filetime_to_unix(values.get("accessed_time"))
-
-        records.append({
-            "artifact_type": "webcache_entry", "title": display_url, "url": display_url,
-            "value": display_url, "timestamp": timestamp,
-            "extra": {
-                "container": container_name,
-                "raw_url": raw_url,
-                "accessed_timestamp": filetime_to_unix(values.get("accessed_time")),
-                "modified_timestamp": filetime_to_unix(values.get("modified_time")),
-                "expiry_timestamp": filetime_to_unix(values.get("expiry_time")),
-                "access_count": values.get("access_count"),
-            },
-        })
-    return records
+def _cookie_entry(table, row):
+    """Windows 10's own cookie tables, where the domain is stored reversed."""
+    def text(value):
+        return value.rstrip(b'\x00').decode('utf-8', errors='replace') if isinstance(value, bytes) else value or ''
+    domain = '.'.join(reversed((row.get('RDomain') or '').split('.')))
+    name, value = text(row.get('Name')), text(row.get('Value'))
+    if not domain:
+        return None
+    modified = filetime_to_unix(row.get('LastModified'))
+    return {
+        "artifact_type": "webcache_entry", "title": f"Cookie: {domain}", "url": domain + (row.get('Path') or ''),
+        "value": f"{name}={value}", "timestamp": modified,
+        "extra": {"kind": "cookie", "container": table, "cookie_name": name, "modified_timestamp": modified,
+                  "expiry_timestamp": filetime_to_unix(row.get('Expires'))},
+    }
 
 
 def parse_webcache_file(path, filename=None):
-    """Parses a real WebCacheV01.dat/WebCacheV24.dat into a list of
-    {artifact_type: "webcache_entry"} records across every real target
-    container found (History/Cookies/DOMStore) - each record's
-    extra['container'] discloses which one it came from. Returns [] on
-    any failure to open the file at all (not a real ESE database,
-    corrupted, wrong format) - the same best-effort tolerance every other
-    parser in this app already applies."""
-    esedb_file = pyesedb.file()
-    try:
-        esedb_file.open(path)
-    except Exception:
+    """History, download, cookie and site-storage entries. The page cache
+    itself (Content containers) is not listed. [] when the file is not a
+    readable database."""
+    db = open_ese(path)
+    if db is None:
         return []
     try:
-        targets = _list_target_containers(esedb_file)
         records = []
-        for container_id, container_name in targets:
-            records.extend(_parse_container_rows(esedb_file, container_id, container_name))
-        return records
+        for container in ese_rows(db, 'Containers', {'ContainerId', 'Name', 'PartitionId'}):
+            name, number = container.get('Name') or '', container.get('ContainerId')
+            kind = next((k for prefix, k in _CONTAINER_KINDS if prefix in name.lower()), None)
+            if kind is None or number is None:
+                continue
+            rows = ese_rows(db, f'Container_{number}', _ENTRY_COLUMNS, newest=WEBCACHE_MAX_RECORDS_PER_CONTAINER)
+            records.extend(r for r in (_entry(kind, name, row) for row in rows) if r)
+            table = f'CookieEntryEx_{number}'
+            rows = ese_rows(db, table, newest=WEBCACHE_MAX_RECORDS_PER_CONTAINER)
+            records.extend(r for r in (_cookie_entry(table, row) for row in rows) if r)
+        # The same visit is repeated in the overall and the per-day list.
+        seen, unique = set(), []
+        for r in records:
+            key = (r['extra']['kind'], r['url'], r['timestamp'], r['extra'].get('windows_user'), r['extra'].get('cookie_name'))
+            if key not in seen:
+                seen.add(key)
+                unique.append(r)
+        return unique
     finally:
-        try:
-            esedb_file.close()
-        except Exception:
-            pass
+        db.close()

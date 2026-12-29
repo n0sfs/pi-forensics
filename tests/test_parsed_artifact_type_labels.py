@@ -20,6 +20,7 @@ import routes.case_index as case_index
 import core.evtx_utils as evtx_utils
 
 _BROWSER_ARTIFACT_TYPES = {
+    "browser_search_term", "browser_form_entry", "browser_saved_login",
     "chrome_history", "chrome_downloads", "chrome_bookmarks", "chrome_cookies",
     "firefox_history", "firefox_downloads", "firefox_bookmarks", "firefox_cookies",
     # Safari, 2026-09-01 - core/browser_artifacts.py's own third browser family.
@@ -30,7 +31,7 @@ _REGISTRY_ARTIFACT_TYPES = {
     "registry_usb_history", "registry_installed_programs", "registry_amcache",
 }
 _LNK_ARTIFACT_TYPES = {"lnk_shortcut"}
-_PREFETCH_ARTIFACT_TYPES = {"prefetch_execution"}
+_PREFETCH_ARTIFACT_TYPES = {"prefetch_execution", "windows_program_launch"}
 _RECYCLEBIN_ARTIFACT_TYPES = {"recyclebin_deleted_file"}
 # Windows Jump Lists, 2026-09-01 - core/jumplist_utils.py.
 _JUMPLIST_ARTIFACT_TYPES = {"jumplist_automatic_entry", "jumplist_custom_shortcut"}
@@ -39,7 +40,7 @@ _THUMBCACHE_ARTIFACT_TYPES = {"thumbcache_thumbnail"}
 _LINUX_ARTIFACT_TYPES = {
     "linux_shell_history", "linux_passwd_account", "linux_cron_job",
     "linux_auth_log", "linux_journald_log", "linux_wtmp_login",
-    "linux_systemd_unit", "linux_ssh_authorized_key", "linux_ssh_known_host", "linux_ld_preload",
+    "linux_systemd_unit", "linux_ssh_authorized_key", "linux_ssh_known_host", "linux_ld_preload", "linux_package_change",
 }
 _URL_IOC_ARTIFACT_TYPES = {"browser_url_ioc_match"}
 _CRYPTO_ARTIFACT_TYPES = {"crypto_wallet_file"}
@@ -137,13 +138,15 @@ _APPLE_EXPORT_ARTIFACT_TYPES = {
 # wpndatabase.db / ActivitiesCache.db, 2026-09-01 - core/windows_activity_utils.py.
 _WINDOWS_ACTIVITY_ARTIFACT_TYPES = {"windows_notification", "windows_timeline_activity"}
 # SRUM (SRUDB.dat), 2026-09-01 - core/srum_utils.py.
-_SRUM_ARTIFACT_TYPES = {"srum_app_usage", "srum_network_usage"}
+_SRUM_ARTIFACT_TYPES = {"srum_app_usage", "srum_network_usage", "srum_network_connection"}
 # PowerShell console history / Windows Firewall log, 2026-09-01 -
 # core/powershell_history_utils.py / core/firewall_log_utils.py.
 _POWERSHELL_HISTORY_ARTIFACT_TYPES = {"powershell_console_history"}
 _FIREWALL_LOG_ARTIFACT_TYPES = {"firewall_connection_log"}
 # macOS LaunchAgents/LaunchDaemons, 2026-09-01 - core/macos_launchd_utils.py.
-_MACOS_LAUNCHD_ARTIFACT_TYPES = {"macos_launchd_item", "macos_quarantine_event"}
+_MACOS_LAUNCHD_ARTIFACT_TYPES = {
+    "macos_launchd_item", "macos_quarantine_event", "macos_software_install", "macos_privacy_permission", "macos_app_usage",
+}
 _SCHEDULED_TASK_ARTIFACT_TYPES = {"windows_scheduled_task"}
 # Windows Search Index / legacy IE-Edge WebCache / BITS job queue,
 # 2026-09-01 - core/winsearch_utils.py / core/webcache_utils.py /
@@ -163,7 +166,7 @@ _ANDROID_BUGREPORT_ARTIFACT_TYPES = {
 
 
 def test_parsed_artifact_type_labels_covers_every_known_producer():
-    evtx_types = {v[0] for v in evtx_utils.EVENT_ID_ALLOWLIST.values()}
+    evtx_types = {v[0] for ids in evtx_utils.EVENTS.values() for v in ids.values()}
     expected = (_BROWSER_ARTIFACT_TYPES | _REGISTRY_ARTIFACT_TYPES | evtx_types | _LNK_ARTIFACT_TYPES
                 | _PREFETCH_ARTIFACT_TYPES | _RECYCLEBIN_ARTIFACT_TYPES | _JUMPLIST_ARTIFACT_TYPES
                 | _THUMBCACHE_ARTIFACT_TYPES | _STICKY_NOTES_ARTIFACT_TYPES | _LINUX_ARTIFACT_TYPES

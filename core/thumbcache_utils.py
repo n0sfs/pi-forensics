@@ -105,7 +105,7 @@ _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 THUMBCACHE_SCAN_MAX_CANDIDATES = 30
-THUMBCACHE_SCAN_MAX_WALKED = 20_000
+THUMBCACHE_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 
 
 def find_thumbcache_files(root_dir):

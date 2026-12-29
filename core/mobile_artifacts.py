@@ -62,7 +62,7 @@ _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 MOBILE_BACKUP_MAX_CANDIDATES = 5  # an examiner rarely has more than one or two backups under one folder
-MOBILE_BACKUP_MAX_WALKED = 20_000
+MOBILE_BACKUP_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 
 # Apple's Cocoa/Core Data reference date, 2001-01-01 00:00:00 UTC, expressed
 # as seconds since the Unix epoch (1970-01-01) - the standard, well-known

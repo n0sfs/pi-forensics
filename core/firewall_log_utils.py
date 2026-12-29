@@ -56,7 +56,7 @@ _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 FIREWALL_LOG_FILENAMES = {'pfirewall.log', 'pfirewall.log.old'}
 FIREWALL_LOG_SCAN_MAX_CANDIDATES = 10
-FIREWALL_LOG_SCAN_MAX_WALKED = 20_000
+FIREWALL_LOG_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 FIREWALL_LOG_MAX_ROWS = 10_000
 
 

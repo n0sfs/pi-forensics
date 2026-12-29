@@ -77,7 +77,7 @@ _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 JUMPLIST_SCAN_MAX_CANDIDATES = 300
-JUMPLIST_SCAN_MAX_WALKED = 20_000
+JUMPLIST_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 
 # No documented hard on-disk entry-count cap was found in any of the four
 # sources this module was researched against (the Windows UI's own
@@ -250,6 +250,16 @@ def parse_jumplist_automatic(path):
                 lnk_records = parse_lnk_from_filelike(
                     fh, name_hint=f"{app_id}#{entry_number}",
                     artifact_type='jumplist_automatic_entry', extra_fields=extra_fields)
+                if lnk_records and dl_entry and dl_entry['path']:
+                    # The list's own path is what was opened. Entries for web
+                    # pages and apps have no other readable target. 'knownfolder:'
+                    # and '::{guid}' ones only name a folder by identifier.
+                    r, listed = lnk_records[0], dl_entry['path']
+                    if '://' in listed or not r['value'] or r['title'].startswith(f"{app_id}#"):
+                        r['value'] = listed if '://' in listed else r['value'] or listed
+                        r['title'] = listed if '://' in listed else r['value'].rstrip('\\').rsplit('\\', 1)[-1]
+                    r['extra']['listed_path'] = listed
+                    r['url'] = listed if listed.startswith(('http://', 'https://')) else ''
                 if lnk_records and timestamp_override is not None:
                     # DestList's own last-modified timestamp is the more
                     # directly relevant "when was this Jump List entry

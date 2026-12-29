@@ -1,175 +1,87 @@
-"""Tests for core/webcache_utils.py, using the same stand-in-object
-technique already proven for core/srum_utils.py's and core/
-winsearch_utils.py's own test suites (mirrors pyesedb's real, live-
-confirmed API - no genuine WebCacheV01.dat was available this session,
-see the module's own docstring)."""
+"""Internet Explorer / legacy Edge WebCache parsing."""
 import pytest
 
-pyesedb_real = pytest.importorskip("pyesedb", reason="libesedb-python not installed")
+pytest.importorskip("pyesedb", reason="libesedb-python not installed")
 
+import core.ese_utils as ese
 import core.webcache_utils as wcu
-
-FILETIME_EPOCH_OFFSET_SECONDS = 11_644_473_600
-FILETIME_100NS_PER_SECOND = 10_000_000
+from tests.fake_ese import INT64, LARGE_BINARY, LARGE_TEXT, TEXT, UINT32, FakeDatabase, FakeTable
 
 
-def _unix_to_filetime(unix_seconds):
-    return int((unix_seconds + FILETIME_EPOCH_OFFSET_SECONDS) * FILETIME_100NS_PER_SECOND)
+@pytest.fixture
+def tables(monkeypatch):
+    db = FakeDatabase()
+    monkeypatch.setattr(ese.pyesedb, 'file', lambda: db)
+    yield db.tables
+    assert db.closed or db.path is None
 
 
-class _FakeColumn:
-    def __init__(self, name):
-        self._name = name
-
-    def get_name(self):
-        return self._name
+# UrlHash comes before Url, as it does on disk.
+_ENTRY = {'EntryId': INT64, 'UrlHash': INT64, 'AccessCount': UINT32, 'ExpiryTime': INT64, 'ModifiedTime': INT64,
+          'AccessedTime': INT64, 'Url': LARGE_TEXT, 'ResponseHeaders': LARGE_BINARY}
+_AT = 1700000000
 
 
-class _FakeRecord:
-    def __init__(self, columns, row):
-        self._columns = columns
-        self._row = row
-
-    def _val(self, idx):
-        return self._row.get(self._columns[idx])
-
-    def get_value_data_as_integer(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, int) else None
-
-    def get_value_data_as_string(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, str) else None
-
-    def get_value_data(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, bytes) else None
+def _ft(unix):
+    return int((unix + 11644473600) * 10**7)
 
 
-class _FakeTable:
-    def __init__(self, columns, rows):
-        self._columns = columns
-        self._rows = rows
-
-    def get_number_of_columns(self):
-        return len(self._columns)
-
-    def get_column(self, i):
-        return _FakeColumn(self._columns[i])
-
-    def get_number_of_records(self):
-        return len(self._rows)
-
-    def get_record(self, i):
-        return _FakeRecord(self._columns, self._rows[i])
+def _containers(tables, *names):
+    tables['Containers'] = FakeTable({'ContainerId': INT64, 'Name': TEXT},
+                                     [{'ContainerId': i, 'Name': n} for i, n in enumerate(names, 1)])
 
 
-class _FakeEsedbFile:
-    opened_path = None
-    open_should_raise = False
-
-    def open(self, path):
-        _FakeEsedbFile.opened_path = path
-        if _FakeEsedbFile.open_should_raise:
-            raise IOError("not a valid ESE database")
-
-    def close(self):
-        pass
-
-    def get_table_by_name(self, name):
-        return _FAKE_TABLES.get(name)
+def _row(url, **more):
+    return {'EntryId': 1, 'UrlHash': 77, 'Url': url, 'AccessedTime': _ft(_AT), 'AccessCount': 3, **more}
 
 
-_FAKE_TABLES = {}
+def test_history_cookies_and_storage_are_read_and_the_page_cache_is_not(tables):
+    _containers(tables, 'History', 'Cookies', 'DOMStore', 'Content')
+    tables['Container_1'] = FakeTable(_ENTRY, [_row('Visited: ann@https://a.example/x?u=b@c')])
+    tables['Container_2'] = FakeTable(_ENTRY, [_row('Cookie:ann@b.example/', AccessCount=1)])
+    tables['Container_3'] = FakeTable(_ENTRY, [_row('DOMStore:https://c.example/')])
+    tables['Container_4'] = FakeTable(_ENTRY, [_row('https://cached.example/i.png')])
+    visit, cookie, storage = wcu.parse_webcache_file('WebCacheV01.dat')
+    assert (visit['title'], visit['url']) == ('Visited: https://a.example/x?u=b@c', 'https://a.example/x?u=b@c')
+    assert visit['value'].endswith('(3 accesses)') and cookie['value'] == 'b.example/ (1 access)'
+    assert (visit['extra']['windows_user'], visit['extra']['kind']) == ('ann', 'history')
+    assert storage['url'] == 'https://c.example/'
 
 
-@pytest.fixture(autouse=True)
-def _reset_fake_state(monkeypatch):
-    global _FAKE_TABLES
-    _FAKE_TABLES = {}
-    _FakeEsedbFile.opened_path = None
-    _FakeEsedbFile.open_should_raise = False
-    monkeypatch.setattr(wcu.pyesedb, "file", _FakeEsedbFile)
-    yield
+def test_daily_history_uses_utc_and_a_repeated_visit_counts_once(tables):
+    _containers(tables, 'History', 'MSHist012023111420231115')
+    tables['Container_1'] = FakeTable(_ENTRY, [_row('Visited: ann@https://a.example/', ModifiedTime=_ft(_AT))])
+    # The daily list keeps ModifiedTime in local time.
+    tables['Container_2'] = FakeTable(_ENTRY, [_row(':2023111420231115: ann@https://a.example/', ModifiedTime=_ft(_AT + 7200)),
+                                               _row(':2023111420231115: ann@https://b.example/', ModifiedTime=_ft(_AT + 7200))])
+    records = wcu.parse_webcache_file('WebCacheV01.dat')
+    assert [(r['url'], r['timestamp']) for r in records] == [('https://a.example/', _AT), ('https://b.example/', _AT)]
 
 
-def _containers_table(rows):
-    """rows: [(container_id, name), ...]"""
-    return _FakeTable(['ContainerId', 'Name'], [{'ContainerId': cid, 'Name': name} for cid, name in rows])
+def test_downloads_show_the_address_and_where_they_were_saved(tables):
+    _containers(tables, 'iedownload')
+    blob = b'\x05\0' * 40 + 'https://d.example/f.zip\0C:\\Users\\ann\\Downloads\\f.zip\0'.encode('utf-16-le')
+    tables['Container_1'] = FakeTable(_ENTRY, [_row('iedownload:{A0236E38}', ResponseHeaders=blob)])
+    (r,) = wcu.parse_webcache_file('WebCacheV01.dat')
+    assert r['title'] == 'Downloaded: https://d.example/f.zip'
+    assert r['extra']['saved_as'] == 'C:\\Users\\ann\\Downloads\\f.zip'
 
 
-def test_parse_webcache_file_extracts_history_and_cookies_containers(tmp_path):
-    accessed = _unix_to_filetime(1700000000)
-    modified = _unix_to_filetime(1700000100)
-    _FAKE_TABLES[wcu._CONTAINERS_TABLE_NAME] = _containers_table([
-        (5, 'History'), (8, 'Cookies'), (12, 'iedownload'),  # iedownload is NOT a target
-    ])
-    _FAKE_TABLES['Container_5'] = _FakeTable(
-        ['EntryId', 'Url', 'AccessedTime', 'ModifiedTime', 'ExpiryTime', 'AccessCount'], [
-            {'EntryId': 1, 'Url': 'Visited: https://example.com/case-notes',
-             'AccessedTime': accessed, 'ModifiedTime': modified, 'ExpiryTime': None, 'AccessCount': 3},
-        ])
-    _FAKE_TABLES['Container_8'] = _FakeTable(['EntryId', 'Url', 'ModifiedTime'], [
-        {'EntryId': 1, 'Url': 'Cookie:bob@example.com/', 'ModifiedTime': modified},
-    ])
-
-    records = wcu.parse_webcache_file(str(tmp_path / 'WebCacheV01.dat'))
-    assert len(records) == 2
-    history_rec = next(r for r in records if r["extra"]["container"] == 'History')
-    assert history_rec["title"] == 'https://example.com/case-notes'  # tag prefix stripped
-    assert history_rec["extra"]["raw_url"] == 'Visited: https://example.com/case-notes'  # raw preserved
-    assert history_rec["timestamp"] == 1700000100.0  # modified_time preferred over accessed_time
-    assert history_rec["extra"]["access_count"] == 3
-
-    cookie_rec = next(r for r in records if r["extra"]["container"] == 'Cookies')
-    assert cookie_rec["title"] == 'bob@example.com/'
-    assert cookie_rec["extra"]["raw_url"] == 'Cookie:bob@example.com/'
+def test_windows_10_cookie_table(tables):
+    _containers(tables, 'Cookies')
+    tables['CookieEntryEx_1'] = FakeTable(
+        {'RDomain': LARGE_TEXT, 'Path': LARGE_TEXT, 'Name': LARGE_BINARY, 'Value': LARGE_BINARY, 'LastModified': INT64},
+        [{'RDomain': 'com.example', 'Path': '/', 'Name': b'id\0', 'Value': b'42\0', 'LastModified': _ft(_AT)}])
+    (r,) = wcu.parse_webcache_file('WebCacheV01.dat')
+    assert (r['title'], r['url'], r['value'], r['timestamp']) == ('Cookie: example.com', 'example.com/', 'id=42', _AT)
 
 
-def test_parse_webcache_file_skips_non_target_containers(tmp_path):
-    _FAKE_TABLES[wcu._CONTAINERS_TABLE_NAME] = _containers_table([
-        (99, 'iedownload'), (100, 'ImageStore'),
-    ])
-    # Even if a table happened to exist for a non-target container, it must never be read.
-    _FAKE_TABLES['Container_99'] = _FakeTable(['Url'], [{'Url': 'should never be read'}])
-    records = wcu.parse_webcache_file(str(tmp_path / 'WebCacheV01.dat'))
-    assert records == []
-
-
-def test_parse_webcache_file_falls_back_to_accessed_time_when_modified_missing(tmp_path):
-    accessed = _unix_to_filetime(1700000000)
-    _FAKE_TABLES[wcu._CONTAINERS_TABLE_NAME] = _containers_table([(5, 'History')])
-    _FAKE_TABLES['Container_5'] = _FakeTable(['Url', 'AccessedTime'], [
-        {'Url': 'https://plain-no-tag.example.com/', 'AccessedTime': accessed},
-    ])
-    records = wcu.parse_webcache_file(str(tmp_path / 'WebCacheV01.dat'))
-    assert len(records) == 1
-    assert records[0]["timestamp"] == 1700000000.0
-    assert records[0]["title"] == 'https://plain-no-tag.example.com/'  # no tag to strip
-
-
-def test_parse_webcache_file_missing_containers_table_returns_empty(tmp_path):
-    assert wcu.parse_webcache_file(str(tmp_path / 'WebCacheV01.dat')) == []
-
-
-def test_parse_webcache_file_open_failure_returns_empty_not_raises(tmp_path):
-    _FakeEsedbFile.open_should_raise = True
-    assert wcu.parse_webcache_file(str(tmp_path / 'WebCacheV01.dat')) == []
-
-
-def test_parse_webcache_file_row_with_no_url_is_skipped(tmp_path):
-    _FAKE_TABLES[wcu._CONTAINERS_TABLE_NAME] = _containers_table([(5, 'History')])
-    _FAKE_TABLES['Container_5'] = _FakeTable(['Url', 'AccessedTime'], [
-        {'Url': None, 'AccessedTime': _unix_to_filetime(1700000000)},
-    ])
-    assert wcu.parse_webcache_file(str(tmp_path / 'WebCacheV01.dat')) == []
-
-
-def test_strip_url_tag_handles_all_known_prefixes_and_plain_urls():
-    assert wcu._strip_url_tag('Visited: https://x.com/') == 'https://x.com/'
-    assert wcu._strip_url_tag('Cookie:bob@x.com/') == 'bob@x.com/'
-    assert wcu._strip_url_tag('https://plain.com/') == 'https://plain.com/'
-    assert wcu._strip_url_tag(None) is None
+def test_missing_tables_empty_rows_and_other_files_give_nothing(tables):
+    assert wcu.parse_webcache_file('WebCacheV01.dat') == []
+    _containers(tables, 'History')
+    tables['Container_1'] = FakeTable(_ENTRY, [_row(None)])
+    assert wcu.parse_webcache_file('WebCacheV01.dat') == []
+    assert wcu.parse_webcache_file('x.broken') == []
 
 
 def test_find_webcache_files_matches_both_real_version_filenames(tmp_path):

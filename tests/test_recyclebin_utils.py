@@ -116,3 +116,21 @@ def test_find_recyclebin_files_ignores_files_outside_a_recyclebin_ancestor(tmp_p
     (tmp_path / "$Important_notes.txt").write_bytes(b"x")
     found, truncated = rb.find_recyclebin_files(str(tmp_path))
     assert found == []
+
+
+def test_windows_xp_info2_list(tmp_path):
+    def entry(name, index, gone=False):
+        ansi = bytearray(name.encode('cp1252').ljust(260, b'\0'))
+        if gone:
+            ansi[0] = 0
+        return bytes(ansi) + struct.pack('<IIQI', index, 2, 133444736000000000, 4096) + name.encode('utf-16-le').ljust(520, b'\0')
+    folder = tmp_path / 'RECYCLER' / 'S-1-5-21-1'
+    folder.mkdir(parents=True)
+    data = struct.pack('<5I', 5, 2, 2, 800, 0) + entry('C:\\a.txt', 1) + entry('C:\\b.txt', 2, gone=True)
+    (folder / 'INFO2').write_bytes(data + b'\0' * 100)
+    (tmp_path / 'INFO2').write_bytes(data)  # not in a recycle bin
+    found, _ = rb.find_recyclebin_files(str(tmp_path))
+    assert found == [str(folder / 'INFO2')]
+    a, b = rb.parse_recyclebin_file(found[0])
+    assert (a['title'], a['value'], a['timestamp']) == ('C:\\a.txt', '4,096 bytes', 1700000000.0)
+    assert b['title'] == 'C:\\b.txt' and b['extra']['no_longer_in_bin']

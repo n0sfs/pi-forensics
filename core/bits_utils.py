@@ -95,7 +95,7 @@ from core.evidence_walk import walk_evidence
 
 BITS_FILENAME = 'qmgr.db'
 BITS_SCAN_MAX_CANDIDATES = 10
-BITS_SCAN_MAX_WALKED = 20_000
+BITS_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 BITS_MAX_JOBS = 2_000
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}

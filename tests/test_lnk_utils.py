@@ -7,6 +7,7 @@ against the real LnkParse3 library on the deployed Pi (2026-08-25).
 Skipped (not failed) if LnkParse3 isn't installed - a genuinely optional
 pip dependency (Part C), not a platform limitation.
 """
+import io
 import struct
 import datetime
 
@@ -119,3 +120,24 @@ def test_parse_lnk_file_unreadable_file_returns_empty_not_raises(tmp_path):
     bad_path = tmp_path / "garbage.lnk"
     bad_path.write_bytes(b"not a real lnk file")
     assert lu.parse_lnk_file(str(bad_path)) == []
+
+
+def _header(flags):
+    return (struct.pack('<I', 0x4C) + bytes.fromhex('0114020000000000c000000000000046') + struct.pack('<I', flags)).ljust(0x4C, b'\0')
+
+
+def test_a_shortcut_without_a_file_path_shows_its_target_from_the_item_list():
+    drive = b'\x19\x00\x2fC:\\'.ljust(0x19, b'\0')
+    folder = b'\x31\x00' + b'\0' * 4 + b'\0' * 4 + b'\x10\x00' + b'Reports\0'
+    items = drive + struct.pack('<H', len(folder) + 2) + folder + b'\0\0'
+    (r,) = lu.parse_lnk_from_filelike(io.BytesIO(_header(0x81) + struct.pack('<H', len(items)) + items + b'\0' * 4))
+    assert (r['value'], r['title']) == ('C:\\Reports', 'Reports')
+
+
+def test_the_computer_a_target_came_from():
+    droid = '846ee3bb-7039-11de-9d20-001d09fa5a1c'
+    assert lu._origin_computer({'machine_identifier': 'pc-1', 'birth_droid_file_identifier': droid}) == {
+        'target_computer': 'pc-1', 'target_mac_address': '00:1d:09:fa:5a:1c'}
+    # A random node (multicast bit set) is not a network card's address.
+    assert lu._origin_computer({'birth_droid_file_identifier': droid.replace('001d', '011d')}) == {}
+    assert lu._origin_computer({'birth_droid_file_identifier': 'junk'}) == {}

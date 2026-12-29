@@ -1043,6 +1043,68 @@ def parse_linux_ld_preload_file(path, filename=None):
     } for lib in libraries]
 
 
+# --- Software installed and removed (dpkg, apt, dnf/yum) ---
+
+PACKAGE_LOG_MAX_CANDIDATES = 60
+PACKAGE_LOG_MAX_EVENTS = 20_000
+_PACKAGE_LOG_NAME = re.compile(r'(dpkg\.log|dnf\.rpm\.log|history\.log)([.-][\w.-]+)?$')
+_DPKG_LINE = re.compile(r'(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) (install|upgrade|remove|purge) (\S+) (\S+) (\S+)')
+_DNF_LINE = re.compile(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)([+-]\d{4}|Z)\s+\S+\s+(Installed|Upgraded|Upgrade|Erased|Removed|Downgraded): (\S+)')
+_NO_ZONE = "the computer's local time, read as this station's time zone"
+
+
+def is_package_log_candidate(name, containing_dir):
+    if not _PACKAGE_LOG_NAME.match(name):
+        return False
+    return not name.startswith('history') or os.path.basename((containing_dir or '').rstrip('/\\')).lower() == 'apt'
+
+
+def _local_epoch(text):
+    try:
+        return time.mktime(time.strptime(text, '%Y-%m-%d %H:%M:%S'))
+    except (ValueError, OverflowError):
+        return None
+
+
+def parse_linux_package_log_file(path, filename=None):
+    name = filename or os.path.basename(path)
+    records = []
+
+    def add(title, value, timestamp, **extra):
+        records.append({"artifact_type": "linux_package_change", "title": title, "url": "", "value": value,
+                        "timestamp": timestamp, "extra": {"log_file": name, **extra}})
+    try:
+        with _open_maybe_compressed(path, name) as f:
+            started = who = None
+            for raw in f:
+                if len(records) >= PACKAGE_LOG_MAX_EVENTS:
+                    break
+                line = (raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else raw).rstrip()
+                if name.startswith('history'):  # apt: who asked for what; dpkg.log has the packages
+                    if line.startswith('Start-Date: '):
+                        started = _local_epoch(' '.join(line[12:].split()))
+                        who = None
+                    elif line.startswith('Requested-By: '):
+                        if records and who is None and records[-1]['timestamp'] == started:
+                            records[-1]['extra']['requested_by'] = who = line[14:]
+                    elif line.startswith('Commandline: '):
+                        add(line[13:], "Package manager command", started, timestamp_is=_NO_ZONE)
+                    continue
+                m = _DPKG_LINE.match(line)
+                if m:
+                    action = {'install': 'Installed', 'upgrade': 'Upgraded', 'remove': 'Removed', 'purge': 'Purged'}[m.group(3)]
+                    version = m.group(6) if m.group(3) in ('install', 'upgrade') else m.group(5)
+                    add(m.group(4), f"{action} {version}", _local_epoch(f"{m.group(1)} {m.group(2)}"), timestamp_is=_NO_ZONE)
+                    continue
+                m = _DNF_LINE.match(line)
+                if m:
+                    at = datetime.datetime.fromisoformat(m.group(1) + m.group(2).replace('Z', '+0000'))
+                    add(m.group(4), {'Upgrade': 'Upgraded', 'Erased': 'Removed'}.get(m.group(3), m.group(3)), at.timestamp())
+    except (OSError, EOFError, lzma.LZMAError) as e:
+        print(f"Warning: could not read all of {path}: {e}")
+    return records
+
+
 # Shared dispatcher for the in-image route (routes/image_browser.py) -
 # (is_candidate(name, containing_dir) -> bool, parse_fn(path) -> records)
 # per artifact key. The real-fs route (routes/file_explorer.py) has its
@@ -1064,6 +1126,7 @@ LINUX_ARTIFACT_IMAGE_MATCHERS = {
     "auth_log": (_on_parent_dir(is_auth_log_candidate), parse_linux_auth_log_file),
     "journald_log": (_on_parent_dir(is_journald_candidate), parse_linux_journald_file),
     "wtmp_login": (_on_parent_dir(is_wtmp_candidate), parse_linux_wtmp_file),
+    "package_log": (_on_parent_dir(is_package_log_candidate), parse_linux_package_log_file),
 }
 LINUX_ARTIFACT_DEFAULT_TYPES = list(LINUX_ARTIFACT_IMAGE_MATCHERS)
 
@@ -1073,7 +1136,7 @@ LINUX_ARTIFACT_MAX_CANDIDATES = {
     "cron_job": LINUX_CRON_MAX_CANDIDATES, "systemd_unit": SYSTEMD_UNIT_MAX_CANDIDATES,
     "ssh_keys": SSH_KEYS_MAX_CANDIDATES, "ld_preload": LD_PRELOAD_MAX_CANDIDATES,
     "auth_log": LINUX_AUTH_LOG_MAX_CANDIDATES, "journald_log": JOURNALD_MAX_CANDIDATES,
-    "wtmp_login": LINUX_WTMP_MAX_CANDIDATES,
+    "wtmp_login": LINUX_WTMP_MAX_CANDIDATES, "package_log": PACKAGE_LOG_MAX_CANDIDATES,
 }
 
 

@@ -1,170 +1,59 @@
-"""Tests for core/winsearch_utils.py, using the same stand-in-object
-technique already proven for core/srum_utils.py's own test suite
-(mirrors pyesedb's real, live-confirmed API - no genuine Windows.edb was
-available this session, see the module's own docstring)."""
+"""Windows Search index (Windows.edb) parsing."""
 import pytest
 
-pyesedb_real = pytest.importorskip("pyesedb", reason="libesedb-python not installed")
+pytest.importorskip("pyesedb", reason="libesedb-python not installed")
 
+import core.ese_utils as ese
 import core.winsearch_utils as wsu
-
-FILETIME_EPOCH_OFFSET_SECONDS = 11_644_473_600
-FILETIME_100NS_PER_SECOND = 10_000_000
+from tests.fake_ese import BINARY, LARGE_BINARY, LARGE_TEXT, FakeDatabase, FakeTable
 
 
-def _unix_to_filetime(unix_seconds):
-    return int((unix_seconds + FILETIME_EPOCH_OFFSET_SECONDS) * FILETIME_100NS_PER_SECOND)
+@pytest.fixture
+def tables(monkeypatch):
+    db = FakeDatabase()
+    monkeypatch.setattr(ese.pyesedb, 'file', lambda: db)
+    yield db.tables
+    assert db.closed or db.path is None
 
 
-class _FakeColumn:
-    def __init__(self, name):
-        self._name = name
-
-    def get_name(self):
-        return self._name
+_COLUMNS = {'System_ItemPathDisplayNarrow': LARGE_TEXT, 'System_ItemPathDisplay': LARGE_TEXT,
+            'System_ItemNameDisplay': LARGE_TEXT, 'System_DateModified': BINARY, 'System_Size': BINARY,
+            'System_Search_AutoSummary': LARGE_TEXT}
+_AT = 1700000000
 
 
-class _FakeRecord:
-    def __init__(self, columns, row):
-        self._columns = columns
-        self._row = row
-
-    def _val(self, idx):
-        return self._row.get(self._columns[idx])
-
-    def get_value_data_as_integer(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, int) else None
-
-    def get_value_data_as_string(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, str) else None
-
-    def get_value_data(self, idx):
-        v = self._val(idx)
-        return v if isinstance(v, bytes) else None
+def _row(order, **more):
+    return {'System_ItemPathDisplayNarrow': 'notes (C:\\Users)', 'System_ItemPathDisplay': 'C:\\Users\\notes.txt',
+            'System_ItemNameDisplay': 'notes.txt', 'System_Size': (1266).to_bytes(8, order),
+            'System_DateModified': int((_AT + 11644473600) * 10**7).to_bytes(8, order), **more}
 
 
-class _FakeTable:
-    def __init__(self, columns, rows):
-        self._columns = columns
-        self._rows = rows
-
-    def get_number_of_columns(self):
-        return len(self._columns)
-
-    def get_column(self, i):
-        return _FakeColumn(self._columns[i])
-
-    def get_number_of_records(self):
-        return len(self._rows)
-
-    def get_record(self, i):
-        return _FakeRecord(self._columns, self._rows[i])
+def test_windows_7_layout(tables):
+    columns = {**_COLUMNS, 'System_Search_AutoSummary': LARGE_BINARY}  # scrambled there
+    tables['SystemIndex_0A'] = FakeTable(columns, [_row('big', System_Search_AutoSummary=b'BDgj.rcp8')])
+    (r,) = wsu.parse_winsearch_file('Windows.edb')
+    assert (r['title'], r['value'], r['timestamp']) == ('notes.txt', 'C:\\Users\\notes.txt', _AT)
+    assert (r['extra']['size'], r['extra']['content_summary']) == (1266, None)
 
 
-class _FakeEsedbFile:
-    opened_path = None
-    open_should_raise = False
-
-    def open(self, path):
-        _FakeEsedbFile.opened_path = path
-        if _FakeEsedbFile.open_should_raise:
-            raise IOError("not a valid ESE database")
-
-    def close(self):
-        pass
-
-    def get_table_by_name(self, name):
-        return _FAKE_TABLES.get(name)
+def test_windows_10_layout_with_numbered_columns(tables):
+    number = {name: f'{4000 + i}-{name}' for i, name in enumerate(_COLUMNS)}
+    row = {number[k]: v for k, v in _row('little', System_Search_AutoSummary='x' * 1000).items()}
+    tables['SystemIndex_PropertyStore'] = FakeTable({number[k]: t for k, t in _COLUMNS.items()}, [row])
+    (r,) = wsu.parse_winsearch_file('Windows.edb')
+    assert (r['timestamp'], r['extra']['size'], r['extra']['path']) == (_AT, 1266, 'C:\\Users\\notes.txt')
+    assert len(r['extra']['content_summary']) == wsu.WINSEARCH_MAX_SUMMARY_LEN + 3
 
 
-_FAKE_TABLES = {}
+def test_an_item_without_a_path_says_so(tables):
+    tables['SystemIndex_PropertyStore'] = FakeTable(_COLUMNS, [_row('little', System_ItemPathDisplay=None), {}])
+    (r,) = wsu.parse_winsearch_file('Windows.edb')
+    assert (r['title'], r['value']) == ('notes.txt', '(path unavailable)')
 
 
-@pytest.fixture(autouse=True)
-def _reset_fake_state(monkeypatch):
-    global _FAKE_TABLES
-    _FAKE_TABLES = {}
-    _FakeEsedbFile.opened_path = None
-    _FakeEsedbFile.open_should_raise = False
-    monkeypatch.setattr(wsu.pyesedb, "file", _FakeEsedbFile)
-    yield
-
-
-def test_parse_winsearch_file_extracts_real_fields_unprefixed_columns(tmp_path):
-    columns = ['WorkID', 'System_ItemPathDisplay', 'System_ItemNameDisplay',
-               'System_DateModified', 'System_Size', 'System_Search_AutoSummary']
-    modified_ft = _unix_to_filetime(1700000000)
-    _FAKE_TABLES[wsu._PROPERTY_STORE_TABLE_NAME] = _FakeTable(columns, [
-        {'WorkID': 1, 'System_ItemPathDisplay': r'C:\Users\bob\Documents\case_notes.docx',
-         'System_ItemNameDisplay': 'case_notes.docx', 'System_DateModified': modified_ft,
-         'System_Size': 40960, 'System_Search_AutoSummary': 'Confidential findings regarding...'},
-    ])
-    records = wsu.parse_winsearch_file(str(tmp_path / wsu.WINSEARCH_FILENAME))
-    assert len(records) == 1
-    r = records[0]
-    assert r["artifact_type"] == "winsearch_indexed_item"
-    assert r["title"] == 'case_notes.docx'
-    assert r["extra"]["path"] == r'C:\Users\bob\Documents\case_notes.docx'
-    assert r["extra"]["size"] == 40960
-    assert r["timestamp"] == 1700000000.0
-    assert 'Confidential findings' in r["extra"]["content_summary"]
-
-
-def test_parse_winsearch_file_matches_prefixed_column_names_via_substring(tmp_path):
-    # The real, disclosed uncertainty this module exists to handle
-    # defensively - a real Windows.edb's PropertyStore columns may carry
-    # a numeric/chunk-index prefix, confirmed via substring matching
-    # rather than an exact-name lookup.
-    columns = ['WorkID', '0_System_ItemPathDisplay', '3_System_ItemNameDisplay']
-    _FAKE_TABLES[wsu._PROPERTY_STORE_TABLE_NAME] = _FakeTable(columns, [
-        {'WorkID': 5, '0_System_ItemPathDisplay': r'D:\evidence\report.pdf',
-         '3_System_ItemNameDisplay': 'report.pdf'},
-    ])
-    records = wsu.parse_winsearch_file(str(tmp_path / wsu.WINSEARCH_FILENAME))
-    assert len(records) == 1
-    assert records[0]["title"] == 'report.pdf'
-    assert records[0]["extra"]["path"] == r'D:\evidence\report.pdf'
-
-
-def test_parse_winsearch_file_missing_path_falls_back_honestly(tmp_path):
-    columns = ['WorkID', 'System_ItemNameDisplay']
-    _FAKE_TABLES[wsu._PROPERTY_STORE_TABLE_NAME] = _FakeTable(columns, [
-        {'WorkID': 9, 'System_ItemNameDisplay': 'orphan_item.txt'},
-    ])
-    records = wsu.parse_winsearch_file(str(tmp_path / wsu.WINSEARCH_FILENAME))
-    assert records[0]["extra"]["path"] is None
-    assert records[0]["value"].startswith("(path unavailable)")
-
-
-def test_parse_winsearch_file_truncates_long_summary(tmp_path):
-    columns = ['WorkID', 'System_ItemPathDisplay', 'System_Search_AutoSummary']
-    long_summary = 'x' * 1000
-    _FAKE_TABLES[wsu._PROPERTY_STORE_TABLE_NAME] = _FakeTable(columns, [
-        {'WorkID': 1, 'System_ItemPathDisplay': r'C:\x.txt', 'System_Search_AutoSummary': long_summary},
-    ])
-    records = wsu.parse_winsearch_file(str(tmp_path / wsu.WINSEARCH_FILENAME))
-    assert records[0]["extra"]["content_summary"].endswith('...')
-    assert len(records[0]["extra"]["content_summary"]) == wsu.WINSEARCH_MAX_SUMMARY_LEN + 3
-
-
-def test_parse_winsearch_file_missing_property_store_table_returns_empty(tmp_path):
-    assert wsu.parse_winsearch_file(str(tmp_path / wsu.WINSEARCH_FILENAME)) == []
-
-
-def test_parse_winsearch_file_open_failure_returns_empty_not_raises(tmp_path):
-    _FakeEsedbFile.open_should_raise = True
-    assert wsu.parse_winsearch_file(str(tmp_path / wsu.WINSEARCH_FILENAME)) == []
-
-
-def test_parse_winsearch_file_caps_record_count(tmp_path):
-    columns = ['WorkID', 'System_ItemPathDisplay']
-    rows = [{'WorkID': i, 'System_ItemPathDisplay': f'C:\\file{i}.txt'}
-            for i in range(wsu.WINSEARCH_MAX_RECORDS + 300)]
-    _FAKE_TABLES[wsu._PROPERTY_STORE_TABLE_NAME] = _FakeTable(columns, rows)
-    records = wsu.parse_winsearch_file(str(tmp_path / wsu.WINSEARCH_FILENAME))
-    assert len(records) == wsu.WINSEARCH_MAX_RECORDS
+def test_other_files_give_nothing(tables):
+    assert wsu.parse_winsearch_file('Windows.edb') == []
+    assert wsu.parse_winsearch_file('x.broken') == []
 
 
 def test_find_winsearch_files_matches_exact_basename_case_insensitively(tmp_path):

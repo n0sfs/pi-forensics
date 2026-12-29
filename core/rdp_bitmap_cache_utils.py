@@ -74,7 +74,7 @@ import struct
 from core.evidence_walk import walk_evidence
 
 RDP_BITMAP_CACHE_SCAN_MAX_CANDIDATES = 20
-RDP_BITMAP_CACHE_SCAN_MAX_WALKED = 20_000
+RDP_BITMAP_CACHE_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 RDP_BITMAP_CACHE_MAX_TILES_PER_FILE = 20_000
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}

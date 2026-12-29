@@ -41,7 +41,7 @@ import shutil
 import sqlite3
 import plistlib
 import tempfile
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 import datetime
 
 from core.evidence_walk import walk_evidence
@@ -79,6 +79,10 @@ def webkit_time_to_unix(value):
 # The one exception: moz_cookies.expiry is stored in whole SECONDS since
 # the Unix epoch, not PRTime microseconds - handled separately below, never
 # routed through this function.
+def unix_to_webkit_time(value):
+    return (value + WEBKIT_EPOCH_OFFSET_SECONDS) * 1_000_000 if value else None
+
+
 def firefox_time_to_unix(value):
     """Converts a Firefox PRTime microsecond timestamp (int, or numeric
     string) to Unix epoch seconds. Returns None for 0/empty/unparseable -
@@ -169,24 +173,25 @@ def _plist_date_to_unix(value):
 # assumed or parsed, since basename-only matching (identical to the Chrome
 # approach) already finds them regardless of what the containing folder is
 # called or how deep it's nested.
-CHROME_ARTIFACT_FILENAMES = {'History', 'Cookies', 'Bookmarks'}
-FIREFOX_ARTIFACT_FILENAMES = {'places.sqlite', 'cookies.sqlite'}
+CHROME_ARTIFACT_FILENAMES = {'History', 'Cookies', 'Bookmarks', 'Login Data', 'Web Data'}
+FIREFOX_ARTIFACT_FILENAMES = {'places.sqlite', 'cookies.sqlite', 'formhistory.sqlite', 'logins.json'}
 # Safari's own fixed filenames all carry a real extension, unlike Chrome's
 # bare 'History'/'Cookies'/'Bookmarks' - no basename collision with either
 # other family is possible.
 SAFARI_ARTIFACT_FILENAMES = {'History.db', 'Bookmarks.plist', 'Downloads.plist', 'Cookies.binarycookies'}
 BROWSER_ARTIFACT_FILENAMES = CHROME_ARTIFACT_FILENAMES | FIREFOX_ARTIFACT_FILENAMES | SAFARI_ARTIFACT_FILENAMES
 
-BROWSER_ARTIFACT_MAX_HISTORY = 5000
+BROWSER_ARTIFACT_MAX_HISTORY = 20000  # visits, newest first
 BROWSER_ARTIFACT_MAX_DOWNLOADS = 2000
 BROWSER_ARTIFACT_MAX_COOKIES = 3000
 BROWSER_ARTIFACT_MAX_BOOKMARKS = 2000
+BROWSER_ARTIFACT_MAX_FORM_ENTRIES = 5000
 
 # Real-filesystem candidate discovery only - in-image discovery (routes/
 # image_browser.py) walks via pytsk3's own _tsk_walk() instead, a
 # completely different mechanism, so it isn't shared here.
-BROWSER_ARTIFACT_SCAN_MAX_CANDIDATES = 50  # a case folder can hold multiple users'/profiles' worth
-BROWSER_ARTIFACT_SCAN_MAX_WALKED = 20_000  # safety cap on the walk itself, independent of matches found
+BROWSER_ARTIFACT_SCAN_MAX_CANDIDATES = 300  # several users, browsers and profiles, up to seven files each
+BROWSER_ARTIFACT_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}  # extundelete's fixed output dir name
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')  # bulk carved-file output - same skip-list convention as this app's other whole-folder scanners (reporting.py's _discover_case_files, core/case_index_db.py's artifact-tag backfill sweep)
 
@@ -318,32 +323,140 @@ def _evidence_path_basename(path_str):
     return re.split(r'[\\/]', path_str)[-1]
 
 
+# How a visit came about: Chrome's transition (low byte) and Firefox's visit_type.
+_CHROME_VISITS = {1: 'typed in the address bar', 2: 'from a bookmark', 5: 'from an address bar suggestion',
+                  7: 'submitted a form', 8: 'reloaded', 9: 'searched from the address bar', 10: 'searched from the address bar'}
+_FIREFOX_VISITS = {2: 'typed in the address bar', 3: 'from a bookmark', 5: 'redirected', 6: 'redirected',
+                   7: 'download', 9: 'reloaded'}
+
+
+def _visit_records(conn, artifact_type, visits_sql, pages_sql, to_unix, meanings):
+    """One record per visit, or one per page (at its last visit) when the
+    visit table is missing or was emptied. Reading only the page table loses
+    every visit but the last one."""
+    rows = []
+    try:
+        rows = conn.execute(visits_sql, (BROWSER_ARTIFACT_MAX_HISTORY,)).fetchall()
+    except sqlite3.OperationalError:
+        pass
+    seen = {r[0] for r in rows}
+    try:
+        rows += [(*r, None) for r in conn.execute(pages_sql, (BROWSER_ARTIFACT_MAX_HISTORY,)) if r[0] not in seen]
+    except sqlite3.OperationalError:
+        pass
+    out = []
+    for url, title, visit_count, at, kind in rows[:BROWSER_ARTIFACT_MAX_HISTORY]:
+        how = meanings.get((kind or 0) & 0xFF)
+        out.append({
+            "artifact_type": artifact_type, "title": title or "", "url": url or "",
+            "value": ", ".join(v for v in (f"{visit_count} visit(s)" if visit_count else "", how) if v),
+            "timestamp": to_unix(at),
+            "extra": {"visit_count": visit_count, "visit_kind": how},
+        })
+    return out
+
+
+def _saved_entry(artifact_type, title, url, value, timestamp, **extra):
+    return {"artifact_type": artifact_type, "title": title or "", "url": url or "", "value": value or "",
+            "timestamp": timestamp, "extra": extra}
+
+
+def parse_chrome_logins_db(path):
+    """'Login Data': which accounts were saved for which sites. The password
+    itself is encrypted and is neither read nor reported."""
+    conn, cleanup = _open_sqlite_readonly(path)
+    try:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(logins)")}
+        if not {'origin_url', 'username_value', 'date_created'} <= columns:
+            return []
+        used, times = (c if c in columns else 'NULL' for c in ('date_last_used', 'times_used'))
+        return [_saved_entry("browser_saved_login", f"{user or '(no user name)'} on {url}", url,
+                             f"user name: {user}" + (f", used {n} time(s)" if n else "") if user else "site saved without a user name",
+                             webkit_time_to_unix(created), username=user, last_used=webkit_time_to_unix(last), times_used=n)
+                for url, user, created, last, n in conn.execute(
+                    f"SELECT origin_url, username_value, date_created, {used}, {times} FROM logins "
+                    "ORDER BY date_created DESC LIMIT ?", (BROWSER_ARTIFACT_MAX_FORM_ENTRIES,))]
+    finally:
+        conn.close()
+        cleanup()
+
+
+def parse_chrome_web_data_db(path):
+    """'Web Data': text typed into web forms (names, addresses, searches)."""
+    conn, cleanup = _open_sqlite_readonly(path)
+    try:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(autofill)")}
+        if not {'name', 'value', 'date_created', 'date_last_used'} <= columns:
+            return []
+        # These two dates are plain Unix seconds, unlike the rest of Chrome's.
+        return [_saved_entry("browser_form_entry", f"{field}: {value}", None, f"used {n} time(s)", float(last or created or 0) or None,
+                             field=field, entered=value, first_used=float(created or 0) or None, times_used=n)
+                for field, value, created, last, n in conn.execute(
+                    "SELECT name, value, date_created, date_last_used, count FROM autofill "
+                    "ORDER BY date_last_used DESC LIMIT ?", (BROWSER_ARTIFACT_MAX_FORM_ENTRIES,))]
+    finally:
+        conn.close()
+        cleanup()
+
+
+def parse_firefox_formhistory_db(path):
+    conn, cleanup = _open_sqlite_readonly(path)
+    try:
+        return [_saved_entry("browser_search_term" if field == 'searchbar-history' else "browser_form_entry",
+                             value if field == 'searchbar-history' else f"{field}: {value}", None, f"used {n} time(s)",
+                             firefox_time_to_unix(last), field=field, entered=value, first_used=firefox_time_to_unix(first), times_used=n)
+                for field, value, n, first, last in conn.execute(
+                    "SELECT fieldname, value, timesUsed, firstUsed, lastUsed FROM moz_formhistory "
+                    "ORDER BY lastUsed DESC LIMIT ?", (BROWSER_ARTIFACT_MAX_FORM_ENTRIES,))]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+        cleanup()
+
+
+def parse_firefox_logins_json(path):
+    """logins.json: which sites have a saved login. Firefox encrypts the user
+    name as well as the password."""
+    with open(path, encoding='utf-8') as f:
+        saved = json.load(f).get('logins') or []
+
+    def seconds(value):
+        return value / 1000 if isinstance(value, (int, float)) and value > 0 else None
+    return [_saved_entry("browser_saved_login", f"Saved login on {e.get('hostname', '')}", e.get('hostname'),
+                         "user name encrypted" + (f", used {e['timesUsed']} time(s)" if e.get('timesUsed') else ""),
+                         seconds(e.get('timeCreated')), last_used=seconds(e.get('timeLastUsed')),
+                         password_changed=seconds(e.get('timePasswordChanged')), times_used=e.get('timesUsed'))
+            for e in saved[:BROWSER_ARTIFACT_MAX_FORM_ENTRIES] if isinstance(e, dict)]
+
+
+def _chrome_search_terms(conn):
+    try:
+        return [_saved_entry("browser_search_term", term, url, "searched from the address bar or a search page", webkit_time_to_unix(at))
+                for term, url, at in conn.execute(
+                    "SELECT k.term, u.url, u.last_visit_time FROM keyword_search_terms k JOIN urls u ON k.url_id = u.id "
+                    "ORDER BY u.last_visit_time DESC LIMIT ?", (BROWSER_ARTIFACT_MAX_FORM_ENTRIES,))]
+    except sqlite3.OperationalError:
+        return []
+
+
 def parse_chrome_history_db(path):
-    """Returns {"history": [...], "downloads": [...]}, each capped. Both
+    """Returns {"history": [...], "searches": [...], "downloads": [...]}, each capped. All
     live in the same 'History' SQLite file. Column sets are queried
     defensively (try the modern schema, catch and skip on failure) since
     Chrome's exact download-table columns have shifted across versions -
     a version mismatch degrades to an empty downloads list rather than
     failing the whole parse."""
-    history, downloads = [], []
+    downloads = []
     conn, _sqlite_cleanup = _open_sqlite_readonly(path)
     try:
-        try:
-            cur = conn.execute(
-                "SELECT u.url, u.title, u.visit_count, u.last_visit_time "
-                "FROM urls u ORDER BY u.last_visit_time DESC LIMIT ?",
-                (BROWSER_ARTIFACT_MAX_HISTORY,))
-            for url, title, visit_count, last_visit_time in cur:
-                history.append({
-                    "artifact_type": "chrome_history",
-                    "title": title or "",
-                    "url": url or "",
-                    "value": f"{visit_count} visit(s)" if visit_count else "",
-                    "timestamp": webkit_time_to_unix(last_visit_time),
-                    "extra": {"visit_count": visit_count},
-                })
-        except sqlite3.OperationalError:
-            pass  # not a real/recognizable History table - leave history empty, still try downloads
+        history = _visit_records(
+            conn, "chrome_history",
+            "SELECT u.url, u.title, u.visit_count, v.visit_time, v.transition FROM visits v JOIN urls u ON v.url = u.id "
+            "ORDER BY v.visit_time DESC LIMIT ?",
+            "SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT ?",
+            webkit_time_to_unix, _CHROME_VISITS)
+        searches = _chrome_search_terms(conn)
 
         try:
             cur = conn.execute(
@@ -351,7 +464,12 @@ def parse_chrome_history_db(path):
                 "FROM downloads ORDER BY start_time DESC LIMIT ?",
                 (BROWSER_ARTIFACT_MAX_DOWNLOADS,))
         except sqlite3.OperationalError:
-            cur = []  # older Chrome used different column names - skip rather than guess
+            try:  # Chrome before 2013, whose dates here are plain Unix seconds
+                cur = [(p, u, unix_to_webkit_time(t), None, got, total, state) for p, u, t, got, total, state in conn.execute(
+                    "SELECT full_path, url, start_time, received_bytes, total_bytes, state FROM downloads "
+                    "ORDER BY start_time DESC LIMIT ?", (BROWSER_ARTIFACT_MAX_DOWNLOADS,))]
+            except sqlite3.OperationalError:
+                cur = []
         for target_path, tab_url, start_time, end_time, received_bytes, total_bytes, state in cur:
             downloads.append({
                 "artifact_type": "chrome_downloads",
@@ -368,7 +486,7 @@ def parse_chrome_history_db(path):
     finally:
         conn.close()
         _sqlite_cleanup()
-    return {"history": history, "downloads": downloads}
+    return {"history": history, "searches": searches, "downloads": downloads}
 
 
 def parse_chrome_cookies_db(path):
@@ -385,14 +503,16 @@ def parse_chrome_cookies_db(path):
     cookies = []
     conn, _sqlite_cleanup = _open_sqlite_readonly(path)
     try:
-        try:
-            cur = conn.execute(
-                "SELECT host_key, name, value, LENGTH(encrypted_value), path, expires_utc, "
-                "is_secure, is_httponly, creation_utc "
-                "FROM cookies ORDER BY creation_utc DESC LIMIT ?",
-                (BROWSER_ARTIFACT_MAX_COOKIES,))
-        except sqlite3.OperationalError:
+        # Chrome before 2018 names two columns differently, before 2014 has no
+        # encrypted value.
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(cookies)")}
+        if not {'host_key', 'name', 'value', 'creation_utc'} <= columns:
             return cookies  # not a real/recognizable Cookies table
+        secure, httponly = (new if new in columns else old for new, old in (('is_secure', 'secure'), ('is_httponly', 'httponly')))
+        encrypted = 'LENGTH(encrypted_value)' if 'encrypted_value' in columns else '0'
+        cur = conn.execute(
+            f"SELECT host_key, name, value, {encrypted}, path, expires_utc, {secure}, {httponly}, creation_utc "
+            "FROM cookies ORDER BY creation_utc DESC LIMIT ?", (BROWSER_ARTIFACT_MAX_COOKIES,))
         for host_key, name, value, enc_len, path_, expires_utc, is_secure, is_httponly, creation_utc in cur:
             display_value = value if value else ("[encrypted]" if enc_len else "")
             cookies.append({
@@ -478,26 +598,16 @@ def parse_firefox_places_db(path):
     Chrome's separate History/Bookmarks files. Every timestamp column here
     is PRTime (Firefox's own microseconds-since-Unix-epoch), never the
     WebKit epoch - see firefox_time_to_unix()."""
-    history, bookmarks, downloads = [], [], []
+    bookmarks, downloads = [], []
     conn, _sqlite_cleanup = _open_sqlite_readonly(path)
     try:
-        try:
-            cur = conn.execute(
-                "SELECT p.url, p.title, p.visit_count, p.last_visit_date "
-                "FROM moz_places p WHERE p.last_visit_date IS NOT NULL "
-                "ORDER BY p.last_visit_date DESC LIMIT ?",
-                (BROWSER_ARTIFACT_MAX_HISTORY,))
-            for url, title, visit_count, last_visit_date in cur:
-                history.append({
-                    "artifact_type": "firefox_history",
-                    "title": title or "",
-                    "url": url or "",
-                    "value": f"{visit_count} visit(s)" if visit_count else "",
-                    "timestamp": firefox_time_to_unix(last_visit_date),
-                    "extra": {"visit_count": visit_count},
-                })
-        except sqlite3.OperationalError:
-            pass  # not a real/recognizable moz_places table - leave history empty, still try bookmarks/downloads
+        history = _visit_records(
+            conn, "firefox_history",
+            "SELECT p.url, p.title, p.visit_count, v.visit_date, v.visit_type FROM moz_historyvisits v "
+            "JOIN moz_places p ON v.place_id = p.id ORDER BY v.visit_date DESC LIMIT ?",
+            "SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE last_visit_date IS NOT NULL "
+            "ORDER BY last_visit_date DESC LIMIT ?",
+            firefox_time_to_unix, _FIREFOX_VISITS)
 
         try:
             # type=1 is a real bookmark (fk references moz_places.id); a
@@ -550,7 +660,7 @@ def parse_firefox_places_db(path):
                 # via the same cross-platform-separator-safe helper (a
                 # file:// URI's path can itself be Windows- or POSIX-style
                 # depending on which OS the browser ran on).
-                local_path = re.sub(r'^file:///?', '', dest_uri or '')
+                local_path = unquote(re.sub(r'^file://(?:/(?=[A-Za-z]:))?', '', dest_uri or ''))
                 downloads.append({
                     "artifact_type": "firefox_downloads",
                     "title": _evidence_path_basename(local_path),
@@ -935,11 +1045,19 @@ def parse_browser_profile_file(path, filename, url_list_sets=None):
     try:
         if filename == 'History':
             parsed = parse_chrome_history_db(path)
-            records = parsed["history"] + parsed["downloads"]
+            records = parsed["history"] + parsed["searches"] + parsed["downloads"]
         elif filename == 'Cookies':
             records = parse_chrome_cookies_db(path)
         elif filename == 'Bookmarks':
             records = parse_chrome_bookmarks_json(path)
+        elif filename == 'Login Data':
+            records = parse_chrome_logins_db(path)
+        elif filename == 'Web Data':
+            records = parse_chrome_web_data_db(path)
+        elif filename == 'formhistory.sqlite':
+            records = parse_firefox_formhistory_db(path)
+        elif filename == 'logins.json':
+            records = parse_firefox_logins_json(path)
         elif filename == 'places.sqlite':
             parsed = parse_firefox_places_db(path)
             records = parsed["history"] + parsed["bookmarks"] + parsed["downloads"]

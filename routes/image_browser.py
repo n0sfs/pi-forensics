@@ -68,8 +68,8 @@ from core.crypto_artifacts import (
     CRYPTO_WALLET_MAX_CANDIDATES, parse_crypto_wallet_file, is_crypto_wallet_candidate,
 )
 from core.mobile_artifacts import find_mobile_backup_manifest, parse_mobile_backup_manifest
-from core.evtx_utils import EVTX_EXTENSION, EVTX_SCAN_MAX_CANDIDATES, parse_evtx_file
-from core.prefetch_utils import PREFETCH_EXTENSION, PREFETCH_SCAN_MAX_CANDIDATES, parse_prefetch_file
+from core.evtx_utils import EVTX_SCAN_MAX_CANDIDATES, is_event_log_candidate, parse_evtx_file
+from core.prefetch_utils import PREFETCH_SCAN_MAX_CANDIDATES, is_program_run_candidate, parse_prefetch_file
 from core.thumbcache_utils import (
     THUMBCACHE_FILENAME_RE, THUMBCACHE_IDX_FILENAME, THUMBCACHE_SCAN_MAX_CANDIDATES,
     extract_thumbcache_entries, parse_thumbcache_container_header,
@@ -106,7 +106,7 @@ from core.scheduled_tasks_utils import (
 from core.jumplist_utils import (
     JUMPLIST_AUTOMATIC_EXTENSION, JUMPLIST_CUSTOM_EXTENSION, JUMPLIST_SCAN_MAX_CANDIDATES, parse_jumplist_file,
 )
-from core.recyclebin_utils import RECYCLEBIN_SCAN_MAX_CANDIDATES, parse_recyclebin_file
+from core.recyclebin_utils import RECYCLEBIN_SCAN_MAX_CANDIDATES, is_recyclebin_metadata, parse_recyclebin_file
 from core.mft_utils import analyze_mft_file
 from core.usnjrnl_utils import parse_usnjrnl_stream
 from core.email_utils import parse_email_file
@@ -2388,7 +2388,7 @@ def image_parse_evtx():
         case_folder = None
 
     candidates, truncated, coverage = _image_scan_candidate_files(
-        image_path, lambda name, path: name.lower().endswith(EVTX_EXTENSION), EVTX_SCAN_MAX_CANDIDATES)
+        image_path, lambda name, path: is_event_log_candidate(name), EVTX_SCAN_MAX_CANDIDATES)
     if candidates is None:
         return jsonify({"success": False, "error": "No recognized filesystem found in this image."}), 500
 
@@ -2443,7 +2443,7 @@ def image_parse_prefetch():
         case_folder = None
 
     candidates, truncated, coverage = _image_scan_candidate_files(
-        image_path, lambda name, path: name.lower().endswith(PREFETCH_EXTENSION), PREFETCH_SCAN_MAX_CANDIDATES)
+        image_path, lambda name, path: is_program_run_candidate(name), PREFETCH_SCAN_MAX_CANDIDATES)
     if candidates is None:
         return jsonify({"success": False, "error": "No recognized filesystem found in this image."}), 500
 
@@ -2453,7 +2453,7 @@ def image_parse_prefetch():
         tmp_path = None
         try:
             tmp_path = _tsk_extract_to_temp(fs, _tsk_parse_inode(entry['inode']), suffix='.pf')
-            records = parse_prefetch_file(tmp_path)
+            records = parse_prefetch_file(tmp_path, entry['name'])
         except Exception:
             records = []
         finally:
@@ -3288,9 +3288,7 @@ def image_parse_recyclebin():
         case_folder = None
 
     def _is_recyclebin_candidate(name, path):
-        if not name.upper().startswith('$I'):
-            return False
-        return any(p.lower() == '$recycle.bin' for p in path.split('/'))
+        return is_recyclebin_metadata(os.path.dirname(path), name)
 
     candidates, truncated, coverage = _image_scan_candidate_files(
         image_path, _is_recyclebin_candidate, RECYCLEBIN_SCAN_MAX_CANDIDATES)
@@ -5069,14 +5067,14 @@ def _auto_analyze_step_registry(image_path, case_folder, source_ip=None, user=No
 
 def _auto_analyze_step_evtx(image_path, case_folder, source_ip=None, user=None):
     return _auto_analyze_run_generic_artifact_scan(
-        image_path, case_folder, lambda name, path: name.lower().endswith(EVTX_EXTENSION),
+        image_path, case_folder, lambda name, path: is_event_log_candidate(name),
         parse_evtx_file, EVTX_SCAN_MAX_CANDIDATES, "evtx_files_parsed_image",
         source_ip=source_ip, user=user)
 
 
 def _auto_analyze_step_prefetch(image_path, case_folder, source_ip=None, user=None):
     return _auto_analyze_run_generic_artifact_scan(
-        image_path, case_folder, lambda name, path: name.lower().endswith(PREFETCH_EXTENSION),
+        image_path, case_folder, lambda name, path: is_program_run_candidate(name),
         parse_prefetch_file, PREFETCH_SCAN_MAX_CANDIDATES, "prefetch_files_parsed_image",
         source_ip=source_ip, user=user)
 
@@ -5155,9 +5153,7 @@ def _auto_analyze_step_jumplists(image_path, case_folder, source_ip=None, user=N
 
 def _auto_analyze_step_recyclebin(image_path, case_folder, source_ip=None, user=None):
     def _is_recyclebin_candidate(name, path):
-        if not name.upper().startswith('$I'):
-            return False
-        return any(p.lower() == '$recycle.bin' for p in path.split('/'))
+        return is_recyclebin_metadata(os.path.dirname(path), name)
     return _auto_analyze_run_generic_artifact_scan(
         image_path, case_folder, _is_recyclebin_candidate,
         parse_recyclebin_file, RECYCLEBIN_SCAN_MAX_CANDIDATES, "recyclebin_files_parsed_image",

@@ -37,6 +37,7 @@ the field extraction/record shaping is correct, but the full "read real
 bytes off disk" path has not been exercised against a real .pf file. Flagged
 as an open item for the next time a genuine Prefetch sample is available.
 """
+import datetime
 import os
 
 import pyscca
@@ -50,8 +51,38 @@ _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 PREFETCH_SCAN_MAX_CANDIDATES = 500  # a real Prefetch folder commonly holds 128+ files
-PREFETCH_SCAN_MAX_WALKED = 20_000
+PREFETCH_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 PREFETCH_MAX_REFERENCED_FILES = 20  # a .pf can reference hundreds of DLLs - keep the summary readable
+PREFETCH_KEPT_RUNS = 8
+
+
+PCA_FILENAME = 'PcaAppLaunchDic.txt'
+
+
+def is_program_run_candidate(name):
+    """Prefetch files, and the list Windows 11 (22H2 and later) keeps in
+    Windows\\appcompat\\pca of when each program was last started. The list
+    also covers PCs where Prefetch is switched off."""
+    return name.lower().endswith(PREFETCH_EXTENSION) or name.lower() == PCA_FILENAME.lower()
+
+
+def _parse_pca_launches(path):
+    """One 'path|2023-01-21 04:14:27.856' line per program, in UTC."""
+    with open(path, 'rb') as f:
+        data = f.read(20_000_000)
+    text = data.decode('utf-16' if data[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8', errors='replace')
+    records = []
+    for line in text.splitlines():
+        program, bar, when = line.strip().rpartition('|')
+        try:
+            at = datetime.datetime.fromisoformat(when.strip()).replace(tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if bar and program:
+            records.append({
+                "artifact_type": "windows_program_launch", "title": program.rsplit('\\', 1)[-1], "url": "",
+                "value": program, "timestamp": at, "extra": {"executable_path": program, "source_file": PCA_FILENAME}})
+    return records
 
 
 def find_prefetch_files(root_dir):
@@ -69,42 +100,58 @@ def find_prefetch_files(root_dir):
             walked += 1
             if walked > PREFETCH_SCAN_MAX_WALKED:
                 return found, True
-            if fname.lower().endswith(PREFETCH_EXTENSION):
+            if is_program_run_candidate(fname):
                 found.append(os.path.join(root, fname))
                 if len(found) >= PREFETCH_SCAN_MAX_CANDIDATES:
                     return found, True
     return found, False
 
 
-def parse_prefetch_file(path):
-    """Parses one .pf file into a single record (a Prefetch file describes
-    one executable, unlike the Registry/EVTX modules' one-file-many-records
-    shape) - executable name, run count, most recent run time, and a capped
+def parse_prefetch_file(path, filename=None):
+    """Parses one .pf file (one executable) into one record for each run whose
+    time Windows kept, newest first. The newest also carries a capped
     list of files referenced during execution (DLLs, config files, etc.,
     genuinely useful for spotting what a piece of malware actually touched)."""
+    if (filename or os.path.basename(path)).lower() == PCA_FILENAME.lower():
+        try:
+            return _parse_pca_launches(path)
+        except (OSError, UnicodeError) as e:
+            print(f"Warning: could not read {path}: {e}")
+            return []
     f = pyscca.file()
     try:
         f.open(path)
         try:
             exe_name = f.executable_filename or os.path.basename(path)
             run_count = f.get_run_count()
-            raw_last_run = f.get_last_run_time_as_integer(0)
-            last_run_ts = filetime_to_unix(raw_last_run)
+            # Windows 8 and later keep the last eight runs, earlier ones only the last.
+            runs = []
+            for i in range(PREFETCH_KEPT_RUNS):
+                try:
+                    run = filetime_to_unix(f.get_last_run_time_as_integer(i))
+                except Exception:
+                    break
+                if run is not None and run not in runs:
+                    runs.append(run)
             referenced = []
             for i in range(min(f.get_number_of_filenames(), PREFETCH_MAX_REFERENCED_FILES)):
                 try:
                     referenced.append(f.get_filename(i))
                 except Exception:
                     continue
+            exe_path = next((n for n in map(f.get_filename, range(f.get_number_of_filenames()))
+                             if n and n.rsplit('\\', 1)[-1].upper().startswith(exe_name.upper())), None)
             return [{
                 "artifact_type": "prefetch_execution", "title": exe_name, "url": "",
-                "value": f"run count: {run_count}", "timestamp": last_run_ts,
+                "value": (f"run count: {run_count}" if i == 0 else f"earlier run (run count: {run_count})")
+                         + (f", {exe_path}" if exe_path else ''),
+                "timestamp": run,
                 "extra": {
-                    "run_count": run_count,
-                    "referenced_files": referenced,
+                    "run_count": run_count, "executable_path": exe_path,
+                    "referenced_files": referenced if i == 0 else [],
                     "prefetch_hash": f.get_prefetch_hash(),
                 },
-            }]
+            } for i, run in enumerate(runs or [None])]
         finally:
             f.close()
     except Exception as e:

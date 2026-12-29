@@ -46,7 +46,7 @@ from core.evidence_walk import walk_evidence
 
 ANDROID_ARTIFACT_DB_FILENAMES = {'mmssms.db', 'contacts2.db'}
 ANDROID_FOLDER_SCAN_MAX_CANDIDATES = 50
-ANDROID_FOLDER_SCAN_MAX_WALKED = 200_000  # a full file-system extraction holds far more files than a pull
+ANDROID_FOLDER_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
 
 
 def find_android_artifact_files(root_dir):

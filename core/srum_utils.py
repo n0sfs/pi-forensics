@@ -46,6 +46,8 @@ SrumMonkey, MarkBaggett/srum-dump):
 - Network Data Usage, table GUID
   {973F5D5C-1D90-4944-BE8E-24B94231A174}: AutoIncId, TimeStamp, AppId,
   UserId, InterfaceLuid, L2ProfileId, BytesSent, BytesRecvd.
+- Network Connectivity, table GUID {DD6636C4-8929-4683-974E-22C046A43763}:
+  InterfaceLuid, ConnectedTime (seconds), ConnectStartTime (a FILETIME).
 
 A real, important correction found during research, worth recording so a
 future session doesn't assume otherwise: TimeStamp is NOT Windows
@@ -58,20 +60,11 @@ source (_ConvertValueBinaryDataToFloatingPointValue ->
 OLEAutomationDate(timestamp=...)). ole_automation_date_to_unix() below is
 this app's newest genuinely distinct timestamp conversion.
 
-Disclosed, not silently skipped, matching this app's own established
-pattern for a native-dependency parser with no practical way to hand-
-construct a valid test file (Prefetch's own .pf format hit the identical
-problem): ESE/.edb has no simple text-based construction path and no
-real writer library exists in this ecosystem (pyesedb itself, like every
-other libyal binding this app uses, is read-only) - no genuine SRUDB.dat
-was available to parse end-to-end this session. This module's field-
-extraction/record-shaping logic is unit-tested against a stand-in object
-matching pyesedb's real, live-confirmed API shape (see this module's own
-test file), which proves the glue code is correct - but the full "read
-real ESE-format bytes off disk" path has not been exercised against a
-genuine SRUDB.dat. Flagged as an open item for the next time a real
-Windows SRUDB.dat sample is available (any real Windows 10/11 machine's
-own C:\\Windows\\System32\\sru\\SRUDB.dat would work).
+Checked 2026-12-29 against a real Windows 10 SRUDB.dat (18,283 rows). That
+found every record without a time: the TimeStamp column is an ESE DATE_TIME,
+which pyesedb refuses to return as a floating point number, and the refusal
+was read as "no value". See core/ese_utils.py. The fixtures in the tests now
+carry each column's real type.
 
 Deliberately out of scope for this version: replaying uncommitted data
 from SRUDB.dat's own ESE transaction logs (edb*.log) - a much larger
@@ -82,22 +75,25 @@ version doesn't attempt. Only the main SRUDB.dat file's already-committed
 data is read.
 """
 import os
+import re
 
-import pyesedb
-
+from core.ese_utils import ese_rows, open_ese
 from core.evidence_walk import walk_evidence
+from core.registry_utils import filetime_to_unix
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
 
 SRUM_FILENAME = 'SRUDB.dat'
 SRUM_SCAN_MAX_CANDIDATES = 20
-SRUM_SCAN_MAX_WALKED = 20_000
-SRUM_MAX_RECORDS_PER_TABLE = 5_000
+SRUM_SCAN_MAX_WALKED = 1_000_000  # one Windows folder alone is well past 100,000 files
+# Application usage is by far the largest; a case stores up to 60,000 per file.
+SRUM_MAX_RECORDS_PER_TABLE = 40_000
 
 SRUM_ID_MAP_TABLE_NAME = 'SruDbIdMapTable'
 SRUM_APP_RESOURCE_TABLE_GUID = '{D10CA2FE-6FCF-4F6D-848E-B2E99266FA89}'
 SRUM_NETWORK_TABLE_GUID = '{973F5D5C-1D90-4944-BE8E-24B94231A174}'
+SRUM_CONNECTIVITY_TABLE_GUID = '{DD6636C4-8929-4683-974E-22C046A43763}'
 
 _OLE_AUTOMATION_DATE_UNIX_EPOCH_DAYS = 25569.0
 _SECONDS_PER_DAY = 86400.0
@@ -118,7 +114,7 @@ def ole_automation_date_to_unix(ole_days):
     if ole_days <= 0:
         return None
     try:
-        return (ole_days - _OLE_AUTOMATION_DATE_UNIX_EPOCH_DAYS) * _SECONDS_PER_DAY
+        return round((ole_days - _OLE_AUTOMATION_DATE_UNIX_EPOCH_DAYS) * _SECONDS_PER_DAY, 3)
     except (OverflowError, ValueError):
         return None
 
@@ -142,187 +138,125 @@ def find_srum_files(root_dir):
     return found, False
 
 
-def _column_index_map(table):
-    """{column_name: column_index} for a real pyesedb table object -
-    real records are addressed by column INDEX, not name, so this is
-    built once per table and reused for every record."""
-    out = {}
-    for i in range(table.get_number_of_columns()):
-        try:
-            out[table.get_column(i).get_name()] = i
-        except Exception:
-            continue
-    return out
-
-
-def _get_value(record, col_map, name, kind):
-    """kind: 'int' | 'float' | 'string' | 'raw'. Returns None on any
-    missing column / read failure rather than raising - a single bad
-    column in one record must never abort the whole table's parse."""
-    idx = col_map.get(name)
-    if idx is None:
+def _sid_to_string(raw):
+    """A binary SID as S-1-5-21-..., or None if the bytes are not one."""
+    if len(raw) < 8 or raw[0] != 1 or len(raw) != 8 + 4 * raw[1]:
         return None
+    parts = [int.from_bytes(raw[2:8], 'big')] + [int.from_bytes(raw[i:i + 4], 'little') for i in range(8, len(raw), 4)]
+    return 'S-1-' + '-'.join(map(str, parts))
+
+
+def _decode_id_blob(raw):
+    """An IdBlob as text: a SID, or a UTF-16 path, service or app name."""
+    if not raw:
+        return None
+    sid = _sid_to_string(raw)
+    if sid:
+        return sid
     try:
-        if kind == 'int':
-            return record.get_value_data_as_integer(idx)
-        if kind == 'float':
-            return record.get_value_data_as_floating_point(idx)
-        if kind == 'string':
-            return record.get_value_data_as_string(idx)
-        return record.get_value_data(idx)
-    except Exception:
-        return None
-
-
-def _decode_id_blob(raw_string, raw_bytes):
-    """SruDbIdMapTable's IdBlob is usually a readable string (an
-    executable path, a SID, an app package identifier) but its real
-    on-disk column type isn't confirmed for every Windows build - tries
-    pyesedb's own get_value_data_as_string() first (works cleanly when
-    the column really is TEXT/LARGE_TEXT), then falls back to a UTF-16LE
-    decode of the raw bytes (the confirmed real encoding for this table
-    across the sources this module's docstring cites) with a printable-
-    ratio sanity check, and finally a short hex summary for genuinely
-    binary data (e.g. a raw SID) rather than ever returning garbage
-    text."""
-    if raw_string:
-        return raw_string
-    if not raw_bytes:
-        return None
-    try:
-        decoded = raw_bytes.decode('utf-16-le', errors='strict').rstrip('\x00')
-        if decoded and sum(c.isprintable() for c in decoded) / len(decoded) > 0.8:
-            return decoded
-    except (UnicodeDecodeError, ZeroDivisionError):
+        text = raw.decode('utf-16-le').rstrip('\x00')
+        if text and sum(c.isprintable() for c in text) / len(text) > 0.8:
+            return text
+    except UnicodeDecodeError:
         pass
-    return '0x' + raw_bytes[:32].hex() + ('...' if len(raw_bytes) > 32 else '') + ' (binary)'
+    return '0x' + raw[:32].hex() + ('...' if len(raw) > 32 else '') + ' (binary)'
 
 
-def _build_id_map(esedb_file):
-    """Reads SruDbIdMapTable into {id_index: resolved_string}. Returns an
-    empty dict (never raises) if the table is missing or unreadable - a
-    genuinely possible state on some Windows builds/damaged databases,
-    handled the same tolerant way this module handles every other
-    partial-schema case."""
-    id_map = {}
-    try:
-        table = esedb_file.get_table_by_name(SRUM_ID_MAP_TABLE_NAME)
-    except Exception:
-        table = None
-    if table is None:
-        return id_map
-    col_map = _column_index_map(table)
-    try:
-        record_count = table.get_number_of_records()
-    except Exception:
-        return id_map
-    for i in range(record_count):
-        try:
-            record = table.get_record(i)
-        except Exception:
-            continue
-        id_index = _get_value(record, col_map, 'IdIndex', 'int')
-        if id_index is None:
-            continue
-        raw_string = _get_value(record, col_map, 'IdBlob', 'string')
-        raw_bytes = _get_value(record, col_map, 'IdBlob', 'raw') if not raw_string else None
-        id_map[id_index] = _decode_id_blob(raw_string, raw_bytes)
-    return id_map
+def _program_name(identifier):
+    """The part of an SRUM application identifier a reader recognises:
+    '\\Device\\HarddiskVolume2\\Windows\\System32\\svchost.exe [netsvcs]' and
+    '!!vim.exe!2011/03/19:19:37:14!187828!' both come down to the program."""
+    stamped = re.match(r'!!([^!]+)!', identifier)
+    if stamped:
+        return stamped.group(1)
+    if identifier.lower().startswith('\\device\\') or identifier[1:3] == ':\\':
+        return identifier.rsplit('\\', 1)[-1]
+    return identifier
 
 
-def _resolve_id(id_map, id_index):
-    if id_index is None:
-        return "(unknown)"
-    resolved = id_map.get(id_index)
-    return resolved if resolved else f"[unresolved id {id_index}]"
+def _duration(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
 
 
-def _parse_table(esedb_file, table_guid, id_map, artifact_type, build_value_extra):
-    """Shared per-table walk: opens table_guid, resolves AppId/UserId via
-    id_map, converts TimeStamp, and calls build_value_extra(row) for the
-    table-specific (value_string, extra_dict) pair. Returns [] if the
-    table isn't present at all (a real, disclosed possibility - not every
-    Windows version/SRUDB.dat necessarily has both known tables), capped
-    at SRUM_MAX_RECORDS_PER_TABLE with the overflow silently NOT counted
-    here (the caller's own candidate/row totals already disclose this
-    app's usual truncated flag pattern at the route level)."""
-    try:
-        table = esedb_file.get_table_by_name(table_guid)
-    except Exception:
-        table = None
-    if table is None:
-        return []
-    col_map = _column_index_map(table)
-    try:
-        record_count = table.get_number_of_records()
-    except Exception:
-        return []
-    records = []
-    for i in range(min(record_count, SRUM_MAX_RECORDS_PER_TABLE)):
-        try:
-            record = table.get_record(i)
-        except Exception:
-            continue
-        app_id = _get_value(record, col_map, 'AppId', 'int')
-        user_id = _get_value(record, col_map, 'UserId', 'int')
-        raw_ts = _get_value(record, col_map, 'TimeStamp', 'float')
-        timestamp = ole_automation_date_to_unix(raw_ts)
-        app_name = _resolve_id(id_map, app_id)
-        user_name = _resolve_id(id_map, user_id)
-        value, extra = build_value_extra(record, col_map)
-        extra.update({"app_id": app_id, "user_id": user_id, "user": user_name})
-        records.append({
-            "artifact_type": artifact_type, "title": app_name, "url": "",
-            "value": value, "timestamp": timestamp, "extra": extra,
-        })
-    return records
+def _count(value):
+    return '?' if value is None else f"{value:,}"
 
 
-def _app_resource_value_extra(record, col_map):
-    fg_cycle = _get_value(record, col_map, 'ForegroundCycleTime', 'int')
-    bg_cycle = _get_value(record, col_map, 'BackgroundCycleTime', 'int')
-    fg_read = _get_value(record, col_map, 'ForegroundBytesRead', 'int')
-    fg_written = _get_value(record, col_map, 'ForegroundBytesWritten', 'int')
-    bg_read = _get_value(record, col_map, 'BackgroundBytesRead', 'int')
-    bg_written = _get_value(record, col_map, 'BackgroundBytesWritten', 'int')
-    value = (f"foreground cycle time: {fg_cycle if fg_cycle is not None else '?'}, "
-             f"background cycle time: {bg_cycle if bg_cycle is not None else '?'}")
-    return value, {
-        "foreground_cycle_time": fg_cycle, "background_cycle_time": bg_cycle,
-        "foreground_bytes_read": fg_read, "foreground_bytes_written": fg_written,
-        "background_bytes_read": bg_read, "background_bytes_written": bg_written,
+def _sum(*values):
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
+
+
+def _app_usage(row):
+    face = row.get('FaceTime')  # 100 ns units
+    parts = [f"on screen {_duration(face / 1e7)}"] if face else []
+    parts.append(f"read {_count(_sum(row.get('ForegroundBytesRead'), row.get('BackgroundBytesRead')))} bytes")
+    parts.append(f"wrote {_count(_sum(row.get('ForegroundBytesWritten'), row.get('BackgroundBytesWritten')))} bytes")
+    return ', '.join(parts), {
+        "on_screen_seconds": None if face is None else round(face / 1e7, 1),
+        "foreground_cycle_time": row.get('ForegroundCycleTime'), "background_cycle_time": row.get('BackgroundCycleTime'),
+        "foreground_bytes_read": row.get('ForegroundBytesRead'), "foreground_bytes_written": row.get('ForegroundBytesWritten'),
+        "background_bytes_read": row.get('BackgroundBytesRead'), "background_bytes_written": row.get('BackgroundBytesWritten'),
     }
 
 
-def _network_usage_value_extra(record, col_map):
-    bytes_sent = _get_value(record, col_map, 'BytesSent', 'int')
-    bytes_recvd = _get_value(record, col_map, 'BytesRecvd', 'int')
-    value = f"sent: {bytes_sent if bytes_sent is not None else '?'} bytes, received: {bytes_recvd if bytes_recvd is not None else '?'} bytes"
-    return value, {"bytes_sent": bytes_sent, "bytes_recvd": bytes_recvd}
+def _network_usage(row):
+    sent, received = row.get('BytesSent'), row.get('BytesRecvd')
+    return f"sent {_count(sent)} bytes, received {_count(received)} bytes", {"bytes_sent": sent, "bytes_recvd": received}
+
+
+def _connectivity(row):
+    started, seconds = filetime_to_unix(row.get('ConnectStartTime')), row.get('ConnectedTime')
+    # The interface type is the top 16 bits of its LUID.
+    kind = {6: 'wired', 71: 'Wi-Fi', 243: 'mobile broadband', 244: 'mobile broadband', 131: 'tunnel', 24: 'loopback'}.get(
+        ((row.get('InterfaceLuid') or 0) >> 48) & 0xFFFF, 'network')
+    return f"{kind} connection, connected for {_duration(seconds or 0)}", {
+        "interface": kind, "connected_seconds": seconds, "connection_started": started}
+
+
+_TABLES = (
+    (SRUM_APP_RESOURCE_TABLE_GUID, "srum_app_usage", _app_usage),
+    (SRUM_NETWORK_TABLE_GUID, "srum_network_usage", _network_usage),
+    (SRUM_CONNECTIVITY_TABLE_GUID, "srum_network_connection", _connectivity),
+)
 
 
 def parse_srum_file(path, filename=None):
-    """Parses a real SRUDB.dat into a combined list of
-    {artifact_type: "srum_app_usage"} and {artifact_type:
-    "srum_network_usage"} records. Returns [] on any failure to open the
-    file at all (not a real ESE database, corrupted, wrong format) - the
-    same best-effort tolerance every other parser in this app already
-    applies, never raises out to the caller."""
-    esedb_file = pyesedb.file()
-    try:
-        esedb_file.open(path)
-    except Exception:
+    """Every record of the application, network usage and network connection
+    tables; the newest SRUM_MAX_RECORDS_PER_TABLE of each. [] when the file is
+    not a readable database. A table this Windows version lacks is skipped."""
+    db = open_ese(path)
+    if db is None:
         return []
     try:
-        id_map = _build_id_map(esedb_file)
+        ids = {row.get('IdIndex'): _decode_id_blob(row.get('IdBlob')) for row in ese_rows(db, SRUM_ID_MAP_TABLE_NAME)}
+
+        def resolve(index):
+            if index is None:
+                return "(unknown)"
+            return ids.get(index) or f"[unresolved id {index}]"
+
         records = []
-        records.extend(_parse_table(
-            esedb_file, SRUM_APP_RESOURCE_TABLE_GUID, id_map, "srum_app_usage", _app_resource_value_extra))
-        records.extend(_parse_table(
-            esedb_file, SRUM_NETWORK_TABLE_GUID, id_map, "srum_network_usage", _network_usage_value_extra))
+        for guid, artifact_type, describe in _TABLES:
+            for row in ese_rows(db, guid, newest=SRUM_MAX_RECORDS_PER_TABLE):
+                value, extra = describe(row)
+                identifier = resolve(row.get('AppId'))
+                if artifact_type == "srum_network_connection":
+                    title = "Network connection"
+                    timestamp = extra["connection_started"] or ole_automation_date_to_unix(row.get('TimeStamp'))
+                else:
+                    title = _program_name(identifier)
+                    # SRUM writes its totals about once an hour: this is when
+                    # the period ended, not when the program ran.
+                    timestamp = ole_automation_date_to_unix(row.get('TimeStamp'))
+                    extra["application"] = identifier
+                    extra["timestamp_is"] = "end of the recorded period (about an hour)"
+                records.append({
+                    "artifact_type": artifact_type, "title": title, "url": "", "value": value, "timestamp": timestamp,
+                    "extra": {**extra, "app_id": row.get('AppId'), "user_id": row.get('UserId'), "user": resolve(row.get('UserId'))},
+                })
         return records
     finally:
-        try:
-            esedb_file.close()
-        except Exception:
-            pass
+        db.close()

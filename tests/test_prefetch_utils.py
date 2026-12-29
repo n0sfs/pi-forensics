@@ -69,7 +69,7 @@ def test_parse_prefetch_file_extracts_real_fields(tmp_path, monkeypatch):
     r = records[0]
     assert r["artifact_type"] == "prefetch_execution"
     assert r["title"] == "CHROME.EXE"
-    assert r["value"] == "run count: 42"
+    assert r["value"] == "run count: 42, \\DEVICE\\HARDDISKVOLUME1\\PROGRAM FILES\\GOOGLE\\CHROME\\CHROME.EXE"
     assert r["timestamp"] is not None
     assert r["timestamp"] > 0
     assert r["extra"]["run_count"] == 42
@@ -129,3 +129,24 @@ def test_find_prefetch_files_matches_by_extension_case_insensitively(tmp_path):
     names = {p.split('/')[-1].split('\\')[-1] for p in found}
     assert names == {"CHROME.EXE-DEADBEEF.pf", "lowercase.pf"}
     assert truncated is False
+
+
+def test_each_kept_run_is_its_own_record(tmp_path, monkeypatch):
+    class _ManyRuns(_FakeSccaFile):
+        def get_last_run_time_as_integer(self, index):
+            return [self._last_run_raw, self._last_run_raw - 10**9, 0][index] if index < 3 else 0
+
+    monkeypatch.setattr(pf.pyscca, "file", _ManyRuns)
+    (tmp_path / "C.pf").write_bytes(b"x")
+    newest, earlier = pf.parse_prefetch_file(str(tmp_path / "C.pf"))
+    assert newest["timestamp"] - earlier["timestamp"] == pytest.approx(100)
+    assert earlier["value"].startswith("earlier run (run count: 42)")
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_windows_11_program_launch_list(tmp_path, encoding):
+    p = tmp_path / "PcaAppLaunchDic.txt"
+    p.write_bytes("C:\\Tools\\x.exe|2023-11-14 22:13:20.500\r\nbroken line\r\n".encode(encoding))
+    assert pf.find_prefetch_files(str(tmp_path))[0] == [str(p)]
+    (r,) = pf.parse_prefetch_file(str(p))
+    assert (r["artifact_type"], r["title"], r["timestamp"]) == ("windows_program_launch", "x.exe", 1700000000.5)

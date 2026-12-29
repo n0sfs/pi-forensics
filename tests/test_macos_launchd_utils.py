@@ -2,6 +2,7 @@
 (both XML and Apple's own binary encoding, via stdlib plistlib itself -
 proving the format-agnostic parsing claim directly, not assumed) matching
 the real, confirmed launchd.plist(5) schema - not mocks."""
+import datetime
 import plistlib
 import sqlite3
 
@@ -169,3 +170,43 @@ def test_quarantine_events(tmp_path):
     assert r["value"] == "Downloaded by Safari - Downloads"
     p.write_bytes(b"not a database at all, just text that is long enough" * 10)
     assert mlu.parse_macos_artifact_file(str(p)) == []
+
+
+def test_program_and_arguments_are_both_shown(tmp_path):
+    p = tmp_path / "a.plist"
+    _write_plist(str(p), {"Label": "a", "Program": "/bin/hidden", "ProgramArguments": ["--flag", "x"]})
+    assert mlu.parse_macos_artifact_file(str(p))[0]["value"] == "/bin/hidden --flag x"
+
+
+def test_install_history(tmp_path):
+    p = tmp_path / "InstallHistory.plist"
+    _write_plist(str(p), [{"date": datetime.datetime(2023, 11, 14, 22, 13, 20), "displayName": "Tool", "displayVersion": "2.1",
+                           "processName": "Installer", "packageIdentifiers": ["com.example.tool"]}, "junk"])
+    (r,) = mlu.parse_macos_artifact_file(str(p))
+    assert (r["title"], r["value"], r["timestamp"]) == ("Tool 2.1", "Installed by Installer", 1700000000.0)
+
+
+def test_privacy_permissions_old_and_new_layout(tmp_path):
+    for column, value, answer in (("allowed", 0, "Refused"), ("auth_value", 2, "Allowed")):
+        folder = tmp_path / column
+        folder.mkdir()
+        conn = sqlite3.connect(folder / "TCC.db")
+        conn.execute(f"CREATE TABLE access (service TEXT, client TEXT, {column} INTEGER, indirect_object_identifier TEXT, last_modified INTEGER)")
+        conn.execute("INSERT INTO access VALUES ('kTCCServiceCamera', 'com.example.app', ?, 'UNUSED', 1700000000)", (value,))
+        conn.commit()
+        conn.close()
+        (r,) = mlu.parse_macos_artifact_file(str(folder / "TCC.db"))
+        assert (r["title"], r["value"], r["timestamp"]) == ("com.example.app", f"{answer}: camera", 1700000000.0)
+
+
+def test_app_usage(tmp_path):
+    conn = sqlite3.connect(tmp_path / "knowledgeC.db")
+    conn.execute("CREATE TABLE ZOBJECT (ZSTREAMNAME TEXT, ZVALUESTRING TEXT, ZVALUEINTEGER INTEGER, ZSTARTDATE REAL, ZENDDATE REAL)")
+    conn.executemany("INSERT INTO ZOBJECT VALUES (?,?,?,?,?)", [
+        ("/app/inFocus", "com.example.app", 7, 721692800, 721692875), ("/device/isLocked", None, 1, 721692700, 721692800),
+        ("/activity/level", None, 1, 721692700, 721692800)])
+    conn.commit()
+    conn.close()
+    used, locked = mlu.parse_macos_artifact_file(str(tmp_path / "knowledgeC.db"))
+    assert (used["title"], used["value"], used["timestamp"]) == ("com.example.app", "In use for 1 min 15 s", 1700000000)
+    assert (locked["title"], locked["value"]) == ("Device locked", "for 1 min 40 s")
