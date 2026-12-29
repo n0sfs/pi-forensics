@@ -3316,6 +3316,7 @@ async function runFileViewsQuery(node, caseFolder) {
         // below reuses the file-Listing pipeline (Name/Size/MACB columns),
         // which doesn't fit this shape at all, so these get their own
         // dedicated renderer instead.
+        if (!data.success) throw new Error(data.error || 'Request failed.');
         const truncation = data.truncated ? (data.limit || (data.rows || []).length) : 0;
         if (node.queryType === 'parsed_artifacts') {
             renderParsedArtifactsResults(node, data.rows || [], truncation);
@@ -3323,10 +3324,13 @@ async function runFileViewsQuery(node, caseFolder) {
             renderFileViewsResults(node, data.rows || [], truncation);
         }
     } catch (err) {
-        if (node.queryType === 'parsed_artifacts') {
-            renderParsedArtifactsResults(node, []);
-        } else {
-            renderFileViewsResults(node, []);
+        // Say it failed. This used to draw an empty list, which reads as
+        // "there is nothing of this kind in the evidence".
+        renderParsedArtifactsResults(node, []);
+        const message = container && container.lastElementChild;
+        if (message) {
+            message.className = 'p-2 text-danger small';
+            message.textContent = `This list could not be loaded: ${err.message || 'request failed'}`;
         }
     }
 }
@@ -3366,6 +3370,16 @@ function renderParsedArtifactsResults(node, rows, truncatedAt = 0) {
 // Reporting's Files tab's own Web Artifacts section
 // (renderReportWebArtifactCategory), so the two never drift into two
 // different renderings of the same record shape.
+const PARSED_ARTIFACTS_PAGE_SIZE = 200;
+
+// What a record's time stands for, where the parser had to say. A registry
+// key's last write is not the moment a program ran.
+function timestampMeaning(extra) {
+    if (!extra) return '';
+    if (typeof extra.timestamp_is === 'string') return extra.timestamp_is;
+    return extra.timestamp_is_file_mtime ? 'file modified time' : '';
+}
+
 function buildParsedArtifactsTable(rows) {
     if (!rows.length) {
         const empty = document.createElement('div');
@@ -3373,32 +3387,75 @@ function buildParsedArtifactsTable(rows) {
         empty.textContent = 'No records found.';
         return empty;
     }
+    const wrap = document.createElement('div');
+    const scroller = document.createElement('div');
+    scroller.className = 'table-responsive';
     const table = document.createElement('table');
-    table.className = 'table table-dark table-sm mb-0';
+    table.className = 'table table-dark table-sm mb-0 parsed-artifacts-table';
+    // Most record types have no web address, and an empty column only
+    // squeezes the ones that do say something.
+    const hasUrl = rows.some((row) => row.url);
+    const hasValue = rows.some((row) => row.value);
+    const headers = ['Title', ...(hasUrl ? ['URL'] : []), ...(hasValue ? ['Value'] : []), 'Time', 'Found in'];
+    const headRow = document.createElement('tr');
+    headers.forEach((h) => { const th = document.createElement('th'); th.textContent = h; headRow.appendChild(th); });
     const thead = document.createElement('thead');
-    thead.innerHTML = '<tr><th>Title</th><th>URL</th><th>Value</th><th>Timestamp</th><th>Source</th></tr>'; // static/trusted markup
+    thead.appendChild(headRow);
     table.appendChild(thead);
     const tbody = document.createElement('tbody');
-    rows.forEach(row => {
+    table.appendChild(tbody);
+    scroller.appendChild(table);
+    wrap.appendChild(scroller);
+
+    const buildRow = (row) => {
         const tr = document.createElement('tr');
-        [row.title, row.url, row.value].forEach(field => {
+        [row.title, ...(hasUrl ? [row.url] : []), ...(hasValue ? [row.value] : [])].forEach((field) => {
             const td = document.createElement('td');
             td.className = 'text-break';
             td.appendChild(document.createTextNode(field || '')); // examiner/evidence-derived, text node only
             tr.appendChild(td);
         });
         const tsTd = document.createElement('td');
-        tsTd.className = 'text-subtle font-monospace small';
-        tsTd.textContent = row.timestamp ? new Date(row.timestamp * 1000).toLocaleString() : '';
+        tsTd.className = 'text-subtle font-monospace small parsed-artifacts-time';
+        // Null means the record holds no time; zero would be a real one.
+        tsTd.textContent = row.timestamp === null || row.timestamp === undefined
+            ? '--' : new Date(row.timestamp * 1000).toLocaleString();
+        const meaning = timestampMeaning(row.extra);
+        if (meaning && row.timestamp !== null && row.timestamp !== undefined) {
+            const note = document.createElement('div');
+            note.className = 'parsed-artifacts-time-note';
+            note.textContent = meaning;
+            tsTd.appendChild(note);
+        }
         tr.appendChild(tsTd);
         const srcTd = document.createElement('td');
-        srcTd.className = 'text-subtle small';
-        srcTd.textContent = row.source_type === 'image' ? (row.image_path || '').split('/').pop() : 'Real filesystem';
+        srcTd.className = 'text-subtle small text-break';
+        const path = row.source_path || '';
+        const where = row.evidence_id || (row.source_type === 'image' ? (row.image_path || '').split('/').pop() : '');
+        srcTd.textContent = [where, path.split('/').pop()].filter(Boolean).join(' · ');
+        srcTd.title = path;
         tr.appendChild(srcTd);
-        tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    return table;
+        return tr;
+    };
+
+    // Drawn a page at a time: 5,000 rows at once froze the kiosk browser.
+    let shown = 0;
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'btn btn-outline-info btn-sm my-2';
+    const showMore = () => {
+        const frag = document.createDocumentFragment();
+        rows.slice(shown, shown + PARSED_ARTIFACTS_PAGE_SIZE).forEach((row) => frag.appendChild(buildRow(row)));
+        tbody.appendChild(frag);
+        shown = Math.min(rows.length, shown + PARSED_ARTIFACTS_PAGE_SIZE);
+        const left = rows.length - shown;
+        moreBtn.style.display = left ? '' : 'none';
+        moreBtn.textContent = `Show ${Math.min(left, PARSED_ARTIFACTS_PAGE_SIZE).toLocaleString()} more (${left.toLocaleString()} left)`;
+    };
+    moreBtn.onclick = showMore;
+    showMore();
+    wrap.appendChild(moreBtn);
+    return wrap;
 }
 
 // Routes File Views results through the exact same sortable-Listing pipeline
@@ -3421,7 +3478,7 @@ function buildFileViewsTruncationNotice(limit, order) {
     note.appendChild(icon);
     const which = order === 'newest' ? `the ${limit.toLocaleString()} newest` : `the first ${limit.toLocaleString()}`;
     note.appendChild(document.createTextNode(
-        `Showing ${which} - the list is capped, and the count in the tree is the full total.`));
+        `Showing ${which} - the list is capped, and the count beside its name is the full total.`));
     return note;
 }
 
@@ -11619,7 +11676,7 @@ function buildReportFileGroup(container, label, count, iconClass, onExpand) {
     toggle.appendChild(labelSpan);
     const countBadge = document.createElement('span');
     countBadge.className = 'badge bg-secondary';
-    countBadge.textContent = String(count);
+    countBadge.textContent = Number(count).toLocaleString();
     toggle.appendChild(countBadge);
     const chevron = document.createElement('i');
     chevron.className = 'bi bi-chevron-down';
@@ -11934,7 +11991,9 @@ async function renderReportFilesGallery() {
                             body: JSON.stringify({ case_folder: caseFolder, category: type })
                         });
                         const data2 = await res2.json();
+                        if (!data2.success) throw new Error(data2.error || 'Request failed.');
                         body.innerHTML = '';
+                        if (data2.truncated) body.appendChild(buildFileViewsTruncationNotice(data2.limit, 'newest'));
                         body.appendChild(buildParsedArtifactsTable(data2.rows || []));
                     });
                 });
@@ -12271,12 +12330,16 @@ function _contactCorrelationKey(contact) {
     return contact.normalized_number || contact.normalized_email;
 }
 
+function _contactSourceNames(contact) {
+    return (contact.contact_sources || []).map((s) => FILE_VIEWS_WEB_ARTIFACT_LABELS[s] || s).join(', ');
+}
+
 function _relationshipGraphNodeTooltip(contact) {
     const identityLines = [contact.normalized_number, contact.normalized_email].filter(Boolean);
     const lines = [
         contact.display_names.length ? contact.display_names.join(' / ') : '(unnamed)',
         identityLines.join(' / '),
-        `Sources: ${contact.contact_sources.join(', ') || '(seen only in communications, no address-book entry)'}`,
+        `Sources: ${_contactSourceNames(contact) || '(seen only in communications, no address-book entry)'}`,
         `Tier: ${RELATIONSHIP_TIER_LABELS[contact.tier] || contact.tier}`,
         `Total communications: ${contact.total_communications}`,
         Object.entries(contact.communication_counts).map(([ch, c]) => `${ch}: ${c}`).join(', '),
@@ -12399,7 +12462,14 @@ function renderRelationshipGraph(data) {
     const graphSidebar = document.getElementById('relationshipGraphSidebar');
     if (graphSidebar) graphSidebar.style.display = hasContacts ? '' : 'none';
     if (!hasContacts) {
-        if (emptyEl) emptyEl.style.display = '';
+        if (emptyEl) {
+            const unmatched = (data && data.unresolved_communication_count) || 0;
+            emptyEl.textContent = unmatched
+                ? `No named contacts to graph. ${unmatched.toLocaleString()} communication${unmatched === 1 ? '' : 's'} `
+                    + 'could not be matched to a contact - switch to Table View for the numbers under Unresolved Leads.'
+                : 'No correlated contacts to graph yet - parse contacts and SMS/call/WhatsApp records first.';
+            emptyEl.style.display = '';
+        }
         if (truncNote) truncNote.style.display = 'none';
         if (metricBtn) metricBtn.style.display = 'none';
         return;
@@ -13377,7 +13447,7 @@ function renderContactCorrelationTable(data) {
         row.appendChild(tierCell);
 
         const sourcesCell = document.createElement('td');
-        sourcesCell.textContent = contact.contact_sources.join(', ');
+        sourcesCell.textContent = _contactSourceNames(contact);
         row.appendChild(sourcesCell);
 
         const countsCell = document.createElement('td');
@@ -13704,6 +13774,11 @@ function updatePatternOfLifeHighlights() {
                 + `could not be matched to a contact`;
         }
         items.push({ icon: 'bi-person-lines-fill', text });
+    } else if (patternOfLifeContactData && patternOfLifeContactData.unresolved_communication_count) {
+        const n = patternOfLifeContactData.unresolved_communication_count;
+        items.push({ icon: 'bi-person-lines-fill',
+            text: `${n.toLocaleString()} communication${n === 1 ? '' : 's'}, none matched to a named contact `
+                + '(listed under Unresolved Leads in Table View)' });
     }
 
     // Whatever Location Activity is CURRENTLY showing, falling back to the raw
@@ -14617,7 +14692,15 @@ async function loadPatternOfLifeActivityChart() {
     hidePatternOfLifeActivityPopup();
 
     try {
-        const res = await fetch(`/api/cases/timeline?case_folder=${encodeURIComponent(activeCase.case_folder)}`);
+        // Only what this chart can plot. Asking for the whole timeline let
+        // thousands of system events use up its row limit, and the messages
+        // and calls this chart is about were the rows cut (2026-12-29).
+        const params = new URLSearchParams({
+            case_folder: activeCase.case_folder,
+            categories: 'Communications,Social Media,Web Activity',
+            activities: PATTERN_OF_LIFE_CALENDAR_ACTIVITY_TYPES.join(','),
+        });
+        const res = await fetch(`/api/cases/timeline?${params}`);
         const data = await res.json();
         if (!data.success) {
             if (summaryEl) summaryEl.textContent = data.error || 'Request failed.';
@@ -17717,15 +17800,18 @@ function _caseTimelineTruncationText(cache) {
             + 'every part of the date range shown, so the visible range must not be read as complete.');
     }
     if (reasons.by_recency) {
-        parts.push('The case also has more events than the timeline returns, and the most recent were kept, '
-            + 'so the earliest activity is under-represented.');
+        parts.push('There are also more filesystem entries than the timeline returns. The most recent were kept, '
+            + 'so the earliest are missing.');
     }
-    if (reasons.source_starved) {
-        parts.push('Filesystem entries and parsed artifacts each hold a reserved share of the limit, so '
-            + 'neither crowds the other out - but parsed artifacts (messages, calls, browsing) exceeded '
-            + 'their share here, so the oldest of those are absent.');
+    const capped = reasons.capped_types || [];
+    if (capped.length) {
+        const name = (c) => FILE_VIEWS_WEB_ARTIFACT_LABELS[c.activity] || c.activity;
+        parts.push('Some record types are too numerous to load whole, so only their newest are here: '
+            + capped.slice(0, 5).map((c) => `${name(c)} (${c.shown.toLocaleString()} of ${c.total.toLocaleString()})`).join(', ')
+            + (capped.length > 5 ? `, and ${capped.length - 5} more` : '')
+            + '. Every other type is complete.');
     }
-    if (!reasons.by_walk_order && !reasons.by_recency) {
+    if (!reasons.by_walk_order && !reasons.by_recency && !capped.length) {
         parts.push('Not every event may be shown.');
     }
     return parts.join(' ');

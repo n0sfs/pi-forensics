@@ -781,9 +781,12 @@ def run_binwalk():
         # Extraction can be added as an explicit, separate action later if
         # needed, with its own destination picker rather than happening
         # silently as a side effect of scanning.
-        output, _rc, _cut, timed_out = run_capped(['binwalk', file_path], timeout=120)
+        output, rc, _cut, timed_out = run_capped(['binwalk', file_path], timeout=120)
         if timed_out and not output.strip():
             return jsonify({"success": False, "error": "binwalk timed out."}), 500
+        if rc and not timed_out:
+            # Without this a crash read as "No signatures found".
+            return jsonify({"success": False, "error": f"binwalk failed (exit {rc}): {output.strip()[-300:]}"}), 500
         output = output or "[no output]"
         sig_count = len(re.findall(r'^\d+\s', output, re.MULTILINE))
         summary = f"{sig_count} signature(s) found" if sig_count else "No signatures found"

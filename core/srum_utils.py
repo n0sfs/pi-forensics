@@ -80,6 +80,7 @@ import re
 from core.ese_utils import ese_rows, open_ese
 from core.evidence_walk import walk_evidence
 from core.registry_utils import filetime_to_unix
+from core.windows_activity_utils import format_seconds
 
 _SCAN_SKIP_DIR_NAMES = {'RECOVERED_FILES'}
 _SCAN_SKIP_DIR_SUFFIXES = ('_photorec', '_foremost', '_scalpel', '_triagescan')
@@ -174,12 +175,6 @@ def _program_name(identifier):
     return identifier
 
 
-def _duration(seconds):
-    minutes, seconds = divmod(int(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours} h {minutes} min" if hours else f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
-
-
 def _count(value):
     return '?' if value is None else f"{value:,}"
 
@@ -191,7 +186,7 @@ def _sum(*values):
 
 def _app_usage(row):
     face = row.get('FaceTime')  # 100 ns units
-    parts = [f"on screen {_duration(face / 1e7)}"] if face else []
+    parts = [f"on screen {format_seconds(face / 1e7)}"] if face else []
     parts.append(f"read {_count(_sum(row.get('ForegroundBytesRead'), row.get('BackgroundBytesRead')))} bytes")
     parts.append(f"wrote {_count(_sum(row.get('ForegroundBytesWritten'), row.get('BackgroundBytesWritten')))} bytes")
     return ', '.join(parts), {
@@ -212,7 +207,7 @@ def _connectivity(row):
     # The interface type is the top 16 bits of its LUID.
     kind = {6: 'wired', 71: 'Wi-Fi', 243: 'mobile broadband', 244: 'mobile broadband', 131: 'tunnel', 24: 'loopback'}.get(
         ((row.get('InterfaceLuid') or 0) >> 48) & 0xFFFF, 'network')
-    return f"{kind} connection, connected for {_duration(seconds or 0)}", {
+    return f"{kind} connection, connected for {format_seconds(seconds or 0)}", {
         "interface": kind, "connected_seconds": seconds, "connection_started": started}
 
 

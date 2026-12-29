@@ -40,17 +40,18 @@ def test_ole_automation_date_to_unix_is_genuinely_different_math_from_filetime()
     # Feeds the SAME raw value through both conversions - a real, plausible
     # OLE Automation Date (days since 1899-12-30) correctly produces a
     # real 2025-ish date, but the identical raw number misinterpreted as a
-    # raw FILETIME (100ns ticks since 1601-01-01) produces a nonsensical
-    # pre-1601 negative timestamp - concrete proof SRUM's TimeStamp must
+    # raw FILETIME (100ns ticks since 1601-01-01) is no date at all
+    # - concrete proof SRUM's TimeStamp must
     # never accidentally be routed through filetime_to_unix(). Verified
     # precisely by hand before trusting this as a fixture, not assumed.
     ole_value = 46000.5
     correct_result = su.ole_automation_date_to_unix(ole_value)
     wrong_if_misread_as_filetime = ru.filetime_to_unix(ole_value)
-    assert correct_result is not None and wrong_if_misread_as_filetime is not None
+    assert correct_result is not None
     assert correct_result > 1_700_000_000  # a real, plausible 2020s-era Unix timestamp
-    assert wrong_if_misread_as_filetime < 0  # nonsense - proves the two are NOT interchangeable
-    assert abs(correct_result - wrong_if_misread_as_filetime) > 10_000_000_000
+    # As a FILETIME it is a fraction of a second into 1601, which means "not
+    # set" - so the misreading would lose the time entirely.
+    assert wrong_if_misread_as_filetime is None
 
 
 def test_ole_automation_date_to_unix_handles_none_and_zero():

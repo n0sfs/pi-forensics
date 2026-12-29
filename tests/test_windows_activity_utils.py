@@ -323,3 +323,11 @@ def test_parse_windows_activity_file_unrecognized_filename_returns_empty(tmp_pat
     p = tmp_path / 'unrelated.db'
     p.write_bytes(b'x')
     assert wau.parse_windows_activity_file(str(p), 'unrelated.db') == []
+
+
+def test_a_blob_payload_is_read_and_an_engagement_record_says_how_long():
+    from core.windows_activity_utils import _resolve_activity_payload_summary as summary
+    assert summary(b'{"displayText":"Settings","backgroundColor":"black"}') == "Settings"
+    assert summary(b'{"type":"UserEngaged","activeDurationSeconds":790,"userTimezone":"America/Los_Angeles"}') \
+        == "In use for 13 min 10 s (PC time zone America/Los_Angeles)"
+    assert not summary(b'\xff\xfe broken').startswith("b'")

@@ -251,7 +251,10 @@ def _parse_call_log(path):
                     "title": f"{direction} - {who}",
                     "url": "", "value": f"{duration or 0}s",
                     "timestamp": android_ms_to_unix(date_ms),
-                    "extra": {"row_id": row_id, "direction": direction, "number": number, "duration_seconds": duration},
+                    # name: the contact name the phone had for this number when
+                    # the call was made. It can outlive a deleted contact.
+                    "extra": {"row_id": row_id, "direction": direction, "number": number,
+                              "name": name or None, "duration_seconds": duration},
                 })
         finally:
             conn.close()

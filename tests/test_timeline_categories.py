@@ -65,64 +65,34 @@ def test_every_mapped_type_is_a_real_artifact_type():
     assert not dead, f"mapped types that no parser emits: {sorted(dead)}"
 
 
-# --- 2026-09-15: the global cap was a uniform newest-first slice, despite
-# CASE_TIMELINE_MAX_TOTAL_ENTRIES' own comment claiming it leaves room for
-# parsed artifacts "without starving the MACB one". An adb pull with no
-# device-timestamp manifest stamps every copied file's M/A/C with the COPY
-# time, so its 5,000 MACB rows are the newest events in the case by a wide
-# margin and took 5,000 of 6,000 slots - leaving only the ~1,000 most recent
-# artifacts. Unticking "Filesystem (MACB)" then showed a thousand rows from
-# the last few days and read as "this phone has almost no history". ---
-def _rows(source, n, base_ts):
-    return [{"timestamp": base_ts + i, "source": source, "activity": "x", "detail": "",
-             "evidence_id": None, "deleted": False, "suspicious": False,
-             "category": "Filesystem" if source == "macb" else "Communications",
-             "counterparts": [], "content_preview": None}
-            for i in range(n)]
+# --- How the row cap is shared out ------------------------------------------
+# 2026-09-15: file times stamped with the copy time pushed a phone's messages
+# out. 2026-12-29: thousands of service and network events did the same to 12
+# messages, because parsed artifacts still shared one newest-first cut.
+from routes.reporting import _timeline_source_budgets, _timeline_type_quotas
 
 
-# The REAL allocation, not a copy of it - a reimplementation here would test
-# itself rather than the shipped rule.
-from routes.reporting import _apply_timeline_source_shares as _apply_cap
+def test_file_times_and_artifacts_each_keep_half_of_the_cap():
+    assert _timeline_source_budgets(50_000, 50_000, 6000) == (3000, 3000)
 
 
-def test_copy_time_macb_rows_cannot_evict_almost_every_artifact():
-    """The reported scenario: 5,000 MACB rows all newer than 3,000 artifacts."""
-    from routes.reporting import CASE_TIMELINE_MAX_TOTAL_ENTRIES
-    combined = _rows("macb", 5000, 2_000_000_000) + _rows("parsed_artifact", 3000, 1_700_000_000)
-    combined.sort(key=lambda r: r["timestamp"], reverse=True)
-    kept, starved = _apply_cap(combined)
-
-    artifacts_kept = sum(1 for r in kept if r["source"] != "macb")
-    assert len(kept) == CASE_TIMELINE_MAX_TOTAL_ENTRIES
-    # Before the fix this was ~1000; the reserved share is 6000 - 5000.
-    assert artifacts_kept == 1000
-    assert starved is True
+def test_unused_room_goes_to_the_other_side():
+    assert _timeline_source_budgets(5000, 50, 6000) == (5000, 50)
+    assert _timeline_source_budgets(200, 12_000, 6000) == (200, 5800)
+    assert _timeline_source_budgets(100, 100, 6000) == (100, 100)
 
 
-def test_a_case_with_few_artifacts_loses_no_macb_rows():
-    """The reserve must not cost anything when the other side does not need
-    it - unused share flows across."""
-    combined = _rows("macb", 5000, 2_000_000_000) + _rows("parsed_artifact", 50, 1_700_000_000)
-    combined.sort(key=lambda r: r["timestamp"], reverse=True)
-    kept, starved = _apply_cap(combined)
-    assert sum(1 for r in kept if r["source"] == "macb") == 5000
-    assert sum(1 for r in kept if r["source"] != "macb") == 50
-    assert starved is False
+def test_a_small_type_is_kept_whole_beside_a_huge_one():
+    quotas = _timeline_type_quotas({"srum": 9000, "service": 8000, "sms": 9, "call": 3}, 6000)
+    assert quotas["sms"] == 9 and quotas["call"] == 3
+    assert quotas["srum"] == quotas["service"] == 2994
+    assert sum(quotas.values()) == 6000
 
 
-def test_an_artifact_heavy_case_can_use_more_than_its_reserve():
-    """Symmetry: with few MACB rows, artifacts take the rest of the budget."""
-    from routes.reporting import CASE_TIMELINE_MAX_TOTAL_ENTRIES
-    combined = _rows("macb", 200, 2_000_000_000) + _rows("parsed_artifact", 12000, 1_700_000_000)
-    combined.sort(key=lambda r: r["timestamp"], reverse=True)
-    kept, _starved = _apply_cap(combined)
-    assert sum(1 for r in kept if r["source"] == "macb") == 200
-    assert sum(1 for r in kept if r["source"] != "macb") == CASE_TIMELINE_MAX_TOTAL_ENTRIES - 200
-
-
-def test_a_case_under_the_cap_is_untouched():
-    combined = _rows("macb", 100, 2_000_000_000) + _rows("parsed_artifact", 100, 1_700_000_000)
-    kept, starved = _apply_cap(combined)
-    assert len(kept) == 200
-    assert starved is False
+def test_quotas_never_exceed_the_budget_or_the_rows_available():
+    counts = {f"t{i}": i * 7 for i in range(40)}
+    quotas = _timeline_type_quotas(counts, 1000)
+    assert sum(quotas.values()) <= 1000
+    assert all(quotas[k] <= counts[k] for k in counts)
+    assert _timeline_type_quotas(counts, 10**6) == counts
+    assert _timeline_type_quotas({}, 100) == {}

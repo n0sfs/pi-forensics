@@ -330,5 +330,6 @@ def parse_launchd_plist_file(path, filename=None, evidence_path=None):
             "queue_directories": data.get('QueueDirectories'),
             "is_system_item": _is_system_item(evidence_path or path),
             "source_file": display_name,
+            "timestamp_is_file_mtime": True,
         },
     }]

@@ -44,6 +44,7 @@ import stat
 import zipfile
 import fnmatch
 import contextvars
+import itertools
 # defusedxml, not the bare stdlib xml.etree.ElementTree - _parse_kml_placemarks()
 # below parses KML files that may be hand-edited or third-party (not
 # necessarily ones this app generated itself), and defusedxml is a drop-in
@@ -1542,7 +1543,12 @@ def _collect_case_timeline(events, case_folder=None):
             "by_walk_order": by_walk_order, "by_recency": by_recency}
 
 
-CASE_TIMELINE_MAX_TOTAL_ENTRIES = 6000  # a bit above TSK_MAX_TIMELINE_ENTRIES (5000) to leave room for the parsed_artifacts contribution without starving the MACB one
+# The interactive timeline. Rows are plain JSON (~300 bytes each) that the page
+# filters in memory and draws 200 at a time, so 20,000 is comfortable on the
+# kiosk; a wider case is narrowed on the server instead (see case_timeline()).
+CASE_TIMELINE_MAX_TOTAL_ENTRIES = 20000
+# The exported report prints every row it is given, so it keeps a smaller cap.
+REPORT_TIMELINE_MAX_ENTRIES = 6000
 # Artifact types flagged "suspicious" in the interactive Evidence Timeline -
 # deliberately narrow (just the one unambiguous anti-forensic indicator
 # core/evtx_utils.py's own allowlist comment already calls out by name), not
@@ -1552,43 +1558,35 @@ CASE_TIMELINE_MAX_TOTAL_ENTRIES = 6000  # a bit above TSK_MAX_TIMELINE_ENTRIES (
 CASE_TIMELINE_SUSPICIOUS_ARTIFACT_TYPES = {'evtx_audit_log_cleared'}
 
 
-def _apply_timeline_source_shares(combined):
-    """Caps the merged timeline with a RESERVED SHARE PER SOURCE.
+def _timeline_source_budgets(macb_count, artifact_count, max_total):
+    """Splits the row cap between file times and parsed artifacts.
 
-    Returns (kept_rows_sorted_newest_first, source_starved).
+    Returns (macb_budget, artifact_budget). Each side is guaranteed half, and
+    whatever one side does not need goes to the other. Without a reserve, a
+    phone pull whose files all carry the copy time fills the newest rows and
+    pushes the phone's own messages out (2026-09-15)."""
+    half = max_total // 2
+    macb = min(macb_count, max(half, max_total - artifact_count))
+    return macb, min(artifact_count, max_total - macb)
 
-    CASE_TIMELINE_MAX_TOTAL_ENTRIES's own comment says it sits above
-    TSK_MAX_TIMELINE_ENTRIES "to leave room for the parsed_artifacts
-    contribution without starving the MACB one" - but the mechanism was a
-    uniform newest-first slice, which reserves nothing in either direction
-    (fixed 2026-09-15).
 
-    An adb pull with no device-timestamp manifest stamps every copied file's
-    M/A/C with the COPY time (documented at the top of _collect_case_timeline),
-    so its 5,000 MACB rows are the newest events in the case by a wide margin.
-    After the slice they held 5,000 of 6,000 slots and only the ~1,000 most
-    recent artifacts survived. An examiner then unticks "Filesystem (MACB)" to
-    look at the phone's messages and browsing, sees about a thousand rows all
-    from the last few days, and concludes the device has almost no history -
-    and every client-side filter, including the Pattern of Life handoff, runs
-    on that already-gutted set.
+def _timeline_type_quotas(counts, budget):
+    """Shares `budget` rows out between artifact types as evenly as possible.
 
-    The cap keeps its meaning; only the allocation changes. Each side is
-    guaranteed its share, and anything one side does not need flows to the
-    other - so a case with few artifacts loses no MACB rows at all.
-    """
-    if len(combined) <= CASE_TIMELINE_MAX_TOTAL_ENTRIES:
-        return combined, False
-    artifacts = [r for r in combined if r["source"] != "macb"]
-    macb_rows = [r for r in combined if r["source"] == "macb"]
-    artifact_share = min(len(artifacts), CASE_TIMELINE_MAX_TOTAL_ENTRIES - TSK_MAX_TIMELINE_ENTRIES)
-    macb_share = min(len(macb_rows), CASE_TIMELINE_MAX_TOTAL_ENTRIES - artifact_share)
-    # Whatever one side leaves unused goes to the other.
-    artifact_share = min(len(artifacts), CASE_TIMELINE_MAX_TOTAL_ENTRIES - macb_share)
-    starved = len(artifacts) > artifact_share and len(macb_rows) > 0
-    kept = artifacts[:artifact_share] + macb_rows[:macb_share]
-    kept.sort(key=lambda r: r["timestamp"], reverse=True)
-    return kept, starved
+    counts: {artifact_type: rows available}. Returns {artifact_type: rows to
+    keep}. A type that needs less than an even share is kept whole and the
+    rest is divided again, so 9 text messages are never dropped to make room
+    for the 9,000th service-start event. A plain newest-first cut did exactly
+    that (2026-12-29)."""
+    quotas = {}
+    left = budget
+    waiting = sorted(counts.items(), key=lambda kv: (kv[1], kv[0]))
+    while waiting:
+        activity, available = waiting.pop(0)
+        quotas[activity] = min(available, left // (len(waiting) + 1))
+        left -= quotas[activity]
+    return quotas
+
 
 # Evidence Timeline category filter (2026-09-01) - lets an examiner narrow a
 # phone's timeline down to just Communications/Web Activity/Social Media
@@ -1687,7 +1685,8 @@ def _timeline_row_category(source, activity):
     return CASE_TIMELINE_ACTIVITY_CATEGORY.get(activity, CASE_TIMELINE_DEFAULT_CATEGORY)
 
 
-def _build_enriched_case_timeline(case_folder, events):
+def _build_enriched_case_timeline(case_folder, events, max_total=None, categories=None,
+                                  activities=None, ts_from=None, ts_to=None):
     """Shared enrichment core behind both the interactive /api/cases/timeline
     route and the exported report's own Timeline section (2026-09-08) -
     merges _collect_case_timeline()'s existing MACB aggregation (unmodified,
@@ -1700,8 +1699,24 @@ def _build_enriched_case_timeline(case_folder, events):
     route's own (unchanged) docstring for the fuller rationale on each field;
     this function's own contract is simply: given a case folder and its
     events[], return (combined_events_sorted_and_capped, truncated, notes,
-    contacts_summary) in exactly the shape case_timeline()'s JSON response
-    already exposed before this refactor."""
+    contacts_summary, truncation_reasons) in exactly the shape
+    case_timeline()'s JSON response exposes.
+
+    categories/activities narrow the rows BEFORE the cap (either one matching
+    is enough), and ts_from/ts_to limit the range to [from, to). A narrowed
+    request therefore gets up to the full cap of what it asked for, where a
+    filter applied afterwards only searches what survived."""
+    max_total = max_total or CASE_TIMELINE_MAX_TOTAL_ENTRIES
+
+    def _wanted(source, activity):
+        if categories is None and activities is None:
+            return True
+        return (_timeline_row_category(source, activity) in (categories or ())
+                or (source != "macb" and activity in (activities or ())))
+
+    def _in_range(ts):
+        return (ts_from is None or ts >= ts_from) and (ts_to is None or ts < ts_to)
+
     # Real contact-key lookups, built once from correlate_contacts()'s own
     # already-resolved contact directory - never a second, independent
     # phone/email normalization+matching pass that could silently drift
@@ -1718,10 +1733,16 @@ def _build_enriched_case_timeline(case_folder, events):
         if contact.get("normalized_email"):
             contact_key_by_email[contact["normalized_email"]] = key
 
-    macb = _collect_case_timeline(events, case_folder=case_folder)
-    combined = []
+    if _wanted("macb", None):
+        macb = _collect_case_timeline(events, case_folder=case_folder)
+    else:
+        # Nothing asked for file times, so skip the slow filesystem walk.
+        macb = {"events": [], "notes": [], "truncated": False, "by_walk_order": False, "by_recency": False}
+    macb_rows = []
     for row in macb["events"]:
-        combined.append({
+        if not _in_range(row["timestamp"]):
+            continue
+        macb_rows.append({
             "timestamp": row["timestamp"], "source": "macb",
             "activity": row["activity"], "detail": row["path"],
             "evidence_id": row["evidence_id"], "deleted": row.get("deleted", False),
@@ -1758,12 +1779,38 @@ def _build_enriched_case_timeline(case_folder, events):
     # 2026-09-14 but only correlate_contacts() had been converted to it.
     image_path_to_evidence_id, source_path_to_evidence_id = _build_evidence_id_resolvers(case_folder)
 
+    artifact_rows = []
+    available, quotas = {}, {}
+    years = set()
+    range_sql, range_args = "", []
+    if ts_from is not None:
+        range_sql += " AND timestamp >= ?"
+        range_args.append(ts_from)
+    if ts_to is not None:
+        range_sql += " AND timestamp < ?"
+        range_args.append(ts_to)
     conn = _case_index_open_readonly(case_folder)
     if conn:
         try:
-            for row in conn.execute(
-                    "SELECT artifact_type, title, value, timestamp, image_path, source_path, extra_json "
-                    "FROM parsed_artifacts WHERE timestamp IS NOT NULL"):
+            for activity, count in conn.execute(
+                    f"SELECT artifact_type, COUNT(*) FROM parsed_artifacts "
+                    f"WHERE timestamp IS NOT NULL{range_sql} GROUP BY artifact_type", range_args):
+                if _wanted("parsed_artifact", activity):
+                    available[activity] = count
+            # Every year that has an artifact, kept or not, so the year list
+            # can offer one whose rows did not fit.
+            years = {int(y) for (y,) in conn.execute(
+                "SELECT DISTINCT strftime('%Y', timestamp, 'unixepoch') FROM parsed_artifacts "
+                "WHERE timestamp IS NOT NULL") if y}
+            macb_budget, artifact_budget = _timeline_source_budgets(
+                len(macb_rows), sum(available.values()), max_total)
+            quotas = _timeline_type_quotas(available, artifact_budget)
+            for row in itertools.chain.from_iterable(
+                    conn.execute(
+                        f"SELECT artifact_type, title, value, timestamp, image_path, source_path, extra_json "
+                        f"FROM parsed_artifacts WHERE artifact_type = ? AND timestamp IS NOT NULL{range_sql} "
+                        f"ORDER BY timestamp DESC LIMIT ?", [activity, *range_args, quota])
+                    for activity, quota in quotas.items() if quota):
                 artifact_type, title, value, ts, image_path, source_path, extra_json = row
                 try:
                     extra = json.loads(extra_json) if extra_json else {}
@@ -1797,7 +1844,7 @@ def _build_enriched_case_timeline(case_folder, events):
                     for normalized_email in _extract_email_counterparts(artifact_type, value, extra):
                         if normalized_email in contact_key_by_email:
                             counterparts.add(contact_key_by_email[normalized_email])
-                combined.append({
+                artifact_rows.append({
                     "timestamp": ts, "source": "parsed_artifact",
                     "activity": artifact_type, "detail": title or value or '',
                     "evidence_id": _resolve_row_evidence_id(
@@ -1811,15 +1858,23 @@ def _build_enriched_case_timeline(case_folder, events):
         finally:
             conn.close()
 
+    macb_budget, _ = _timeline_source_budgets(len(macb_rows), sum(available.values()), max_total)
+    combined = macb_rows[:macb_budget] + artifact_rows
     combined.sort(key=lambda r: r["timestamp"], reverse=True)
-    truncated = macb["truncated"] or len(combined) > CASE_TIMELINE_MAX_TOTAL_ENTRIES
+    capped_types = [{"activity": activity, "shown": quotas.get(activity, 0), "total": count}
+                    for activity, count in sorted(available.items(), key=lambda kv: -kv[1])
+                    if quotas.get(activity, 0) < count]
+    by_recency = bool(macb.get("by_recency")) or macb_budget < len(macb_rows) or bool(capped_types)
+    truncated = macb["truncated"] or by_recency
     truncation_reasons = {
         "by_walk_order": bool(macb.get("by_walk_order")),
-        "by_recency": bool(macb.get("by_recency")) or len(combined) > CASE_TIMELINE_MAX_TOTAL_ENTRIES,
-        "source_starved": False,
+        # File times cut to the newest. Parsed artifacts are reported per type.
+        "by_recency": bool(macb.get("by_recency")) or macb_budget < len(macb_rows),
+        "capped_types": capped_types,
+        "total_artifacts": sum(available.values()),
+        "years": sorted(years, reverse=True),
     }
 
-    combined, truncation_reasons["source_starved"] = _apply_timeline_source_shares(combined)
     # A trimmed contact directory for the frontend's own "Filter by contact"
     # dropdown - deliberately NOT the full correlate_contacts() payload
     # (samples/communication_counts/direction_counts, up to
@@ -1836,8 +1891,7 @@ def _build_enriched_case_timeline(case_folder, events):
          "tier": c.get("tier")}
         for c in correlation.get("contacts", [])
     ]
-    return (combined[:CASE_TIMELINE_MAX_TOTAL_ENTRIES], truncated, macb["notes"],
-            contacts_summary, truncation_reasons)
+    return combined, truncated, macb["notes"], contacts_summary, truncation_reasons
 
 
 @reporting_bp.route('/api/cases/timeline', methods=['GET'])
@@ -1852,7 +1906,10 @@ def case_timeline():
     them in here diluted what this view is actually for (confirmed with the
     user, 2026-08-25 - see the dated CLAUDE.md entry). Every row gets a
     "source" tag for client-side filtering, since a busy case's MACB
-    contribution alone can run to thousands of rows."""
+    contribution alone can run to thousands of rows.
+
+    Optional query arguments narrow the rows before the cap is applied:
+    categories and activities (comma-separated), from and to (Unix seconds)."""
     case_folder = safe_path(request.args.get('case_folder'))
     if not case_folder or not case_consolidated_path(case_folder):
         return jsonify({"success": False, "error": "Not a valid consolidated case folder."}), 400
@@ -1861,7 +1918,15 @@ def case_timeline():
     data = _read_case_file(case_file)
     events = data.get('events', [])
 
-    combined, truncated, notes, contacts_summary, truncation_reasons = _build_enriched_case_timeline(case_folder, events)
+    def _names(arg):
+        raw = request.args.get(arg)
+        return None if raw is None else {part.strip() for part in raw.split(',') if part.strip()}
+
+    ts_from = request.args.get('from', type=float)
+    ts_to = request.args.get('to', type=float)
+    combined, truncated, notes, contacts_summary, truncation_reasons = _build_enriched_case_timeline(
+        case_folder, events, categories=_names('categories'), activities=_names('activities'),
+        ts_from=ts_from, ts_to=ts_to)
     return jsonify({
         "success": True, "events": combined,
         "notes": notes, "truncated": truncated,
@@ -4667,7 +4732,8 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
     y -= 18
 
     if case_folder:
-        timeline_events, truncated, notes, contacts_summary, _ = _build_enriched_case_timeline(case_folder, events)
+        timeline_events, truncated, notes, contacts_summary, _ = _build_enriched_case_timeline(
+            case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES)
     else:
         macb = _collect_case_timeline(events)
         timeline_events = [
@@ -6644,7 +6710,8 @@ def _html_timeline_block(events, title="Filesystem Timeline (MACB)", anchor_id=N
     id_attr = f' id="{esc(anchor_id)}"' if anchor_id else ''
 
     if case_folder:
-        timeline_events, truncated, notes, contacts_summary, _ = _build_enriched_case_timeline(case_folder, events)
+        timeline_events, truncated, notes, contacts_summary, _ = _build_enriched_case_timeline(
+            case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES)
     else:
         macb = _collect_case_timeline(events)
         timeline_events = [

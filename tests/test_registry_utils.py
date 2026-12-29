@@ -1498,3 +1498,11 @@ def test_parse_bluetooth_devices_missing_bthport_key_yields_no_records_not_a_cra
     _build_bam_dam_system_hive(hive_path, {'bam': {'generation': 'state', 'sids': {}}})
     records = ru.parse_registry_hive_file(str(hive_path), 'SYSTEM')
     assert [r for r in records if r["artifact_type"] == "registry_bluetooth_device"] == []
+
+
+def test_a_zero_or_near_zero_filetime_is_not_a_date_in_1601():
+    from core.registry_utils import filetime_to_unix
+    assert filetime_to_unix(0) is None
+    assert filetime_to_unix(1) is None
+    assert filetime_to_unix(116444736000000000) == 0
+    assert filetime_to_unix(133444736000000000) == 1700000000

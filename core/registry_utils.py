@@ -129,9 +129,11 @@ def current_control_set(root_key):
 
 
 def filetime_to_unix(raw_filetime):
-    if not raw_filetime:
-        return None
     try:
+        # Zero means "never", and so do the few-tick values some databases
+        # store for it. Nothing real is dated 1 January 1601.
+        if not raw_filetime or 0 <= raw_filetime < 864_000_000_000:
+            return None
         return (raw_filetime / 10_000_000) - _FILETIME_EPOCH_OFFSET_SECONDS
     except (TypeError, ValueError, OverflowError):
         return None

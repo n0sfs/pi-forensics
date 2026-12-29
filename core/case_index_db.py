@@ -2084,6 +2084,7 @@ def cross_case_hash_search(hash_value, unsearched_out=None):
 # emails that group contains - closing what was a real, disclosed gap in
 # an earlier pass (this source could only ever contribute a phone before,
 # and had no companion-contact-specific entity linking at all).
+CALL_LOG_NAME_TYPES = ("android_call_log", "android_companion_call_log_entry")
 CONTACT_CORRELATION_SOURCE_TYPES = {
     "android_contact": {"phones_key": "phones", "emails_key": "emails", "kind": "contact"},
     "apple_contact": {"phones_key": "phones", "emails_key": "emails", "kind": "contact"},
@@ -2676,7 +2677,10 @@ def _build_evidence_id_resolvers(case_folder):
             resolved = safe_path(image_raw)
             if resolved:
                 image_map[resolved] = evidence_id
-        source_raw = params.get('output_destination')
+        # Logical Acquisition and Live Collection import record their folder
+        # under the second name. Reading only the first left every record from
+        # them without an evidence item, so picking one hid them all.
+        source_raw = params.get('output_destination') or params.get('output_container_path')
         if source_raw:
             resolved = safe_path(source_raw)
             if resolved:
@@ -2940,6 +2944,24 @@ def correlate_contacts(case_folder):
             for normalized_email in group["emails"]:
                 _remember(known_emails, normalized_email, group["name"], "android_companion_contact")
                 phone_email_links.setdefault(normalized_email, set()).update(group["phones"])
+
+        # A call record keeps the name the phone had for the number at the time
+        # of the call, so it can name someone who is not in the address book,
+        # or was deleted from it. Used only for a number no contact source has.
+        address_book = set(known)
+        placeholders = ",".join("?" * len(CALL_LOG_NAME_TYPES))
+        cur = conn.execute(
+            f"SELECT artifact_type, extra_json FROM parsed_artifacts "
+            f"WHERE artifact_type IN ({placeholders}) ORDER BY timestamp DESC LIMIT ?",
+            CALL_LOG_NAME_TYPES + (CONTACT_CORRELATION_MAX_ROWS_PER_TYPE * len(CALL_LOG_NAME_TYPES),))
+        for artifact_type, extra_json in cur:
+            try:
+                extra = json.loads(extra_json) if extra_json else {}
+            except (TypeError, ValueError):
+                continue
+            normalized = normalize_phone_number(extra.get("number"))
+            if normalized and extra.get("name") and normalized not in address_book:
+                _remember(known, normalized, extra["name"], artifact_type)
 
         # Pass 2a: every phone-keyed communication row -> resolve its
         # counterpart against `known`, aggregate per-contact counts/

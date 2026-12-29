@@ -468,3 +468,49 @@ def test_geo_activity_truncated_flag_fires_when_takeout_rows_alone_exceed_the_ca
     assert data["success"] is True
     assert len(data["points"]) == 3  # capped, as before
     assert data["truncated"] is True  # the actual regression this test guards
+
+
+def _busy_case(evidence_root):
+    """12 old messages under 300 newer system events."""
+    case_folder = _make_real_case(evidence_root)
+    rows = [{"artifact_type": "evtx_service_state_change", "title": f"svc {i}", "url": "", "value": "",
+             "timestamp": 1700000000.0 + i, "extra": {}} for i in range(300)]
+    rows += [{"artifact_type": "android_sms_message", "title": f"sms {i}", "url": "", "value": "hi",
+              "timestamp": 1400000000.0 + i, "extra": {"address": "5551230000"}} for i in range(12)]
+    _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": os.path.join(case_folder, "x")}, rows)
+    return case_folder
+
+
+def test_newer_system_events_do_not_push_out_older_messages(client, evidence_root, monkeypatch):
+    monkeypatch.setattr(reporting_module, "CASE_TIMELINE_MAX_TOTAL_ENTRIES", 100)
+    data = client.get(f"/api/cases/timeline?case_folder={_busy_case(evidence_root)}").get_json()
+    kinds = [r["activity"] for r in data["events"]]
+    assert kinds.count("android_sms_message") == 12
+    assert len(kinds) == 100
+    assert data["truncated"] is True
+    reasons = data["truncation_reasons"]
+    assert reasons["capped_types"] == [{"activity": "evtx_service_state_change", "shown": 88, "total": 300}]
+    assert reasons["years"] == [2023, 2014]
+    times = [r["timestamp"] for r in data["events"]]
+    assert times == sorted(times, reverse=True)
+
+
+def test_a_narrowed_request_gets_the_whole_cap_for_what_it_asked(client, evidence_root, monkeypatch):
+    monkeypatch.setattr(reporting_module, "CASE_TIMELINE_MAX_TOTAL_ENTRIES", 100)
+    case_folder = _busy_case(evidence_root)
+    walked = []
+    real = reporting_module._collect_case_timeline
+    monkeypatch.setattr(reporting_module, "_collect_case_timeline",
+                        lambda *a, **k: walked.append(1) or real(*a, **k))
+    data = client.get(f"/api/cases/timeline?case_folder={case_folder}&categories=Communications").get_json()
+    assert {r["activity"] for r in data["events"]} == {"android_sms_message"}
+    assert data["truncated"] is False
+    assert not walked, "file times were not asked for, so the filesystem walk must be skipped"
+
+    data = client.get(f"/api/cases/timeline?case_folder={case_folder}"
+                      f"&categories=&activities=evtx_service_state_change").get_json()
+    assert {r["activity"] for r in data["events"]} == {"evtx_service_state_change"}
+
+    data = client.get(f"/api/cases/timeline?case_folder={case_folder}&from=1700000010&to=1700000020").get_json()
+    assert [r["timestamp"] for r in data["events"]] == [1700000019.0 - i for i in range(10)]
+    assert data["truncated"] is False

@@ -129,6 +129,22 @@ class TestExecutionWorkerImageGeolocationKml:
         mock_tag.assert_not_called()
         assert "No GPS-tagged photos found - no KML file was written" in job["log"]
 
+    def test_missing_exiftool_is_a_failure_not_an_absence_of_gps(self, tmp_path):
+        def no_exiftool(cmd, **kw):
+            raise FileNotFoundError(2, "No such file or directory", "exiftool")
+
+        job, mock_tag, _ = self._run(tmp_path, walk_entries=[_entry("photo1.jpg")], exiftool_side_effect=no_exiftool)
+        assert job["status"] == "Failed"
+        assert "exiftool is not installed" in job["summary"]
+        mock_tag.assert_not_called()
+
+    def test_a_photo_exiftool_cannot_read_is_counted_as_not_checked(self, tmp_path):
+        job, _, _ = self._run(tmp_path, walk_entries=[_entry("photo1.jpg")],
+                              exiftool_side_effect=lambda *a, **k: _exiftool_proc(returncode=1))
+        assert "not everything was checked" in job["status"]
+        assert "1 candidate photo(s) could not be read" in job["log"]
+        assert "None of the 0 photo(s) checked" in job["summary"]
+
     def test_directories_deleted_files_and_non_image_extensions_are_never_candidates(self, tmp_path):
         walk_entries = [
             _entry("subdir", is_dir=True, inode="20"),
@@ -146,7 +162,8 @@ class TestExecutionWorkerImageGeolocationKml:
         oversized = image_browser.IMAGE_GEO_MAX_FILE_BYTES + 1
         walk_entries = [_entry("huge_raw.dng", size=oversized, inode="30")]
         job, mock_tag, mock_run = self._run(tmp_path, walk_entries=walk_entries)
-        assert job["status"] == "Completed Successfully"
+        assert "not everything was checked" in job["status"]
+        assert "1 photo(s) over" in job["log"]
         mock_run.assert_not_called()  # never even attempted an exiftool call
         assert mock_tag.call_count == 0  # no GPS data, so no KML written either
 
@@ -171,7 +188,8 @@ class TestExecutionWorkerImageGeolocationKml:
             tmp_path, walk_entries=walk_entries, stream_file_side_effect=stream_side_effect,
             exiftool_side_effect=exiftool_side_effect,
         )
-        assert job["status"] == "Completed Successfully"
+        assert "not everything was checked" in job["status"]
+        assert "1 candidate photo(s) could not be read" in job["log"]
         # Only the second (good) candidate ever reached exiftool - the first
         # one's own exception was swallowed, per this worker's own "one
         # unreadable/corrupt candidate shouldn't fail the whole scan" comment.

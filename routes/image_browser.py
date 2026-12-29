@@ -970,17 +970,27 @@ def execution_worker_image_geolocation_kml(image_path, dest_dir, source_ip=None,
                     ['exiftool', '-j', '-n', *EXIF_GEO_TAGS, tmp_path],
                     capture_output=True, text=True, timeout=15
                 )
-                if res.returncode == 0 and res.stdout.strip():
-                    parsed = json.loads(res.stdout)
-                    if parsed:
-                        exif_entry = parsed[0]
-                        exif_entry['FileName'] = entry['name']
-                        exif_entry['Directory'] = path  # in-image path, for the KML description text
-                        exif_entries.append(exif_entry)
-            except TskShortRead:
-                files_unreadable += 1  # counted and reported below - not a photo with no GPS
+                parsed = json.loads(res.stdout) if res.stdout.strip() else []
+                if parsed:
+                    exif_entry = parsed[0]
+                    exif_entry['FileName'] = entry['name']
+                    exif_entry['Directory'] = path  # in-image path, for the KML description text
+                    exif_entries.append(exif_entry)
+                elif res.returncode != 0:
+                    files_unreadable += 1
+            except FileNotFoundError as e:
+                if e.filename != 'exiftool':
+                    files_unreadable += 1
+                else:
+                    # Used to be swallowed per photo and end as "none of them has GPS".
+                    message = "exiftool is not installed on this station, so no photo could be checked for GPS data."
+                    append_log(f"[-] {message}")
+                    update_job(status="Failed", summary=message)
+                    return
             except Exception:
-                pass  # one corrupt candidate shouldn't fail the whole scan
+                # One corrupt candidate shouldn't fail the whole scan, but it is
+                # counted and reported below - it is not a photo with no GPS.
+                files_unreadable += 1
             finally:
                 try:
                     os.remove(tmp_path)
@@ -997,6 +1007,7 @@ def execution_worker_image_geolocation_kml(image_path, dest_dir, source_ip=None,
 
         update_job(transferred_bytes=files_checked)
 
+        files_read = files_checked - skipped_too_large - files_unreadable
         points = _geo_points_from_exiftool_entries(exif_entries)
         image_base = os.path.splitext(os.path.basename(image_path))[0]
         kml_doc = _build_geo_kml(points, f"{image_base} - Geolocation Export")
@@ -1007,15 +1018,17 @@ def execution_worker_image_geolocation_kml(image_path, dest_dir, source_ip=None,
             with open(kml_path, 'w', encoding='utf-8') as f:
                 f.write(kml_doc)
             _auto_tag_case_artifact(dest_dir, kml_path)
-            summary = f"{len(points)} of {files_checked} photo(s) checked have GPS. Saved as {kml_path}"
+            summary = f"{len(points)} of {files_read} photo(s) checked have GPS. Saved as {kml_path}"
             append_log(f"[+] {len(points)} GPS-tagged point(s) found -> {kml_path}")
         else:
-            summary = f"None of the {files_checked} photo(s) checked has GPS data, so no KML file was written."
+            summary = f"None of the {files_read} photo(s) checked has GPS data, so no KML file was written."
             append_log("[*] No GPS-tagged photos found - no KML file was written.")
         update_job(summary=summary)
         if files_unreadable:
-            append_log(f"[!] {files_unreadable} candidate photo(s) could not be read in full from the image and "
-                       f"were not checked.")
+            append_log(f"[!] {files_unreadable} candidate photo(s) could not be read and were not checked.")
+        if skipped_too_large:
+            append_log(f"[!] {skipped_too_large} photo(s) over {IMAGE_GEO_MAX_FILE_BYTES // (1024 * 1024)} MB were "
+                       f"not checked.")
         for gap in coverage.gaps:
             append_log(f"[!] Not searched: {gap}")
         for part in coverage.partitions_skipped:
@@ -1024,7 +1037,7 @@ def execution_worker_image_geolocation_kml(image_path, dest_dir, source_ip=None,
 
         if snapshot_job()["status"] == "Stopped":
             pass  # already logged above
-        elif coverage.incomplete or files_unreadable:
+        elif coverage.incomplete or files_unreadable or skipped_too_large:
             update_job(status="Completed - not everything was checked (see the log)", progress_percent=100.0)
         else:
             update_job(status="Completed Successfully", progress_percent=100.0)
@@ -4341,9 +4354,11 @@ def image_binwalk():
     try:
         fs = _tsk_open_fs(image_path, offset)
         tmp_path = _tsk_extract_to_temp(fs, inode_num, suffix=os.path.splitext(name_hint)[1])
-        output, _rc, _cut, timed_out = run_capped(['binwalk', tmp_path], timeout=120)
+        output, rc, _cut, timed_out = run_capped(['binwalk', tmp_path], timeout=120)
         if timed_out and not output.strip():
             return jsonify({"success": False, "error": "binwalk timed out."}), 500
+        if rc and not timed_out:
+            return jsonify({"success": False, "error": f"binwalk failed (exit {rc}): {output.strip()[-300:]}"}), 500
         output = (output or "[no output]").replace(tmp_path, name_hint)  # don't leak the temp path to the examiner
     except Exception as e:
         return jsonify({"success": False, "error": f"Could not scan file: {e}"}), 500

@@ -248,6 +248,22 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 **Re-run Parse Registry Hives, Event Logs, SRUM, Windows Search, IE/Edge WebCache and Browser
 Artifacts on every open Windows case.** See the next entries.
 
+- **Old messages no longer vanish from the Evidence Timeline and Pattern of Life.** The timeline kept
+  only the newest 6,000 events, so thousands of routine system events could push out every message and
+  call, and Pattern of Life then said that none were parsed. The limit is now 20,000 and is shared out by
+  record type, so a small type is always complete. A type that is cut is named with its counts.
+- **Records from a Logical Acquisition or Live Collection belong to their evidence item.** They had none,
+  so choosing that item in the timeline hid them all.
+- **A caller missing from the address book is named from the call log,** which keeps the name the phone
+  had at the time. Re-run Parse Android Artifacts on open phone cases.
+- **Parsed artifact lists say when they are cut to the newest 5,000,** show which evidence item and file a
+  record came from and what its time stands for, draw 200 rows at a time, and read as cards on a phone.
+  A list that fails to load says so instead of looking empty.
+- **A geolocation scan of a disk image fails clearly when exiftool is missing,** and counts photos it
+  could not read. It used to report that no photo had GPS data. The same goes for a binwalk crash, which
+  read as "No signatures found".
+- **Windows Timeline entries are readable:** they show the app name and how long it was in use, not raw
+  data. An unset Windows date is left empty instead of showing the year 1601.
 - **Linux and Raspberry Pi disks are no longer taken for dual boot.** Their small FAT boot partition
   counted as Windows, so Auto Analyze suggested the Windows steps, and "Automatically run Auto Analyze"
   after an acquisition was skipped.

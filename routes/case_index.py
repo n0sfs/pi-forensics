@@ -27,6 +27,7 @@ from core.case_index_db import (
     _tags_for_paths, _analysis_results_for_paths, TRIAGE_PATTERNS,
     _backfill_case_artifact_tags, KEYWORD_CATEGORY_PREFIX, resolve_scan_category_label,
     has_case_analysis_activity, cross_case_hash_search, correlate_contacts,
+    _build_evidence_id_resolvers, _resolve_row_evidence_id,
     compute_case_analysis_coverage, ensure_examiner_recorded,
     detect_privacy_tools, export_case_tag_state,
     case_index_health, repair_case_index, CASE_ROLE_TAG_NAMES,
@@ -559,6 +560,7 @@ def case_index_parsed_artifacts():
     conn = _case_index_open_readonly(req.get('case_folder'))
     rows = []
     if conn and category in PARSED_ARTIFACT_TYPE_LABELS:
+        by_image, by_source = _build_evidence_id_resolvers(req.get('case_folder'))
         try:
             cur = conn.execute(
                 "SELECT source_type, image_path, fs_offset, inode, source_path, title, url, value, timestamp, extra_json "
@@ -569,6 +571,7 @@ def case_index_parsed_artifacts():
                     "source_type": r[0], "image_path": r[1], "fs_offset": r[2], "inode": r[3],
                     "source_path": r[4], "title": r[5], "url": r[6], "value": r[7], "timestamp": r[8],
                     "extra": json.loads(r[9]) if r[9] else {},
+                    "evidence_id": _resolve_row_evidence_id(r[1], r[4], by_image, by_source),
                 })
         finally:
             conn.close()

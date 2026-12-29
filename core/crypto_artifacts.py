@@ -124,6 +124,6 @@ def parse_crypto_wallet_file(path, filename=None):
     return [{
         "artifact_type": "crypto_wallet_file", "title": display_name, "url": "",
         "value": wallet_type, "timestamp": mtime,
-        "extra": {"wallet_type": wallet_type, "file_size": size,
+        "extra": {"wallet_type": wallet_type, "file_size": size, "timestamp_is_file_mtime": True,
                   "note": "Detection only - internal wallet contents were not decrypted/parsed."},
     }]

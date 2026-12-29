@@ -7,6 +7,7 @@
          "Origin: null" even on this page's own POSTs, which the cross-site request check
          (core/auth.py cross_site_request) must refuse. External links still get no referrer. -->
     <meta name="referrer" content="same-origin">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%230dcaf0' d='M8 0 1.5 2.2v5C1.5 11 4.3 14.3 8 16c3.7-1.7 6.5-5 6.5-8.800v-5z'/%3E%3Cpath fill='none' stroke='%23090b10' stroke-width='1.6' d='m5 8 2.2 2.2L11.2 6'/%3E%3C/svg%3E">
     <title>Pi Forensics Suite</title>
     <link href="/static/vendor/bootstrap-5.3.0/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="/static/vendor/bootstrap-icons-1.10.0/bootstrap-icons.css">
@@ -467,6 +468,19 @@
         .report-file-group-toggle i.bi-chevron-down { transition: transform .15s ease; margin-left: auto; flex-shrink: 0; }
         .report-file-group-toggle.expanded i.bi-chevron-down { transform: rotate(180deg); }
         .report-file-group-toggle.expanded { border-bottom-color: var(--border-color); }
+        .parsed-artifacts-table th { white-space: nowrap; }
+        .parsed-artifacts-table td { min-width: 9rem; }
+        .parsed-artifacts-time { white-space: nowrap; }
+        .parsed-artifacts-time-note { white-space: normal; font-family: var(--bs-body-font-family); opacity: 0.85; }
+        /* On a phone each record becomes a card, so its time is not off-screen. */
+        @media (max-width: 640px) {
+            .parsed-artifacts-table thead { display: none; }
+            .parsed-artifacts-table, .parsed-artifacts-table tbody, .parsed-artifacts-table tr, .parsed-artifacts-table td { display: block; width: 100%; }
+            .parsed-artifacts-table tr { padding: 6px 0; border-bottom: 1px solid var(--border-color); }
+            .parsed-artifacts-table td { min-width: 0; padding: 1px 6px; border: 0; }
+            .parsed-artifacts-table td:first-child { font-weight: 600; }
+            .parsed-artifacts-table td:empty { display: none; }
+        }
         .report-file-group-body { padding: 6px; background: var(--bg-dark); border-bottom: 1px solid var(--border-color); }
         .report-file-group-body:last-child { border-bottom: none; }
         .report-file-groups:empty::after,

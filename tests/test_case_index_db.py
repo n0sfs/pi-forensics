@@ -3168,3 +3168,48 @@ def test_analysis_coverage_credits_work_done_inside_an_image(case_folder, coc_lo
     _append_coc_entry(coc_log_file, action, {"image_path": image})
     (item,) = case_index_db.compute_case_analysis_coverage(case_folder)["items"]
     assert item["steps_completed"] == [step]
+
+
+def test_a_call_log_name_identifies_a_number_missing_from_the_address_book(case_folder):
+    # The phone keeps the name it had when the call was made, so a contact
+    # deleted afterwards is still named here, for calls and messages alike.
+    case_index_db._record_parsed_artifacts(
+        case_folder, _identity(case_folder, "calllog.db"),
+        [{"artifact_type": "android_call_log", "title": "Incoming - Sam", "url": "", "value": "30s",
+          "timestamp": 1700000000.0,
+          "extra": {"number": "5551234567", "name": "Sam", "direction": "Incoming", "duration_seconds": 30}}])
+    case_index_db._record_parsed_artifacts(
+        case_folder, _identity(case_folder, "mmssms.db"),
+        [_comm_record("android_sms_message", "address", "+1 555-123-4567")])
+    result = case_index_db.correlate_contacts(case_folder)
+    assert [c["display_names"] for c in result["contacts"]] == [["Sam"]]
+    assert result["contacts"][0]["contact_sources"] == ["android_call_log"]
+    assert result["contacts"][0]["total_communications"] == 2
+
+
+def test_an_address_book_name_wins_over_the_call_log_name(case_folder):
+    case_index_db._record_parsed_artifacts(
+        case_folder, _identity(case_folder, "contacts2.db"),
+        [_contact_record("android_contact", "Samantha Lee", phones=["5551234567"])])
+    case_index_db._record_parsed_artifacts(
+        case_folder, _identity(case_folder, "calllog.db"),
+        [{"artifact_type": "android_call_log", "title": "Incoming - Sam", "url": "", "value": "30s",
+          "timestamp": 1700000000.0, "extra": {"number": "5551234567", "name": "Sam"}}])
+    result = case_index_db.correlate_contacts(case_folder)
+    assert result["contacts"][0]["display_names"] == ["Samantha Lee"]
+
+
+def test_a_logical_acquisition_record_is_attributed_to_its_evidence_item(evidence_root):
+    # Logical Acquisition and Live Collection import record output_container_path,
+    # not output_destination.
+    folder = os.path.join(evidence_root, "2026-ATTR")
+    item = os.path.join(folder, "LAPTOP-01_logical")
+    os.makedirs(item)
+    with open(os.path.join(folder, "2026-ATTR_case.json"), "w") as f:
+        json.dump({"schema_version": 1, "case_number": "2026-ATTR", "events": [
+            {"tool": "logical_acquisition", "acquisition_status": "COMPLETED",
+             "case_metadata": {"evidence_id": "LAPTOP-01"},
+             "acquisition_parameters": {"output_container_path": item}}]}, f)
+    by_image, by_source = case_index_db._build_evidence_id_resolvers(folder)
+    assert case_index_db._resolve_row_evidence_id(
+        None, os.path.join(item, "C", "Users", "History"), by_image, by_source) == "LAPTOP-01"

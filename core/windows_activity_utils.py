@@ -305,6 +305,12 @@ def _resolve_activity_app(app_id_raw):
     return str(app_id_raw)[:200]
 
 
+def format_seconds(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+
+
 def _resolve_activity_payload_summary(payload_raw):
     """Payload is JSON (often nesting the visible title/description under
     a versioned wrapper whose exact shape varies by ActivityType) -
@@ -313,6 +319,8 @@ def _resolve_activity_payload_summary(payload_raw):
     rather than dropping the row."""
     if not payload_raw:
         return ''
+    if isinstance(payload_raw, bytes):  # the column is a BLOB on a real PC
+        payload_raw = payload_raw.decode('utf-8', errors='replace')
     try:
         parsed = json.loads(payload_raw)
     except (TypeError, ValueError):
@@ -332,6 +340,11 @@ def _resolve_activity_payload_summary(payload_raw):
         return None
 
     found = _hunt(parsed)
+    if not found and isinstance(parsed, dict) and isinstance(parsed.get('activeDurationSeconds'), (int, float)):
+        # An engagement record: how long the app was in use, and nothing else.
+        found = f"In use for {format_seconds(parsed['activeDurationSeconds'])}"
+        if parsed.get('userTimezone'):
+            found += f" (PC time zone {parsed['userTimezone']})"
     return found[:300] if found else str(payload_raw)[:200]
 
 
@@ -379,7 +392,9 @@ def parse_activitiescache_file(path, filename=None):
         records = []
         try:
             select_cols = ', '.join(cols)
-            for row in conn.execute(f"SELECT {select_cols} FROM Activity"):
+            for row in conn.execute(
+                    f"SELECT {select_cols} FROM Activity"
+                    + (" ORDER BY StartTime DESC" if 'StartTime' in cols else "")):
                 if len(records) >= WINDOWS_TIMELINE_MAX_ROWS:
                     break
                 row_dict = dict(zip(cols, row))
