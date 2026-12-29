@@ -805,6 +805,7 @@
                                                     </div>
                                                     <div class="case-timeline-chiprow d-flex align-items-center gap-2 mb-2 small" tabindex="0" role="group" aria-label="What to show">
                                                         <button type="button" id="caseTimelineFlaggedBtn" class="btn btn-xs btn-outline-danger text-nowrap" style="display:none;" aria-pressed="false" onclick="toggleCaseTimelineFlagged()" title="Records that say something is wrong: a cleared log, a moved clock, malware, a watch list match"><i class="bi bi-flag me-1"></i>Flagged <span class="timeline-flag-count"></span></button>
+                                                        <button type="button" id="caseTimelineKeyBtn" class="btn btn-xs btn-outline-warning text-nowrap" style="display:none;" aria-pressed="false" onclick="toggleCaseTimelineKeyOnly()" title="Events you marked as important. Open an event to mark it."><i class="bi bi-star me-1"></i>Key events <span class="timeline-key-count"></span></button>
                                                         <!-- Category checkboxes are built from the timeline response's own
                                                              `categories` list by renderCaseTimelineCategoryFilters() (2026-09-15),
                                                              never hardcoded here - a second copy of routes/reporting.py's
@@ -822,6 +823,7 @@
                                                         <div id="caseTimelinePeriod" class="d-none align-items-center flex-wrap gap-2">
                                                             <span class="ctl-period"><i class="bi bi-calendar-range me-1"></i><span class="timeline-period-label"></span></span>
                                                             <button type="button" id="caseTimelineZoomInBtn" class="btn btn-xs btn-outline-info text-nowrap" onclick="zoomIntoCaseTimelineBucket()"><i class="bi bi-zoom-in me-1"></i>Zoom in</button>
+                                                            <button type="button" id="caseTimelineReturnBtn" class="btn btn-xs btn-outline-info text-nowrap" style="display:none;" onclick="restoreCaseTimelineView()"><i class="bi bi-arrow-left me-1"></i>Back to your filters</button>
                                                             <button type="button" id="caseTimelineZoomOutBtn" class="btn btn-xs btn-outline-light text-nowrap" onclick="zoomOutCaseTimeline()"><i class="bi bi-zoom-out me-1"></i>Back</button>
                                                             <button type="button" class="btn btn-xs btn-outline-light text-nowrap" onclick="clearCaseTimelinePeriod()"><i class="bi bi-x-lg me-1"></i>Whole case</button>
                                                         </div>

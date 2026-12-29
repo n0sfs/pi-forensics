@@ -175,6 +175,38 @@
         </div>
     </div>
 
+    <!-- One timeline event in full (2026-12-29). Filled by openCaseTimelineEvent(). -->
+    <div class="modal fade" id="timelineEventModal" tabindex="-1" aria-hidden="true" aria-labelledby="timelineEventTitle">
+        <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-lg">
+            <div class="modal-content bg-dark text-light border-secondary">
+                <div class="modal-header border-secondary py-2 gap-2">
+                    <h2 id="timelineEventTitle" class="modal-title text-info fs-6"></h2>
+                    <span id="timelineEventPosition" class="text-subtle small ms-auto text-nowrap"></span>
+                    <button type="button" id="timelineEventPrev" class="btn btn-sm btn-outline-light" onclick="stepCaseTimelineEvent(-1)" title="Previous event in the list" aria-label="Previous event in the list"><i class="bi bi-chevron-up"></i></button>
+                    <button type="button" id="timelineEventNext" class="btn btn-sm btn-outline-light" onclick="stepCaseTimelineEvent(1)" title="Next event in the list" aria-label="Next event in the list"><i class="bi bi-chevron-down"></i></button>
+                    <button type="button" class="btn-close btn-close-white ms-1" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body small">
+                    <dl id="timelineEventFields" class="ctl-fields mb-3"></dl>
+                    <label for="timelineEventNote" class="telemetry-grid-label d-block mb-1">Why this matters (saved with the key event)</label>
+                    <textarea id="timelineEventNote" class="form-control form-control-sm" rows="2" maxlength="2000"></textarea>
+                    <div class="d-flex flex-wrap gap-2 mt-2">
+                        <button type="button" id="timelineEventKeyBtn" class="btn btn-sm btn-warning fw-bold" onclick="saveCaseTimelineKeyEvent(false)"></button>
+                        <button type="button" id="timelineEventUnkeyBtn" class="btn btn-sm btn-outline-secondary" onclick="saveCaseTimelineKeyEvent(true)">Remove key event</button>
+                    </div>
+                    <div id="timelineEventStatus" class="small mt-1" role="status"></div>
+                </div>
+                <div class="modal-footer border-secondary py-2 justify-content-start">
+                    <span class="small text-subtle">Everything within</span>
+                    <button type="button" class="btn btn-sm btn-outline-info" onclick="showAroundCaseTimelineEvent(300)">5 min</button>
+                    <button type="button" class="btn btn-sm btn-outline-info" onclick="showAroundCaseTimelineEvent(3600)">1 hour</button>
+                    <button type="button" class="btn btn-sm btn-outline-info" onclick="showAroundCaseTimelineEvent(86400)">1 day</button>
+                    <button type="button" id="timelineEventOpenBtn" class="btn btn-sm btn-outline-light ms-auto" onclick="openCaseTimelineEventSource()"><i class="bi bi-folder2-open me-1"></i>Open source file</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Shared yes/no gate for destructive or consequential actions (2026-09-27),
          replacing native confirm(): themed, touch-sized buttons, and it doesn't
          block the telemetry poll. Driven only by appConfirm() in main.js; the

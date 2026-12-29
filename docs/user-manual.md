@@ -844,7 +844,9 @@ changes still pending, so nothing gets lost silently.
   timestamps, shown as a stacked density chart by category plus a filterable, exportable table.
   Click a bar to see that period in the table, drag across the chart to zoom into a period, or
   use **Year**, **Month**, **From** and **To** under **Filters**. Records dated before 1990 or in
-  the future come from a wrong clock: they are left off the chart and listed last. A case with more than 20,000 events first loads the
+  the future come from a wrong clock: they are left off the chart and listed last.
+  Open an event for its full record, for everything that happened within 5 minutes, an hour or a day
+  of it, and to mark it as a **key event** with a note. Key events are saved in the case file. A case with more than 20,000 events first loads the
   newest of its largest record types; picking a period or searching fetches everything for that
   choice. **Flagged** shows records that say something is wrong (a cleared log, a clock moved by a
   minute or more, malware, PsExec), each with its reason. **Station copy times** are file times set

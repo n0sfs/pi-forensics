@@ -737,7 +737,7 @@ def load_report_json():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-_SERVER_OWNED_CASE_KEYS = ('events', 'case_notes', 'custody_log', 'last_verification',
+_SERVER_OWNED_CASE_KEYS = ('events', 'case_notes', 'custody_log', 'last_verification', 'timeline_key_events',
                            'status_before_archive', 'created_at', 'case_folder', 'schema_version')
 
 
@@ -2045,7 +2045,139 @@ def case_timeline():
         # Auto Analyze's own /api/image/auto_analyze/steps route.
         "categories": CASE_TIMELINE_CATEGORIES,
         "contacts": contacts_summary,
+        "key_events": [k for k in data.get('timeline_key_events') or [] if isinstance(k, dict)],
     })
+
+
+def _timeline_event_source(case_folder, evidence_id, path):
+    """Where a file time came from: {kind, target_path, inner_path} for the
+    file itself, or None when it is no longer on this station."""
+    for event in reversed(_read_case_file(case_consolidated_path(case_folder)).get('events', [])):
+        if (event.get('acquisition_status') != 'COMPLETED'
+                or event.get('case_metadata', {}).get('evidence_id', 'N/A') != evidence_id):
+            continue
+        raw, kind = acquisition_output_location(event.get('acquisition_parameters'))
+        root = safe_path(raw)
+        if kind == 'image' and root and os.path.isfile(root):
+            return {"kind": "disk_image", "target_path": root, "inner_path": path}
+        if kind == 'directory' and root and os.path.isdir(root):
+            target = safe_path(os.path.join(root, path.lstrip('/')))
+            if target and path_is_within(target, root) and os.path.exists(target):
+                return {"kind": "folder", "target_path": target, "inner_path": "", "is_file": os.path.isfile(target)}
+    return None
+
+
+@reporting_bp.route('/api/cases/timeline/event', methods=['GET'])
+@requires_auth
+@requires_permission('reporting')
+def case_timeline_event():
+    """Everything known about one timeline row. Takes id (a parsed record) or
+    evidence_id and path (a file time)."""
+    case_folder = safe_path(request.args.get('case_folder'))
+    if not case_folder or not case_consolidated_path(case_folder):
+        return jsonify({"success": False, "error": "Not a valid consolidated case folder."}), 400
+    row_id = request.args.get('id', type=int)
+    if row_id is None:
+        source = _timeline_event_source(case_folder, request.args.get('evidence_id', ''), request.args.get('path', ''))
+        return jsonify({"success": True, "record": None, "source": source})
+    conn = _case_index_open_readonly(case_folder)
+    row = None
+    if conn:
+        try:
+            row = conn.execute("SELECT artifact_type, title, url, value, extra_json, image_path, source_path, found_at "
+                               "FROM parsed_artifacts WHERE rowid = ?", (row_id,)).fetchone()
+        finally:
+            conn.close()
+    if not row:
+        return jsonify({"success": False, "error": "This record is no longer in the case index. Rebuild the timeline."}), 404
+    artifact_type, title, url, value, extra_json, image_path, source_path, found_at = row
+    try:
+        extra = json.loads(extra_json) if extra_json else {}
+    except ValueError:
+        extra = {}
+    source = None
+    if image_path:
+        if safe_path(image_path) and os.path.isfile(safe_path(image_path)):
+            source = {"kind": "disk_image", "target_path": safe_path(image_path), "inner_path": source_path}
+    elif source_path and safe_path(source_path) and os.path.exists(safe_path(source_path)):
+        source = {"kind": "folder", "target_path": safe_path(source_path), "inner_path": "",
+                  "is_file": os.path.isfile(safe_path(source_path))}
+    return jsonify({"success": True, "source": source, "record": {
+        "type": artifact_type, "title": title, "url": url, "value": value,
+        "extra": extra if isinstance(extra, dict) else {},
+        "image_path": image_path, "source_path": source_path, "found_at": found_at}})
+
+
+# --- Key events (2026-12-29) ---
+# An examiner's own selection from the timeline, each with a note. Kept in the
+# case file, not the analysis index: a re-parse rewrites index rows and gives
+# them new ids. Each one is a copy of the row, so it survives a re-parse, a
+# rebuilt index and the row cap.
+TIMELINE_KEY_EVENT_NOTE_CHARS = 2000
+TIMELINE_KEY_EVENT_TEXT_FIELDS = {"source": 40, "activity": 120, "category": 60, "evidence_id": 200, "detail": 4000,
+                                  "value": CASE_TIMELINE_VALUE_CHARS, "content_preview": 2000, "flag": 300, "time_is": 200}
+TIMELINE_KEY_EVENT_MAX = 1000
+
+
+@reporting_bp.route('/api/cases/timeline/key_event', methods=['POST'])
+@requires_auth
+@requires_permission('reporting')
+@serialize_case_writes
+@refuses_read_only_case('case_folder')
+def set_timeline_key_event():
+    """Adds a key event, changes its note, or removes it (remove: true).
+    `key` is the page's identity for the row; `event` is the row."""
+    req = request.get_json(silent=True) or {}
+    case_folder = safe_path(req.get('case_folder'))
+    case_file = case_consolidated_path(case_folder) if case_folder else None
+    if not case_file:
+        return jsonify({"success": False, "error": "Not a valid consolidated case folder."}), 400
+    key, row, note = req.get('key'), req.get('event'), req.get('note') or ''
+    if not isinstance(key, str) or not key or len(key) > 5000 or not isinstance(note, str):
+        return jsonify({"success": False, "error": "Not a valid timeline event."}), 400
+    note = note.strip()
+    if len(note) > TIMELINE_KEY_EVENT_NOTE_CHARS:
+        return jsonify({"success": False, "error": f"The note is longer than {TIMELINE_KEY_EVENT_NOTE_CHARS:,} characters."}), 400
+
+    data = _read_case_file(case_file)
+    kept = [k for k in data.get('timeline_key_events') or [] if isinstance(k, dict)]
+    existing = next((k for k in kept if k.get('key') == key), None)
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    user = getattr(g, 'forensic_user', None)
+    if req.get('remove'):
+        action = "remove"
+        kept = [k for k in kept if k is not existing]
+    elif existing:
+        action = "note"
+        existing.update(note=note, edited_at=now, edited_by=user)
+    else:
+        action = "add"
+        ts = row.get('timestamp') if isinstance(row, dict) else None
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts):
+            return jsonify({"success": False, "error": "Not a valid timeline event."}), 400
+        if len(kept) >= TIMELINE_KEY_EVENT_MAX:
+            return jsonify({"success": False, "error": f"A case holds up to {TIMELINE_KEY_EVENT_MAX:,} key events."}), 400
+        existing = {name: str(row.get(name) or '')[:limit] for name, limit in TIMELINE_KEY_EVENT_TEXT_FIELDS.items()}
+        counterparts = row.get('counterparts')
+        existing.update(
+            key=key, timestamp=ts, deleted=bool(row.get('deleted')),
+            real_device_timestamp=bool(row.get('real_device_timestamp')), station_time=bool(row.get('station_time')),
+            counterparts=[str(c)[:200] for c in counterparts[:50]] if isinstance(counterparts, list) else [],
+            note=note, added_at=now, added_by=user)
+        kept.append(existing)
+    data['timeline_key_events'] = sorted(kept, key=lambda k: k.get('timestamp') or 0)
+    if 'updated_at' in data:
+        data['updated_at'] = now
+    try:
+        _write_case_file(case_file, data)
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Could not save the key event: {friendly_error(e)}"}), 500
+    if existing and action != "remove":
+        ensure_examiner_recorded(case_folder, user)
+    log_chain_of_custody("timeline_key_event", {"case_folder": case_folder, "action": action,
+                                                "timestamp": (existing or {}).get('timestamp'),
+                                                "detail": str((existing or {}).get('detail', ''))[:200], "note": note[:200]})
+    return jsonify({"success": True, "key_events": data['timeline_key_events']})
 
 
 # --- Forensic Audit Report Exporter (PDF / HTML, configurable sections) ---

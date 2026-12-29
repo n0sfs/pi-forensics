@@ -253,6 +253,12 @@ Artifacts on every open Windows case.** See the next entries.
   in the future are left off the chart and listed after everything else.
 - **The timeline fits the touchscreen.** Filters wait behind one button, categories are one row of chips
   with counts, and a full-screen button gives the whole display to the chart and the list.
+- **Open any timeline event to see its full record,** including where it was read from, and step through
+  the list from there. "Everything within 5 min / 1 hour / 1 day" shows what else happened on every
+  evidence item, and one tap brings your filters back. "Open source file" goes to it in File Explorer.
+- **Mark key events on the timeline, each with a note on why it matters.** They are saved in the case
+  file with who marked them and when, so they survive a new parse or a rebuilt index. A button shows
+  only those, the chart stars them, and the CSV has them in two columns.
 - **Pick any period on the timeline:** drag across the chart, or type From and To. Bars go down to one
   minute. An hour repeated by an autumn clock change now has its own bar.
 - **The Evidence Timeline shows what people did.** Program runs, logons and opened files have their own
