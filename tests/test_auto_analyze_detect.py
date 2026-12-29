@@ -221,3 +221,12 @@ def test_case_event_with_wrong_status_is_ignored(client, evidence_root, monkeypa
 
     res = _detect(client, d, case_folder=case_folder)
     assert res.get_json()["profile"] == "unknown_mobile"
+
+
+@pytest.mark.parametrize("inside, profile", [
+    ("Windows/System32", "windows"), ("data/data", "mobile_android"), ("private/var/mobile", "ios_filesystem")])
+def test_a_folder_is_recognised_by_what_it_holds(client, evidence_root, inside, profile):
+    folder = os.path.join(evidence_root, "extraction")
+    os.makedirs(os.path.join(folder, inside))
+    data = _detect(client, folder).get_json()
+    assert (data["profile"], data["signal"], data["target"]) == (profile, "folder_structure", "folder")

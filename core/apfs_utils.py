@@ -99,17 +99,8 @@ receives the drive - a real hardware/firmware-level fact, not a library
 limitation to work around. Every file_entry this module surfaces reports
 deleted=False unconditionally, matching that honest boundary.
 
-classify_image_profile() (core/tsk_utils.py) is DELIBERATELY NOT extended
-to recognize APFS as a new "macos" profile bucket in this pass - Auto
-Analyze (routes/auto_analyze.py + its own frontend step-selection logic)
-has no macOS-specific default step sequence to offer at all yet, and
-introducing a profile value the frontend can't render into a step list
-would be a real regression (a silently-empty checklist), not a neutral
-no-op. File Explorer's own direct "Browse as Image" flow (Search,
-Timeline, Hash Manifest, Extract, Metadata, Geolocation Export, etc.) is
-completely unaffected by this and works against an APFS image immediately,
-since none of those routes read classify_image_profile() at all - only
-Auto Analyze's own detect route does.
+classify_image_profile() (core/tsk_utils.py) reads an APFS image as "macos"
+since 2026-12-29, when Auto Analyze gained macOS steps.
 """
 import stat
 
@@ -241,12 +232,8 @@ class ApfsFsAdapter:
 
 
 class _FakeFsInfo:
-    """A tiny stand-in for pytsk3.FS_Info's own .info attribute - only
-    .ftype is ever read by any existing caller (core/tsk_utils.py's
-    classify_image_profile(), which this module's docstring already
-    explains is deliberately NOT extended to recognize APFS this pass -
-    kept here anyway so a future caller reading .info.ftype off an
-    ApfsFsAdapter gets a real, correct value instead of an AttributeError)."""
+    """Stand-in for pytsk3.FS_Info's own .info: classify_image_profile() reads
+    .ftype off it."""
     def __init__(self):
         import pytsk3
         self.ftype = pytsk3.TSK_FS_TYPE_APFS

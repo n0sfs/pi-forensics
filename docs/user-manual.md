@@ -433,16 +433,24 @@ which a still-in-image entry doesn't have until it's extracted.
 ### Running a curated tool set automatically (Auto Analyze)
 
 **Auto Analyze...**, at the very top of the right-click menu, detects what kind of evidence you've
-selected — a Windows disk image, a Linux disk image, a memory image, or a mobile backup — and runs a
-sensible, curated default set of the tools above against it in one background job, instead of
-running each one by hand:
+selected and runs a sensible, curated default set of the tools above against it in one background job,
+instead of running each one by hand. It works on a disk image, on a folder of files (a Logical
+Acquisition of a laptop, an imported collection, a full file-system extraction made with another tool),
+on a memory image and on a phone backup:
 
 | Detected profile | Runs by default | Available as an extra |
 |---|---|---|
-| Windows disk image | Hash Manifest, Registry (incl. Amcache), Event Logs, Prefetch, Recycle Bin, Browser Artifacts, Jump Lists, Scheduled Tasks, YARA Rule Sweep, Keyword Scan | Recover Deleted (Filesystem-Aware) |
-| Linux disk image | Hash Manifest, Linux Artifacts, YARA Rule Sweep, Keyword Scan | Recover Deleted (Filesystem-Aware) |
+| Windows | Registry (incl. Amcache), Event Logs, Prefetch, Recycle Bin, Browser Artifacts, Jump Lists, Scheduled Tasks, SRUM, WebCache, Windows Search, Notifications & Timeline, PowerShell History | Firewall Log, BITS, RDP Bitmap Cache |
+| Linux | Linux Artifacts, Browser Artifacts | Android messages (rooted physical image only) |
+| macOS | macOS Artifacts, Browser Artifacts | — |
+| Android folder | Messages, Contacts & Calls, ALEAPP, MVT scan | WhatsApp Decrypt & Parse |
+| Android `.ab` file / bugreport `.zip` | Extract, parse and MVT scan / bugreport parse | — |
 | Memory image | A curated subset of Volatility 3/`mquire` plugins (info, process list, network connections, and more) | The remaining plugins |
-| Mobile backup (iOS/Android) | Hands off to the matching MVT scan, pre-selected | — |
+| iPhone/iPad backup | Hands off to the MVT scan | — |
+
+A Hash Manifest is made first for every image and folder. A disk image also gets the YARA Rule Sweep
+and Keyword Scan, with Recover Deleted (Filesystem-Aware) as an extra; a folder has Geolocation Export
+as an extra.
 
 The detected profile is always shown for confirmation (or correction) before anything runs — nothing
 starts on a guess. Triage Scan and geolocation extraction are deliberately **not** part of the

@@ -93,8 +93,8 @@ def test_steps_route_resolves_pull_folder_target_kind(client, evidence_root):
     data = res.get_json()
     assert data["success"] is True
     assert data["target_kind"] == "pull_folder"
-    assert data["default_steps"] == file_explorer.AUTO_ANALYZE_MOBILE_PULL_FOLDER_DEFAULT_STEPS
-    assert data["extra_steps"] == file_explorer.AUTO_ANALYZE_MOBILE_PULL_FOLDER_EXTRA_STEPS
+    assert data["default_steps"] == file_explorer.FOLDER_STEPS["pull_folder"][0]
+    assert data["extra_steps"] == file_explorer.FOLDER_STEPS["pull_folder"][1]
 
 
 def test_steps_route_resolves_backup_file_target_kind(client, evidence_root):
@@ -104,7 +104,7 @@ def test_steps_route_resolves_backup_file_target_kind(client, evidence_root):
     res = client.get(f"/api/files/auto_analyze/mobile/steps?path={ab_path}")
     data = res.get_json()
     assert data["target_kind"] == "backup_file"
-    assert data["default_steps"] == file_explorer.AUTO_ANALYZE_MOBILE_BACKUP_FILE_DEFAULT_STEPS
+    assert data["default_steps"] == file_explorer.FOLDER_STEPS["backup_file"][0]
     assert data["extra_steps"] == []
 
 
@@ -115,7 +115,7 @@ def test_steps_route_resolves_bugreport_file_target_kind(client, evidence_root):
     res = client.get(f"/api/files/auto_analyze/mobile/steps?path={zip_path}")
     data = res.get_json()
     assert data["target_kind"] == "bugreport_file"
-    assert data["default_steps"] == file_explorer.AUTO_ANALYZE_MOBILE_BUGREPORT_FILE_DEFAULT_STEPS
+    assert data["default_steps"] == file_explorer.FOLDER_STEPS["bugreport_file"][0]
 
 
 def test_steps_route_resolves_unknown_target_kind_for_an_unrecognized_file(client, evidence_root):
@@ -294,3 +294,37 @@ def test_find_whatsapp_key_file_prefers_the_newest_timestamped_pull(tmp_path):
     new.write_bytes(b"new")
     os.utime(old, (1_000_000, 1_000_000))
     assert file_explorer._find_whatsapp_key_file(str(tmp_path)) == str(new)
+
+
+# --- 2026-12-29: folders that are not a phone ---
+
+def test_steps_follow_the_folder_or_the_examiners_choice(client, evidence_root):
+    folder = os.path.join(evidence_root, "laptop")
+    os.makedirs(os.path.join(folder, "Windows", "System32"))
+    url = f"/api/files/auto_analyze/mobile/steps?path={folder}"
+    data = client.get(url).get_json()
+    assert data["target_kind"] == "windows_folder" and "registry" in data["default_steps"]
+    assert client.get(url + "&profile=linux").get_json()["target_kind"] == "linux_folder"
+    assert client.get(url + "&profile=mobile_android").get_json()["target_kind"] == "pull_folder"
+
+
+def test_a_laptop_folder_is_really_parsed(tmp_path):
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "passwd").write_text("ann:x:1000:1000:Ann:/home/ann:/bin/bash\n")
+    (tmp_path / "home" / "ann").mkdir(parents=True)
+    (tmp_path / "home" / "ann" / ".bash_history").write_text("nmap example.com\n")
+    recorded = []
+    with mock.patch.object(file_explorer, "update_job"), \
+         mock.patch.object(file_explorer, "snapshot_job", return_value={"status": "Running"}), \
+         mock.patch.object(file_explorer, "begin_suppress_active_false"), \
+         mock.patch.object(file_explorer, "end_suppress_active_false"), \
+         mock.patch.object(file_explorer, "_record_parsed_artifacts", lambda case, source, records: recorded.extend(records)), \
+         mock.patch.object(file_explorer, "log_chain_of_custody") as m_log:
+        file_explorer.execution_worker_auto_analyze_mobile(
+            str(tmp_path), "/case", ["linux_artifacts", "browser_artifacts", "registry", "android_artifacts"])
+    results = m_log.call_args[0][1]["results"]
+    assert [(r["step"], r["status"]) for r in results] == [
+        ("linux_artifacts", "ok"), ("browser_artifacts", "ok"), ("registry", "ok"), ("android_artifacts", "ok")]
+    assert results[0]["detail"]["files_parsed"] == 2 and len(recorded) == 2
+    assert [c[0][0] for c in m_log.call_args_list][:3] == [
+        "linux_artifacts_parsed", "browser_artifacts_parsed", "registry_hives_parsed"]

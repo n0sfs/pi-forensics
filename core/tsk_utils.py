@@ -292,7 +292,7 @@ def _tsk_resolve_filesystems(image_path, skipped=None):
     return filesystems
 
 
-# Windows-vs-Linux filesystem-type detection (Auto Analyze, Phase 3,
+# Operating system by filesystem type (Auto Analyze, Phase 3,
 # 2026-08-25) - reads fs.info.ftype (the REAL, opened filesystem's own
 # type), not _tsk_resolve_filesystems()'s 'label' field above (that's the
 # PARTITION TABLE's own description string, which can be stale/wrong on
@@ -317,50 +317,53 @@ _FS_TYPE_LABELS = {
     pytsk3.TSK_FS_TYPE_HFS: "HFS+", pytsk3.TSK_FS_TYPE_APFS: "APFS",
     pytsk3.TSK_FS_TYPE_ISO9660: "ISO9660", pytsk3.TSK_FS_TYPE_YAFFS2: "YAFFS2",
 }
-_WINDOWS_FS_TYPES = {pytsk3.TSK_FS_TYPE_NTFS, pytsk3.TSK_FS_TYPE_FAT12,
-                      pytsk3.TSK_FS_TYPE_FAT16, pytsk3.TSK_FS_TYPE_FAT32, pytsk3.TSK_FS_TYPE_EXFAT}
+_FAT_FS_TYPES = {pytsk3.TSK_FS_TYPE_FAT12, pytsk3.TSK_FS_TYPE_FAT16, pytsk3.TSK_FS_TYPE_FAT32,
+                 pytsk3.TSK_FS_TYPE_EXFAT}
+_MACOS_FS_TYPES = {pytsk3.TSK_FS_TYPE_HFS, pytsk3.TSK_FS_TYPE_APFS}
 _LINUX_FS_TYPES = {pytsk3.TSK_FS_TYPE_EXT2, pytsk3.TSK_FS_TYPE_EXT3, pytsk3.TSK_FS_TYPE_EXT4}
 
 
 def classify_image_profile(image_path):
-    """Returns {"profile": "windows"|"linux"|"mixed"|"unknown",
-    "filesystems": [{"offset", "fs_type", "bucket"}]} - "mixed" when both a
-    Windows-ish and Linux-ish filesystem appear across partitions (a real
-    dual-boot image), surfaced explicitly rather than silently picking one.
-    Reuses _tsk_resolve_filesystems()'s own already-hardened partition
-    selection (allocated partitions only, whole-image fallback when there's
-    no partition table) - this function only adds the real filesystem-type
-    read on top of it.
+    """Returns {"profile": "windows"|"linux"|"macos"|"mixed"|"unknown",
+    "filesystems": [{"offset", "fs_type", "bucket"}]}. "mixed" is an image
+    with the file systems of more than one operating system (dual boot).
 
-    An image that cannot be opened at all comes back as profile "unknown"
-    with "error" set, rather than raising - both callers (Auto Analyze's
-    detection, the acquisition chain) report it instead of guessing."""
+    FAT and exFAT say "windows" only when nothing else is on the image: the
+    boot partition of a Linux PC, a Mac and a Raspberry Pi card is FAT too, so
+    those all read as dual boot before 2026-12-29.
+
+    An image that cannot be opened comes back as "unknown" with "error" set."""
     try:
         resolved = _tsk_resolve_filesystems(image_path)
     except ImageUnreadable as e:
         return {"profile": "unknown", "filesystems": [], "error": str(e)}
-    filesystems = []
-    saw_windows = False
-    saw_linux = False
+    filesystems, systems, saw_fat = [], set(), False
     for fsinfo in resolved:
         try:
             fs = _tsk_open_fs(image_path, fsinfo['offset'])
             ftype = fs.info.ftype
         except Exception:
             continue
-        bucket = "windows" if ftype in _WINDOWS_FS_TYPES else "linux" if ftype in _LINUX_FS_TYPES else "other"
-        saw_windows = saw_windows or bucket == "windows"
-        saw_linux = saw_linux or bucket == "linux"
+        if ftype == pytsk3.TSK_FS_TYPE_NTFS or ftype in _FAT_FS_TYPES:
+            bucket = "windows"
+        elif ftype in _LINUX_FS_TYPES:
+            bucket = "linux"
+        elif ftype in _MACOS_FS_TYPES:
+            bucket = "macos"
+        else:
+            bucket = "other"
+        if ftype in _FAT_FS_TYPES:
+            saw_fat = True
+        elif bucket != "other":
+            systems.add(bucket)
         filesystems.append({
             "offset": fsinfo['offset'], "fs_type": _FS_TYPE_LABELS.get(ftype, f"unknown ({ftype})"),
             "bucket": bucket,
         })
-    if saw_windows and saw_linux:
+    if len(systems) > 1:
         profile = "mixed"
-    elif saw_windows:
-        profile = "windows"
-    elif saw_linux:
-        profile = "linux"
+    elif systems:
+        profile = systems.pop()
     else:
-        profile = "unknown"
+        profile = "windows" if saw_fat else "unknown"
     return {"profile": profile, "filesystems": filesystems}

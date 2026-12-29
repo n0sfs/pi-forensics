@@ -55,6 +55,7 @@ from core.jobs import (mark_job_slot_claimed,
     _fsync_confirm_write, fsync_confirm_directory_tree,
 )
 from core.decrypted_sources import register_decrypted_source, unregister_decrypted_source
+from core.auto_analyze_steps import IMAGE_DEFAULT_STEPS
 from core.tsk_utils import classify_image_profile
 from core.live_collection_utils import (
     PIF_COLLECT_LABEL, UAC_DEFAULT_PROFILE,
@@ -84,7 +85,6 @@ from core.live_collection_results_utils import (
 # needed with no cycle.
 from routes.image_browser import (
     execution_worker_auto_analyze_image,
-    AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS, AUTO_ANALYZE_LINUX_DEFAULT_STEPS,
 )
 
 acquisition_bp = Blueprint('acquisition', __name__)
@@ -1384,10 +1384,7 @@ def execution_worker_chained_auto_analyze(cmd, fmt, total_bytes, out_file, repor
 
         profile_result = classify_image_profile(out_file)
         profile = profile_result.get("profile")
-        steps = {
-            "windows": AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS,
-            "linux": AUTO_ANALYZE_LINUX_DEFAULT_STEPS,
-        }.get(profile)
+        steps = IMAGE_DEFAULT_STEPS.get(profile)
 
         if not steps:
             # A real, disclosed outcome, not a silent no-op - "mixed"/

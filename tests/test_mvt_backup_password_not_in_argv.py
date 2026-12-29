@@ -69,3 +69,24 @@ def test_route_refuses_a_password_for_ios(client, evidence_root):
     assert res.status_code == 400
     assert "Android .ab backup only" in res.get_json()["error"]
     run.assert_not_called()
+
+
+def test_a_scan_that_mvt_gave_up_on_is_a_failure(tmp_path):
+    target, dest, fake_bin = tmp_path / "x.ab", tmp_path / "out", tmp_path / "mvt"
+    target.write_text("junk")
+    fake_bin.write_text("")
+    dest.mkdir()
+    done = mock.Mock(returncode=1, stderr="", stdout="INFO  checking\nFATAL          [mvt.android.cmd_check_backup] Invalid backup format, file should \nbe in .ab format\n")
+    with mock.patch.object(fe, "MVT_ANDROID_BIN", str(fake_bin)), mock.patch.object(fe.subprocess, "run", return_value=done):
+        result = fe._run_mvt_scan_body(str(target), str(dest), "android")
+    assert not result["success"]
+    assert result["error"] == "MVT did not complete the scan: Invalid backup format, file should be in .ab format"
+
+
+def test_a_scan_without_indicators_does_not_read_as_a_clean_phone(tmp_path):
+    (tmp_path / "command.log").write_text("x - INFO - Loaded a total of 0 unique indicators\n")
+    (tmp_path / "alerts_timeline.csv").write_text('"Event Time","Module","Message","Event"\n')
+    assert "could not detect any" in fe._mvt_scan_outcome(str(tmp_path))["summary"]
+    (tmp_path / "command.log").write_text("x - INFO - Loaded a total of 9120 unique indicators\n")
+    (tmp_path / "alerts_timeline.csv").write_text('"Event Time","Module","Message","Event"\n1,SMS,"a\nb",c\n')
+    assert fe._mvt_scan_outcome(str(tmp_path))["summary"] == "MVT scan complete: 1 alert(s), checked against 9,120 indicators."

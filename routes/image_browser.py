@@ -82,6 +82,7 @@ from core.windows_activity_utils import (
     WINDOWS_ACTIVITY_SCAN_MAX_CANDIDATES,
     parse_windows_activity_file, windows_activity_canonical_filename, windows_activity_base_name,
 )
+from core.auto_analyze_steps import IMAGE_DEFAULT_STEPS, IMAGE_EXTRA_STEPS, IMAGE_STEP_LABELS
 from core.srum_utils import SRUM_FILENAME, SRUM_SCAN_MAX_CANDIDATES, parse_srum_file
 from core.winsearch_utils import WINSEARCH_FILENAME, WINSEARCH_SCAN_MAX_CANDIDATES, parse_winsearch_file
 from core.webcache_utils import WEBCACHE_FILENAMES, WEBCACHE_SCAN_MAX_CANDIDATES, parse_webcache_file
@@ -4943,63 +4944,7 @@ def image_recover_deleted():
 # in the whole run that owns job-slot progress, unlike Auto Analyze's
 # originally-designed (and since narrowed away) need to coexist with a
 # step that manages its own progress.
-AUTO_ANALYZE_STEP_LABELS = {
-    "hash_manifest": "Hash Manifest (SHA256)",
-    "registry": "Registry Hives (incl. Amcache)",
-    "evtx": "Event Logs",
-    "prefetch": "Prefetch Files",
-    "recyclebin": "Recycle Bin",
-    "browser_artifacts": "Browser Artifacts (Chrome/Firefox/Safari)",
-    "jumplists": "Jump Lists (Automatic + Custom Destinations)",
-    "linux_artifacts": "Linux Artifacts (logins, shell history, cron, systemd, SSH keys, accounts)",
-    "recover_deleted": "Recover Deleted Files (Filesystem-Aware)",
-    "android_artifacts": "Android SMS/Contacts/Call Log (rooted physical images only)",
-    "srum": "SRUM (Application/Network Usage History)",
-    "powershell_history": "PowerShell Console History (PSReadLine)",
-    "firewall_log": "Windows Firewall Log (pfirewall.log, off by default)",
-    "winsearch": "Windows Search Index (Windows.edb)",
-    "webcache": "Legacy IE/Edge WebCache (WebCacheV01/V24.dat)",
-    "bits": "BITS Job Queue (qmgr.db)",
-    "scheduled_tasks": "Scheduled Tasks",
-    "rdp_bitmap_cache": "RDP Bitmap Cache (metadata only, off by default)",
-    "yara_sweep": "YARA Rule Sweep (Whole Image)",
-    "keyword_scan": "Structured-Data Keyword Scan (emails/URLs/IPs/card numbers/phone numbers)",
-}
-# yara_sweep/keyword_scan (2026-09-08) are defaults on BOTH profiles, unlike
-# every other step here, since malware/known-file/keyword screening is
-# genuinely platform-agnostic - closes a real, previously-flagged gap where
-# running "just Auto Analyze" gave zero malware/keyword/known-file screening
-# at all unless an examiner remembered to run those tools separately.
-# yara_sweep is safe as a default even for a station with ZERO YARA rulesets
-# configured, since _auto_analyze_step_yara_sweep() below gracefully reports
-# a real success (0 files scanned, a clear reason why) rather than an
-# alarming "error" step for a station that's simply never set one up -
-# see that function's own comment. keyword_scan needs no configuration at
-# all - it always runs the 5 built-in TRIAGE_PATTERNS categories (never a
-# station's own custom keyword lists, which stay opt-in-only via a manual
-# Triage Scan - see _run_keyword_scan_body()'s own comment for why).
-AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS = ["hash_manifest", "registry", "evtx", "prefetch", "recyclebin", "browser_artifacts", "jumplists",
-                                       "scheduled_tasks", "yara_sweep", "keyword_scan"]
-AUTO_ANALYZE_LINUX_DEFAULT_STEPS = ["hash_manifest", "linux_artifacts", "yara_sweep", "keyword_scan"]
-# Opt-in, either profile - recover_deleted for cost/risk reasons (a bulk
-# write action, not just read-only parsing); android_artifacts because it's
-# never auto-detectable (an Android userdata partition is plain ext4,
-# indistinguishable from a real Linux image until actually probed) AND
-# still carries a disclosed, real gap (never tested against a rooted-
-# device physical acquisition - see core/android_artifacts.py's own
-# docstring) - opt-in until that gap closes, not a hard technical limit.
-# srum/powershell_history/firewall_log are all opt-in for the identical
-# never-tested-against-a-real-Windows-produced-file reason (see each
-# module's own docstring) - not Windows defaults yet, moved there once a
-# real sample of each has been parsed end-to-end. firewall_log has a
-# second, independent reason to stay opt-in even after that: the source
-# feature is OFF by default on a stock Windows install (see core/
-# firewall_log_utils.py's own docstring), so it would find nothing on
-# most real images regardless - opt-in reflects that reality too, not
-# just the untested-format caveat.
-AUTO_ANALYZE_EXTRA_STEPS = ["recover_deleted", "android_artifacts", "srum", "powershell_history", "firewall_log",
-                             "winsearch", "webcache", "bits", "rdp_bitmap_cache"]
-AUTO_ANALYZE_ALL_VALID_STEPS = set(AUTO_ANALYZE_STEP_LABELS.keys())
+AUTO_ANALYZE_ALL_VALID_STEPS = set(IMAGE_STEP_LABELS)
 
 
 def _auto_analyze_run_generic_artifact_scan(image_path, case_folder, matcher_fn, parse_fn, max_candidates, coc_action,
@@ -5107,6 +5052,20 @@ def _auto_analyze_step_bits(image_path, case_folder, source_ip=None, user=None):
         source_ip=source_ip, user=user)
 
 
+def _auto_analyze_step_windows_activity(image_path, case_folder, source_ip=None, user=None):
+    return _auto_analyze_run_generic_artifact_scan(
+        image_path, case_folder, lambda name, path: name.lower() in ('wpndatabase.db', 'activitiescache.db'),
+        parse_windows_activity_file, WINDOWS_ACTIVITY_SCAN_MAX_CANDIDATES, "windows_activity_files_parsed_image",
+        source_ip=source_ip, user=user)
+
+
+def _auto_analyze_step_macos_artifacts(image_path, case_folder, source_ip=None, user=None):
+    return _auto_analyze_run_generic_artifact_scan(
+        image_path, case_folder, lambda name, path: is_macos_artifact_candidate(name, path.rsplit('/', 1)[0]),
+        parse_macos_artifact_file, LAUNCHD_SCAN_MAX_CANDIDATES, "macos_launchd_parsed_image",
+        source_ip=source_ip, user=user)
+
+
 def _auto_analyze_step_scheduled_tasks(image_path, case_folder, source_ip=None, user=None):
     return _auto_analyze_run_generic_artifact_scan(
         image_path, case_folder, is_scheduled_task_candidate, parse_scheduled_task_file,
@@ -5161,9 +5120,12 @@ def _auto_analyze_step_recyclebin(image_path, case_folder, source_ip=None, user=
 
 
 def _auto_analyze_step_browser_artifacts(image_path, case_folder, source_ip=None, user=None):
+    # The known-bad URL lists are always checked, as in image_parse_browser_artifacts().
+    url_list_sets = load_url_list_sets([r['id'] for r in get_url_lists()])
     return _auto_analyze_run_generic_artifact_scan(
         image_path, case_folder, lambda name, path: name in BROWSER_ARTIFACT_FILENAMES,
-        parse_browser_profile_file, BROWSER_ARTIFACT_SCAN_MAX_CANDIDATES, "browser_artifacts_parsed_image",
+        lambda p, name: parse_browser_profile_file(p, name, url_list_sets=url_list_sets),
+        BROWSER_ARTIFACT_SCAN_MAX_CANDIDATES, "browser_artifacts_parsed_image",
         source_ip=source_ip, user=user)
 
 
@@ -5270,6 +5232,8 @@ _AUTO_ANALYZE_STEP_FUNCTIONS = {
     "firewall_log": _auto_analyze_step_firewall_log,
     "winsearch": _auto_analyze_step_winsearch,
     "webcache": _auto_analyze_step_webcache,
+    "windows_activity": _auto_analyze_step_windows_activity,
+    "macos_artifacts": _auto_analyze_step_macos_artifacts,
     "bits": _auto_analyze_step_bits,
     "scheduled_tasks": _auto_analyze_step_scheduled_tasks,
     "rdp_bitmap_cache": _auto_analyze_step_rdp_bitmap_cache,
@@ -5327,10 +5291,10 @@ def execution_worker_auto_analyze_image(image_path, case_folder, steps, source_i
         update_job(format="auto_analyze_image", status="Starting Auto Analyze...", progress_percent=0.0,
                     transferred_bytes=0, total_bytes=total)
         append_log(f"[*] Auto Analyze starting against {image_path} - {total} step(s): "
-                   + ", ".join(AUTO_ANALYZE_STEP_LABELS.get(s, s) for s in steps))
+                   + ", ".join(IMAGE_STEP_LABELS.get(s, s) for s in steps))
 
         for i, step_key in enumerate(steps):
-            label = AUTO_ANALYZE_STEP_LABELS.get(step_key, step_key)
+            label = IMAGE_STEP_LABELS.get(step_key, step_key)
             if snapshot_job()["status"] == "Stopped":
                 step_results.append({"step": step_key, "status": "skipped", "reason": "stopped by user"})
                 continue
@@ -5339,7 +5303,11 @@ def execution_worker_auto_analyze_image(image_path, case_folder, steps, source_i
             try:
                 fn = _AUTO_ANALYZE_STEP_FUNCTIONS[step_key]
                 result = fn(image_path, case_folder, source_ip=source_ip, user=user)
-                if result.get("success"):
+                if result.get("skipped_reason"):
+                    # Nothing was checked, so the coverage list must not count it as done.
+                    step_results.append({"step": step_key, "status": "skipped", "reason": result["skipped_reason"]})
+                    append_log(f"[*] Step {i + 1}/{total} skipped: {result['skipped_reason']}")
+                elif result.get("success"):
                     # A step that ran but could not cover the whole image says
                     # so - "complete" alone read as "searched everything".
                     gaps = result.get("search_gaps") or []
@@ -5388,30 +5356,10 @@ def execution_worker_auto_analyze_image(image_path, case_folder, steps, source_i
 @requires_auth
 @requires_permission('file_explorer')
 def auto_analyze_steps():
-    """The single source of truth for the Auto Analyze modal's own step
-    checklist - the frontend used to hardcode a parallel copy of
-    AUTO_ANALYZE_STEP_LABELS/AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS/
-    AUTO_ANALYZE_LINUX_DEFAULT_STEPS/AUTO_ANALYZE_EXTRA_STEPS in
-    static/js/main.js, which silently fell out of sync with the real
-    values below (found live, 2026-09-01: missing 'jumplists' from the
-    Windows defaults entirely - shipped the same day this staleness was
-    found - and missing 'android_artifacts' from the extra/opt-in list
-    since that feature shipped, meaning the modal could never actually
-    select either step even though the backend's own orchestrator already
-    supported both). Fixed by having the frontend fetch this route once
-    instead of maintaining a second, driftable copy - the exact class of
-    bug this app's PARSED_ARTIFACT_TYPE_LABELS/FILE_VIEWS_WEB_ARTIFACT_
-    LABELS pair only avoids via a dedicated regression test; no equivalent
-    test could meaningfully cover a Python dict vs. a JS object without a
-    live JS-execution harness, so eliminating the duplication outright is
-    the more durable fix here."""
-    return jsonify({
-        "success": True,
-        "step_labels": AUTO_ANALYZE_STEP_LABELS,
-        "windows_default_steps": AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS,
-        "linux_default_steps": AUTO_ANALYZE_LINUX_DEFAULT_STEPS,
-        "extra_steps": AUTO_ANALYZE_EXTRA_STEPS,
-    })
+    """The Auto Analyze window's step list, per operating system
+    (core/auto_analyze_steps.py)."""
+    return jsonify({"success": True, "step_labels": IMAGE_STEP_LABELS, "default_steps": IMAGE_DEFAULT_STEPS,
+                    "extra_steps": IMAGE_EXTRA_STEPS})
 
 @image_browser_bp.route('/api/image/auto_analyze/start', methods=['POST'])
 @requires_auth

@@ -20,6 +20,7 @@ from flask import Blueprint, jsonify, request, g
 from core.auth import requires_auth, requires_permission
 from core.paths import safe_path, log_chain_of_custody, classify_extension, case_consolidated_path, FILE_VIEW_EXTENSION_CATEGORIES
 from core.case_file import refuses_read_only_case
+from core.auto_analyze_steps import steps_for_evidence
 from core.case_index_db import (
     case_index_db_path, _case_index_connect,
     _case_index_open_readonly, _case_index_open_write,
@@ -761,18 +762,16 @@ def case_index_analysis_coverage():
     item 6 of the 2026-09-08 DFIR-comparison backlog. Returns, per
     COMPLETED acquisition event with a walkable output path, which Auto
     Analyze steps have real, confirmed-successful chain-of-custody log
-    coverage against it (raw step-key strings only - the frontend already
-    has both the Windows/Linux and mobile step-label registries cached for
-    the Auto Analyze modal itself and does the labeling/outstanding-diff
-    there, so this stays free of a second Python-side copy of either
-    dict), a hash-verification status, and a tag count. Purely read-only,
-    same "runs fresh on every request, no new schema" shape as /api/
-    cases/timeline and contact_correlation above."""
+    coverage against it, which steps suit that item (step_labels,
+    default_steps, optional_steps), a hash-verification status, and a tag
+    count. Purely read-only."""
     req = request.get_json() or {}
     case_folder = safe_path(req.get('case_folder'))
     if not case_folder or not os.path.isdir(case_folder):
         return jsonify({"success": False, "error": "Case folder not found."}), 400
     result = compute_case_analysis_coverage(case_folder)
+    for item in result['items']:
+        item.update(steps_for_evidence(item['target_path'], item['kind'], item['tool']))
     return jsonify({"success": True, **result})
 
 @case_index_bp.route('/api/case_index/contacts/merge', methods=['POST'])

@@ -3151,3 +3151,20 @@ def test_detect_privacy_tools_uses_station_added_apps(case_folder, monkeypatch):
     found = {e["package"]: (e["label"], e["category"]) for e in result["user_installed"]}
     assert found == {"com.example.corpvpn": ("Corp VPN", "vpn"),
                      "org.torproject.android": ("Orbot (Tor proxy)", "tor")}
+
+
+@pytest.mark.parametrize("action, step", [
+    ("registry_hives_parsed_image", "registry"), ("macos_launchd_parsed_image", "macos_artifacts"),
+    ("android_artifacts_parsed_image", "android_artifacts"), ("hash_manifest_export_image", "hash_manifest"),
+    ("yara_sweep_image", "yara_sweep"), ("recover_deleted_files_image", "recover_deleted"),
+])
+def test_analysis_coverage_credits_work_done_inside_an_image(case_folder, coc_log_file, action, step):
+    """The routes that read inside an image log "<action>_image", which no
+    lookup knew, so a scan run by hand on an image never counted."""
+    image = os.path.join(case_folder, "a.dd")
+    _write_case_events(case_folder, [
+        {"event_id": "e1", "acquisition_status": "COMPLETED", "tool": "dd",
+         "acquisition_parameters": {"output_image_path": image}}])
+    _append_coc_entry(coc_log_file, action, {"image_path": image})
+    (item,) = case_index_db.compute_case_analysis_coverage(case_folder)["items"]
+    assert item["steps_completed"] == [step]

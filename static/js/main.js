@@ -1115,7 +1115,7 @@ const FAQ_GROUPS = [
             },
             {
                 q: "What's \"Auto Analyze\" and how is it different from running tools by hand?",
-                a: "Auto Analyze (the top item on File Explorer's right-click menu) detects what kind of evidence you've selected - a Windows disk image, a Linux disk image, a memory image, or a mobile backup - and runs a curated, sensible default set of analysis tools against it in one background job, instead of you running each one individually. It always shows the detected profile for confirmation (or correction) before anything runs, and every tool it runs is still available individually if you'd rather pick and choose."
+                a: "Auto Analyze (the top item on File Explorer's right-click menu) detects what kind of evidence you've selected - a Windows, Linux or macOS disk image, a folder of files copied from such a computer or from an Android device, a memory image, or a mobile backup - and runs a curated, sensible default set of analysis tools against it in one background job, instead of you running each one individually. It always shows the detected profile for confirmation (or correction) before anything runs, and every tool it runs is still available individually if you'd rather pick and choose."
             },
             {
                 q: "Can I check a file against known-good/known-bad hash lists, or scan it with YARA rules?",
@@ -8217,7 +8217,11 @@ async function runAndroidBackupModalAction() {
                 if (output) output.textContent = `[ERROR] ${data.error}`;
                 return;
             }
-            if (badge) { badge.className = 'badge bg-success'; badge.textContent = 'SCAN COMPLETE'; }
+            if (badge) {
+                const blind = data.indicators === 0;
+                badge.className = `badge ${blind ? 'bg-warning text-dark' : 'bg-success'}`;
+                badge.textContent = blind ? 'NO INDICATORS' : 'SCAN COMPLETE';
+            }
             if (output) output.textContent = `${data.output}\n\n[Full results written to: ${data.output_dir}]`;
             return;
         }
@@ -9924,7 +9928,7 @@ async function runSelectedMvtScan(platform) {
             if (container) container.textContent = `[ERROR] ${data.error}`;
             return;
         }
-        if (container) container.textContent = `${data.output}\n\n[Full results written to: ${data.output_dir}]`;
+        if (container) container.textContent = `${data.summary}\n\n${data.output}\n\n[Full results written to: ${data.output_dir}]`;
     } catch (err) {
         const container = document.getElementById("toolOutputContainer");
         if (container) container.textContent = '[REQUEST FAILED]';
@@ -16880,17 +16884,8 @@ async function loadCaseForEditing() {
 // just showing an empty list.
 // Case-wide analysis-coverage dashboard (2026-09-09, item 6 of the DFIR-
 // comparison backlog) - "what's been run against each evidence item, what
-// hasn't." Fetches raw completed-step keys per evidence item from /api/
-// case_index/analysis_coverage (routes/case_index.py/core/case_index_db.py
-// - never a full label/catalog itself, that dict lives here on purpose,
-// see that route's own docstring for why) and does the outstanding-diff
-// against the SAME two step-label registries the Auto Analyze modal
-// already fetches - fetchAutoAnalyzeStepsRegistry() (cached once, global,
-// covers every disk-image step regardless of Windows/Linux) plus a
-// one-time path-specific mobile-steps fetch (its own step_labels response
-// is always the full mobile catalog regardless of that one item's
-// resolved target_kind, confirmed directly from that route's own code
-// before relying on it here).
+// hasn't." /api/case_index/analysis_coverage gives, per item, what ran and
+// which steps suit it (step_labels, default_steps, optional_steps).
 // Populated fresh by every loadAnalysisCoverage() run - {evidence_id, tool,
 // outstanding_labels: [...]}[] - the exact same already-computed outstanding-
 // step labels the Coverage cards themselves render, cached here purely so
@@ -17140,13 +17135,10 @@ async function loadAnalysisCoverage() {
     if (statusEl) statusEl.textContent = '';
 
     try {
-        const [coverageData, stepsRegistry] = await Promise.all([
-            fetch('/api/case_index/analysis_coverage', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ case_folder: activeCase.case_folder })
-            }).then(r => r.json()),
-            fetchAutoAnalyzeStepsRegistry(),
-        ]);
+        const coverageData = await fetch('/api/case_index/analysis_coverage', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ case_folder: activeCase.case_folder })
+        }).then(r => r.json());
         if (!coverageData.success) {
             container.innerHTML = `<span class="text-danger small">${escapeHtmlForPopup(coverageData.error || 'Failed to load coverage.')}</span>`;
             return;
@@ -17156,22 +17148,6 @@ async function loadAnalysisCoverage() {
             container.innerHTML = '<span class="text-subtle small">No completed evidence items with a walkable output path yet - run an acquisition first.</span>';
             return;
         }
-
-        let mobileLabels = {};
-        const firstMobile = items.find(i => i.kind === 'mobile_or_folder');
-        if (firstMobile) {
-            try {
-                const mres = await fetch(`/api/files/auto_analyze/mobile/steps?path=${encodeURIComponent(firstMobile.target_path)}`);
-                const mdata = await mres.json();
-                if (mdata.success) mobileLabels = mdata.step_labels || {};
-            } catch (err) { /* falls back to raw step-key text for mobile items below */ }
-        }
-
-        const imageLabels = (stepsRegistry && stepsRegistry.step_labels) || {};
-        const imageAllSteps = stepsRegistry
-            ? [...new Set([...(stepsRegistry.windows_default_steps || []), ...(stepsRegistry.linux_default_steps || []), ...(stepsRegistry.extra_steps || [])])]
-            : [];
-        const mobileAllSteps = Object.keys(mobileLabels);
 
         if (statusEl) statusEl.textContent = `${items.length} completed evidence item(s).`;
         container.innerHTML = '';
@@ -17197,15 +17173,18 @@ async function loadAnalysisCoverage() {
         };
 
         items.forEach(item => {
-            const labels = item.kind === 'disk_image' ? imageLabels : mobileLabels;
-            const allSteps = item.kind === 'disk_image' ? imageAllSteps : mobileAllSteps;
+            // The part in brackets is for the Auto Analyze window; here only the tooltip shows it.
+            const labels = Object.fromEntries(Object.entries(item.step_labels || {}).map(([k, v]) => [k, v.replace(/ \(.*\)$/, '')]));
             const completed = new Set(item.steps_completed || []);
             // A step that was attempted and failed, or that doesn't apply to
             // this item, is no longer lumped in with "never tried" (2026-09-14).
             const failed = item.steps_failed || {};
             const notApplicable = new Set(item.steps_not_applicable || []);
-            const outstanding = allSteps.filter(
-                s => !completed.has(s) && !(s in failed) && !notApplicable.has(s));
+            const untried = s => !completed.has(s) && !(s in failed) && !notApplicable.has(s);
+            // Only the steps that suit this kind of evidence (the station works
+            // out which system it came from) count as left to do.
+            const outstanding = (item.default_steps || []).filter(untried);
+            const optional = (item.optional_steps || []).filter(untried);
             coverageOutstandingCache.push({
                 evidence_id: item.evidence_id || '--', tool: item.tool || '--',
                 outstanding_labels: outstanding.map(s => labels[s] || s),
@@ -17229,7 +17208,7 @@ async function loadAnalysisCoverage() {
             }
             const toolSpan = document.createElement('span');
             toolSpan.className = 'text-info fw-bold';
-            toolSpan.textContent = (item.tool || '--').toUpperCase() + '  ';
+            toolSpan.textContent = (item.tool || '--').replace(/_/g, ' ').toUpperCase() + '  ';
             left.appendChild(toolSpan);
             left.appendChild(document.createTextNode(item.evidence_id || '--'));
             if (item.target_path) {
@@ -17260,6 +17239,7 @@ async function loadAnalysisCoverage() {
                 const b = document.createElement('span');
                 b.className = 'badge bg-success bg-opacity-25 text-success border border-success me-1 mb-1';
                 b.textContent = labels[s] || s;
+                b.title = (item.step_labels || {})[s] || s;
                 stepsRow.appendChild(b);
             });
             // Attempted and failed - the state that previously rendered
@@ -17316,7 +17296,13 @@ async function loadAnalysisCoverage() {
                     + 'Auto Analyze steps, so it is listed separately rather than counted as one.';
                 stepsRow.appendChild(b);
             });
-            if (!(item.steps_completed || []).length && !outstanding.length
+            if (optional.length) {
+                const line = document.createElement('div');
+                line.className = 'text-subtle';
+                line.textContent = `Optional, not run: ${optional.map(s => labels[s] || s).join(', ')}.`;
+                stepsRow.appendChild(line);
+            }
+            if (!(item.steps_completed || []).length && !outstanding.length && !optional.length
                 && !Object.keys(failed).length && !notApplicable.size
                 && !(item.other_analysis || []).length) {
                 const none = document.createElement('span');
@@ -20872,14 +20858,9 @@ function _resetAutoAnalyzeModal() {
     document.getElementById('autoAnalyzeStatus').textContent = '';
     document.getElementById('autoAnalyzeStartBtn').disabled = true;
     document.getElementById('autoAnalyzeProfileSelect').value = '';
-    autoAnalyzeMobileStepsRegistry = null;
 }
-// Path-specific (unlike autoAnalyzeStepsRegistry, which is a static/global
-// registry for the Windows/Linux disk-image steps) - the Mobile/Android
-// step menu depends on whether the resolved path is a real pull folder, a
-// single .ab backup file, or a single bugreport .zip, so this is fetched
-// fresh per openAutoAnalyzeModal() call rather than cached once globally.
-let autoAnalyzeMobileStepsRegistry = null;
+const AUTO_ANALYZE_SYSTEM_NAMES = { windows: 'Windows', linux: 'Linux', macos: 'macOS' };
+let autoAnalyzeTargetIsFolder = false;  // set by detection: a folder has its own steps and its own job
 
 // explicitPath: optional - lets a caller other than the File Explorer context
 // menu (e.g. Guided Workflow's step 3, which resolves the active case's own
@@ -20918,6 +20899,7 @@ async function openAutoAnalyzeModal(explicitPath) {
             return;
         }
 
+        autoAnalyzeTargetIsFolder = data.target === 'folder';
         const select = document.getElementById('autoAnalyzeProfileSelect');
         let initialValue = '';
         let infoText = '';
@@ -20930,11 +20912,16 @@ async function openAutoAnalyzeModal(explicitPath) {
         } else if (data.profile === 'mixed') {
             const fsList = (data.filesystems || []).map(f => `${f.fs_type} (${f.bucket})`).join(', ');
             infoText = `Detected multiple filesystem types - a likely dual-boot image: ${fsList}. Pick which profile to run now; run Auto Analyze again for the other.`;
-            initialValue = (data.filesystems || []).find(f => f.bucket === 'windows') ? 'windows' : 'linux';
-        } else if (data.profile === 'windows' || data.profile === 'linux') {
+            initialValue = ['windows', 'linux', 'macos'].find(p => (data.filesystems || []).some(f => f.bucket === p)) || '';
+        } else if (AUTO_ANALYZE_SYSTEM_NAMES[data.profile]) {
+            const system = AUTO_ANALYZE_SYSTEM_NAMES[data.profile];
             const fsList = (data.filesystems || []).map(f => f.fs_type).join(', ') || data.signal;
-            infoText = `Detected: ${data.profile === 'windows' ? 'Windows' : 'Linux'} disk image (${fsList}).`;
+            infoText = autoAnalyzeTargetIsFolder
+                ? `Detected: files from a ${system} system (by the folders inside).`
+                : `Detected: ${system} disk image (${fsList}).`;
             initialValue = data.profile;
+        } else if (data.profile === 'ios_filesystem') {
+            infoText = "This looks like an iPhone's own file system, not a backup. Use \"Parse with ALEAPP/iLEAPP...\" from the right-click menu.";
         } else if (data.profile === 'memory') {
             infoText = 'Detected: memory image (by file extension).';
             initialValue = 'memory';
@@ -20942,127 +20929,94 @@ async function openAutoAnalyzeModal(explicitPath) {
             infoText = `Detected: iOS mobile backup (${data.signal === 'case_event' ? 'matches a case acquisition record' : 'real backup folder structure'}).`;
             initialValue = 'mobile_ios';
         } else if (data.profile === 'mobile_android') {
-            infoText = 'Detected: Android mobile backup (matches a case acquisition record).';
+            infoText = data.signal === 'folder_structure'
+                ? 'Detected: files from an Android device (by the folders inside).'
+                : 'Detected: Android mobile backup (matches a case acquisition record).';
             initialValue = 'mobile_android';
-            // Path-specific - must resolve before onAutoAnalyzeProfileChange()
-            // (below) builds the checklist from it, same "await before the
-            // select's own onchange handler could possibly read it" reasoning
-            // fetchAutoAnalyzeStepsRegistry() already established for the
-            // Windows/Linux registry.
-            try {
-                const stepsRes = await fetch(`/api/files/auto_analyze/mobile/steps?path=${encodeURIComponent(path)}`);
-                const stepsData = await stepsRes.json();
-                if (stepsData.success) autoAnalyzeMobileStepsRegistry = stepsData;
-            } catch (err) { /* onAutoAnalyzeProfileChange() below tolerates a still-null registry */ }
         }
         const infoEl = document.getElementById('autoAnalyzeDetectedInfo');
         infoEl.textContent = infoText;
         infoEl.style.display = infoText ? '' : 'none';
         select.value = initialValue;
-        onAutoAnalyzeProfileChange();
+        await onAutoAnalyzeProfileChange();
     } catch (err) {
         document.getElementById('autoAnalyzeDetecting').style.display = 'none';
         document.getElementById('autoAnalyzeStatus').textContent = 'Detection request failed.';
     }
 }
 
-function onAutoAnalyzeProfileChange() {
+async function onAutoAnalyzeProfileChange() {
     const profile = document.getElementById('autoAnalyzeProfileSelect').value;
-    document.getElementById('autoAnalyzeImageStepsGroup').style.display = 'none';
-    document.getElementById('autoAnalyzeMemoryGroup').style.display = 'none';
-    document.getElementById('autoAnalyzeMobileGroup').style.display = 'none';
-    document.getElementById('autoAnalyzeMobileAndroidGroup').style.display = 'none';
+    ['autoAnalyzeImageStepsGroup', 'autoAnalyzeMemoryGroup', 'autoAnalyzeMobileGroup', 'autoAnalyzeMobileAndroidGroup']
+        .forEach(id => { document.getElementById(id).style.display = 'none'; });
     document.getElementById('autoAnalyzeStartBtn').disabled = !profile;
 
-    if (profile === 'windows' || profile === 'linux') {
-        const list = document.getElementById('autoAnalyzeStepsList');
-        list.innerHTML = '';
-        if (!autoAnalyzeStepsRegistry) {
-            // Registry fetch hasn't resolved (or failed) yet - shouldn't
-            // normally happen since openAutoAnalyzeModal() awaits it
-            // before this can run, but degrade visibly rather than
-            // silently rendering an empty, seemingly-broken checklist.
-            const warn = document.createElement('div');
-            warn.className = 'text-warning small';
-            warn.textContent = 'Could not load the available analysis steps - try reopening this dialog.';
-            list.appendChild(warn);
-            document.getElementById('autoAnalyzeImageStepsGroup').style.display = '';
-            return;
-        }
-        const defaults = profile === 'windows' ? autoAnalyzeStepsRegistry.windows_default_steps : autoAnalyzeStepsRegistry.linux_default_steps;
-        const allSteps = [...defaults, ...autoAnalyzeStepsRegistry.extra_steps];
-        allSteps.forEach(key => {
-            const row = document.createElement('div');
-            row.className = 'form-check';
-            const cb = document.createElement('input');
-            cb.className = 'form-check-input';
-            cb.type = 'checkbox';
-            cb.value = key;
-            cb.id = `autoAnalyzeStep_${key}`;
-            cb.checked = defaults.includes(key);
-            const label = document.createElement('label');
-            label.className = 'form-check-label small';
-            label.htmlFor = cb.id;
-            label.textContent = autoAnalyzeStepsRegistry.step_labels[key] || key;
-            row.appendChild(cb);
-            row.appendChild(label);
-            list.appendChild(row);
-        });
-        document.getElementById('autoAnalyzeImageStepsGroup').style.display = '';
-    } else if (profile === 'memory') {
+    if (profile === 'memory') {
         document.getElementById('autoAnalyzeMemoryGroup').style.display = '';
     } else if (profile === 'mobile_ios') {
         document.getElementById('autoAnalyzeMobileGroup').style.display = '';
-    } else if (profile === 'mobile_android') {
-        // Mobile/Android gets a real curated step checklist (mirroring the
-        // windows/linux branch above) instead of iOS's single-action static
-        // info text - the target could be a real pull folder, a single .ab
-        // backup file, or a single bugreport .zip, each with its own step
-        // menu (autoAnalyzeMobileStepsRegistry.target_kind/default_steps/
-        // extra_steps, resolved server-side in openAutoAnalyzeModal()).
-        const targetInfoEl = document.getElementById('autoAnalyzeMobileAndroidTargetInfo');
-        const list = document.getElementById('autoAnalyzeMobileAndroidStepsList');
-        list.innerHTML = '';
-        if (!autoAnalyzeMobileStepsRegistry) {
-            const warn = document.createElement('div');
-            warn.className = 'text-warning small';
-            warn.textContent = 'Could not load the available analysis steps - try reopening this dialog.';
-            list.appendChild(warn);
-            document.getElementById('autoAnalyzeMobileAndroidGroup').style.display = '';
-            return;
-        }
+    } else if (AUTO_ANALYZE_SYSTEM_NAMES[profile] && !autoAnalyzeTargetIsFolder) {
+        const registry = await fetchAutoAnalyzeStepsRegistry();
+        if (document.getElementById('autoAnalyzeProfileSelect').value !== profile) return;
+        renderAutoAnalyzeSteps('autoAnalyzeStepsList', registry && {
+            step_labels: registry.step_labels, default_steps: registry.default_steps[profile], extra_steps: registry.extra_steps[profile] });
+        document.getElementById('autoAnalyzeImageStepsGroup').style.display = '';
+    } else if (profile) {
+        // A folder, an Android backup or a bug report: which steps fit depends
+        // on the item itself as well as on the chosen profile.
+        let registry = null;
+        try {
+            const res = await fetch(`/api/files/auto_analyze/mobile/steps?path=${encodeURIComponent(autoAnalyzeTargetPath)}&profile=${profile}`);
+            const data = await res.json();
+            if (data.success) registry = data;
+        } catch (err) { /* renderAutoAnalyzeSteps() says so */ }
+        if (document.getElementById('autoAnalyzeProfileSelect').value !== profile) return;
         const kindLabels = {
-            pull_folder: 'a pulled/extracted evidence folder', backup_file: 'a single Android Backup (.ab) file',
-            bugreport_file: 'a single adb bugreport (.zip) file', unknown: 'an unrecognized target',
+            pull_folder: 'a folder of files from an Android device', backup_file: 'a single Android Backup (.ab) file',
+            bugreport_file: 'a single adb bugreport (.zip) file', windows_folder: 'a folder of files from a Windows computer',
+            linux_folder: 'a folder of files from a Linux computer', macos_folder: 'a folder of files from a Mac',
         };
-        if (targetInfoEl) targetInfoEl.textContent = `Target: ${kindLabels[autoAnalyzeMobileStepsRegistry.target_kind] || autoAnalyzeMobileStepsRegistry.target_kind}.`;
-        const defaults = autoAnalyzeMobileStepsRegistry.default_steps || [];
-        const allSteps = [...defaults, ...(autoAnalyzeMobileStepsRegistry.extra_steps || [])];
-        allSteps.forEach(key => {
-            const row = document.createElement('div');
-            row.className = 'form-check';
-            const cb = document.createElement('input');
-            cb.className = 'form-check-input';
-            cb.type = 'checkbox';
-            cb.value = key;
-            cb.id = `autoAnalyzeMobileAndroidStep_${key}`;
-            cb.checked = defaults.includes(key);
-            const label = document.createElement('label');
-            label.className = 'form-check-label small';
-            label.htmlFor = cb.id;
-            label.textContent = autoAnalyzeMobileStepsRegistry.step_labels[key] || key;
-            row.appendChild(cb);
-            row.appendChild(label);
-            list.appendChild(row);
-        });
-        if (!allSteps.length) {
-            const warn = document.createElement('div');
-            warn.className = 'text-warning small';
-            warn.textContent = "Couldn't determine a step menu for this target - it isn't a recognizable pull folder, .ab file, or bugreport .zip.";
-            list.appendChild(warn);
-        }
+        document.getElementById('autoAnalyzeMobileAndroidTargetInfo').textContent = registry
+            ? `Target: ${kindLabels[registry.target_kind] || 'an unrecognized file'}.` : '';
+        renderAutoAnalyzeSteps('autoAnalyzeMobileAndroidStepsList', registry);
+        document.getElementById('autoAnalyzeWhatsappNote').hidden = !registry || !('whatsapp_decrypt_parse' in registry.step_labels)
+            || registry.target_kind !== 'pull_folder';
         document.getElementById('autoAnalyzeMobileAndroidGroup').style.display = '';
     }
+}
+
+function renderAutoAnalyzeSteps(listId, registry) {
+    const list = document.getElementById(listId);
+    list.innerHTML = '';
+    const defaults = (registry && registry.default_steps) || [];
+    const steps = [...defaults, ...((registry && registry.extra_steps) || [])];
+    if (!steps.length) {
+        const warn = document.createElement('div');
+        warn.className = 'text-warning small';
+        warn.textContent = registry
+            ? "There are no steps for this item: it isn't a folder, an .ab file or a bugreport .zip."
+            : 'Could not load the available analysis steps. Try reopening this window.';
+        list.appendChild(warn);
+        document.getElementById('autoAnalyzeStartBtn').disabled = true;
+        return;
+    }
+    steps.forEach(key => {
+        const row = document.createElement('div');
+        row.className = 'form-check';
+        const cb = document.createElement('input');
+        cb.className = 'form-check-input';
+        cb.type = 'checkbox';
+        cb.value = key;
+        cb.id = `${listId}_${key}`;
+        cb.checked = defaults.includes(key);
+        const label = document.createElement('label');
+        label.className = 'form-check-label small';
+        label.htmlFor = cb.id;
+        label.textContent = registry.step_labels[key] || key;
+        row.appendChild(cb);
+        row.appendChild(label);
+        list.appendChild(row);
+    });
 }
 
 async function startAutoAnalyze() {
@@ -21105,7 +21059,7 @@ async function startAutoAnalyze() {
         runSelectedMvtScan('ios');
         return;
     }
-    if (profile === 'mobile_android') {
+    if (profile === 'mobile_android' || autoAnalyzeTargetIsFolder) {
         const steps = Array.from(document.querySelectorAll('#autoAnalyzeMobileAndroidStepsList input[type=checkbox]:checked')).map(el => el.value);
         if (!steps.length) return showToast('Select at least one step to run.', 'warning');
 
@@ -21129,7 +21083,7 @@ async function startAutoAnalyze() {
         return;
     }
 
-    // windows / linux - the one genuinely orchestrated multi-step job
+    // A Windows, Linux or macOS disk image
     const steps = Array.from(document.querySelectorAll('#autoAnalyzeStepsList input[type=checkbox]:checked')).map(el => el.value);
     if (!steps.length) return showToast('Select at least one step to run.', 'warning');
 

@@ -10,6 +10,7 @@ Part of the app.py -> core/ + routes/ split. See the dated CLAUDE.md
 entry for this refactor.
 """
 import os
+import csv
 import re
 import time
 import json
@@ -56,6 +57,7 @@ from core.jumplist_utils import find_jumplist_files, parse_jumplist_file
 from core.thumbcache_utils import find_thumbcache_files, extract_thumbcache_entries, parse_thumbcache_container_header
 from core.stickynotes_utils import find_sticky_notes_files, parse_sticky_notes_directory
 from core.windows_activity_utils import find_windows_activity_files, parse_windows_activity_file
+from core.auto_analyze_steps import FOLDER_STEP_LABELS, FOLDER_STEPS, folder_target_kind
 from core.srum_utils import find_srum_files, parse_srum_file
 from core.powershell_history_utils import find_powershell_history_files, parse_powershell_history_file
 from core.firewall_log_utils import find_firewall_log_files, parse_firewall_log_file
@@ -2386,33 +2388,8 @@ def parse_linux_artifacts():
         "counts": counts, "truncated": bool(gaps), "search_gaps": gaps, "indexed": bool(case_folder),
     })
 
-@file_explorer_bp.route('/api/files/parse_mobile_artifacts', methods=['POST'])
-@requires_auth
-@requires_permission('file_explorer')
-@refuses_closed_case_work('case_folder')
-def parse_mobile_artifacts():
-    """Whole-directory scan for an already-pulled, unencrypted iOS backup
-    (idevicebackup2 --full output) - SMS/iMessage, Contacts, and Call
-    History (core/mobile_artifacts.py) - plus the Android message and contact
-    databases (mmssms.db/contacts2.db, core/android_artifacts.py) that a full
-    file-system extraction from another tool holds. Unlike every other whole-directory
-    scanner above, "just try it, report 0 candidates if nothing matches" -
-    left ungated in the frontend the same way, no directory-content
-    sniffing needed before offering the button; a candidate here is a whole
-    backup folder (one Manifest.db/Info.plist pair), not an individual
-    file, so candidates_found/files_parsed count backup folders found/
-    yielded-any-records respectively, not files."""
-    req = request.get_json() or {}
-    target_dir = safe_path(req.get('path'))
-    if not target_dir or not os.path.isdir(target_dir):
-        return jsonify({"success": False, "error": "Directory not found or outside the permitted evidence directory."}), 400
-
-    case_folder = safe_path(req.get('case_folder')) if req.get('case_folder') else None
-    if case_folder and not case_consolidated_path(case_folder):
-        case_folder = None
-
-    requested_types = req.get('types') or None
-
+def _mobile_artifacts_directory_body(target_dir, case_folder, requested_types=None, source_ip=None, user=None):
+    """The scan of parse_mobile_artifacts(), shared with Auto Analyze."""
     manifest_dirs, truncated = find_mobile_backup_manifest(target_dir)
     counts = {}
     files_parsed = 0
@@ -2452,12 +2429,39 @@ def parse_mobile_artifacts():
         "directory": target_dir, "candidates_found": candidates_found, "android_databases_found": len(android_paths),
         "files_parsed": files_parsed, "counts": counts, "truncated": truncated, "any_encrypted": any_encrypted,
         "unreadable": unreadable,
-    })
-    return jsonify({
+    }, source_ip=source_ip, user=user)
+    return {
         "success": True, "candidates_found": candidates_found, "files_parsed": files_parsed,
         "counts": counts, "truncated": truncated, "indexed": bool(case_folder), "any_encrypted": any_encrypted,
         "unreadable": unreadable,
-    })
+    }
+
+@file_explorer_bp.route('/api/files/parse_mobile_artifacts', methods=['POST'])
+@requires_auth
+@requires_permission('file_explorer')
+@refuses_closed_case_work('case_folder')
+def parse_mobile_artifacts():
+    """Whole-directory scan for an already-pulled, unencrypted iOS backup
+    (idevicebackup2 --full output) - SMS/iMessage, Contacts, and Call
+    History (core/mobile_artifacts.py) - plus the Android message and contact
+    databases (mmssms.db/contacts2.db, core/android_artifacts.py) that a full
+    file-system extraction from another tool holds. Unlike every other whole-directory
+    scanner above, "just try it, report 0 candidates if nothing matches" -
+    left ungated in the frontend the same way, no directory-content
+    sniffing needed before offering the button; a candidate here is a whole
+    backup folder (one Manifest.db/Info.plist pair), not an individual
+    file, so candidates_found/files_parsed count backup folders found/
+    yielded-any-records respectively, not files."""
+    req = request.get_json() or {}
+    target_dir = safe_path(req.get('path'))
+    if not target_dir or not os.path.isdir(target_dir):
+        return jsonify({"success": False, "error": "Directory not found or outside the permitted evidence directory."}), 400
+
+    case_folder = safe_path(req.get('case_folder')) if req.get('case_folder') else None
+    if case_folder and not case_consolidated_path(case_folder):
+        case_folder = None
+
+    return jsonify(_mobile_artifacts_directory_body(target_dir, case_folder, req.get('types') or None))
 
 @file_explorer_bp.route('/api/files/parse_email', methods=['POST'])
 @requires_auth
@@ -3158,6 +3162,31 @@ def quick_triage_scan():
 # as a fallback "if issues occur". Fixed here by accepting a real .ab file as
 # a target (alongside the existing directory-target mode, unchanged) and
 # passing the password through mvt's environment variable when supplied.
+def _mvt_scan_outcome(output_dir):
+    """{"indicators", "alerts", "summary"} of a finished scan, from the files
+    MVT wrote. A scan with no indicators loaded can only find nothing, which
+    must not read as a clean phone."""
+    indicators = alerts = None
+    try:
+        with open(os.path.join(output_dir, 'command.log'), encoding='utf-8', errors='replace') as f:
+            loaded = re.findall(r'Loaded a total of (\d+) unique indicators', f.read())
+        indicators = int(loaded[-1]) if loaded else None
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(output_dir, 'alerts_timeline.csv'), newline='', encoding='utf-8', errors='replace') as f:
+            alerts = max(sum(1 for _row in csv.reader(f)) - 1, 0)
+    except (OSError, csv.Error):
+        pass
+    if indicators == 0:
+        summary = ("No spyware indicators are installed on this station, so this scan could not detect any. "
+                   "Update them in Settings, then scan again.")
+    else:
+        summary = ("MVT scan complete" + (f": {alerts} alert(s)" if alerts is not None else "")
+                   + (f", checked against {indicators:,} indicators" if indicators else "") + ".")
+    return {"indicators": indicators, "alerts": alerts, "summary": summary}
+
+
 def _run_mvt_scan_body(target_path, dest_dir, platform, backup_password=None):
     """The actual mvt-ios/mvt-android subprocess call, extracted verbatim
     out of run_mvt_scan() (Phase 3 of Linux Artifacts + Auto Analyze,
@@ -3201,7 +3230,14 @@ def _run_mvt_scan_body(target_path, dest_dir, platform, backup_password=None):
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env)
         output = ((res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")).strip() or "[no output]"
-        return {"success": True, "platform": platform, "output_dir": output_dir, "output": output}
+        if res.returncode != 0:
+            # Until 2026-12-29 this was reported, and logged in the custody
+            # record, as a completed scan.
+            reason = re.search(r'(?:FATAL|CRITICAL|ERROR)\s+(?:\[[^\]]*\]\s*)?(.+)', output, re.DOTALL)
+            text = ' '.join((reason.group(1) if reason else output).split())[:300]
+            return {"success": False, "status_code": 422, "error": f"MVT did not complete the scan: {text}"}
+        return {"success": True, "platform": platform, "output_dir": output_dir, "output": output,
+                **_mvt_scan_outcome(output_dir)}
     except subprocess.TimeoutExpired:
         return {"success": False, "status_code": 500,
                 "error": "MVT scan timed out (large backup - partial results may still be in output_dir)."}
@@ -3251,7 +3287,8 @@ def run_mvt_scan():
     if not result["success"]:
         status_code = result.pop("status_code", 500)
         return jsonify(result), status_code
-    log_chain_of_custody("mvt_scan", {"path": target_path, "platform": platform, "output_dir": result["output_dir"]})
+    log_chain_of_custody("mvt_scan", {"path": target_path, "platform": platform, "output_dir": result["output_dir"],
+                                      "indicators": result["indicators"], "alerts": result["alerts"]})
     return jsonify(result)
 
 # --- Memory Forensics: Volatility3 analysis of an already-captured Windows
@@ -3661,45 +3698,7 @@ def start_leapp_scan():
 # and returns the RIGHT step menu for whichever of the three the resolved
 # path actually is - detection stays coarse ("this is Android"), this
 # route resolves the fine-grained "what does Android mean here" question.
-AUTO_ANALYZE_MOBILE_STEP_LABELS = {
-    "hash_manifest": "Hash Manifest (Integrity)",
-    "aleapp_scan": "ALEAPP Artifact Scan",
-    "mvt_scan": "MVT Spyware/IOC Scan",
-    "whatsapp_decrypt_parse": "WhatsApp Decrypt & Parse (opt-in, needs a previously-pulled key)",
-    "geolocation_export": "Geolocation Export (EXIF, Photos/Videos)",
-    "android_backup_extract": "Extract All Files (Android Backup)",
-    "android_backup_parse": "Parse SMS/MMS (Android Backup)",
-    "bugreport_parse": "Parse adb bugreport",
-}
-# ALEAPP is genuinely slow (LEAPP_SCAN_TIMEOUT_SECONDS = 3600, confirmed
-# live elsewhere in this file) - a real departure from the Windows/Linux
-# orchestrator's own "nothing slow/unbounded in the defaults" precedent.
-# Included as a default anyway, deliberately: unlike Triage Scan/
-# Geolocation for a disk image (secondary, opt-in-even-there tools), ALEAPP
-# is THE flagship Android artifact parser this whole feature exists to
-# stop requiring a separate manual click for - the entire point of Auto
-# Analyze is doing the rich analysis automatically, and a "curated
-# sequence" that omits the single richest source of Android artifacts by
-# default would defeat its own purpose.
-AUTO_ANALYZE_MOBILE_PULL_FOLDER_DEFAULT_STEPS = ["hash_manifest", "aleapp_scan", "mvt_scan"]
-# whatsapp_decrypt_parse stays opt-in, not because it's slow (it's fast -
-# key files and .crypt* files are both small) but because there's no
-# reliable "was a WhatsApp key already pulled for THIS case" signal at all
-# - pull_whatsapp_key() (above) only ever logs a chain-of-custody entry, it
-# never writes a case-report event the way acquisition tools do, so this
-# step's own best-effort _find_whatsapp_key_file() search (below) could
-# silently miss a real key sitting somewhere this search doesn't look, or
-# - much less likely but not impossible - find an unrelated key file
-# belonging to a different case sharing the same evidence root. Confirmed
-# with the user before building: opt-in, with the best-effort search, not
-# a hard requirement to type the key path manually every time.
-# geolocation_export stays opt-in for the identical unbounded-whole-tree-
-# walk reason Geolocation is opt-in for the Windows/Linux image
-# orchestrator too (see that orchestrator's own comment above).
-AUTO_ANALYZE_MOBILE_PULL_FOLDER_EXTRA_STEPS = ["whatsapp_decrypt_parse", "geolocation_export"]
-AUTO_ANALYZE_MOBILE_BACKUP_FILE_DEFAULT_STEPS = ["android_backup_extract", "android_backup_parse", "mvt_scan"]
-AUTO_ANALYZE_MOBILE_BUGREPORT_FILE_DEFAULT_STEPS = ["bugreport_parse"]
-AUTO_ANALYZE_MOBILE_ALL_VALID_STEPS = set(AUTO_ANALYZE_MOBILE_STEP_LABELS.keys())
+AUTO_ANALYZE_MOBILE_ALL_VALID_STEPS = set(FOLDER_STEP_LABELS)
 
 _WHATSAPP_CRYPT_RE = re.compile(r'\.(crypt12|crypt14|crypt15)$', re.IGNORECASE)
 
@@ -3724,7 +3723,7 @@ def _find_whatsapp_key_file(root_dir):
     matching pull_whatsapp_key()'s own real naming convention
     (routes/mobile.py: f"{serial}_{timestamp}_whatsapp_key"; older pulls
     are plain f"{serial}_whatsapp_key" - both end the same way). See the module comment
-    above AUTO_ANALYZE_MOBILE_PULL_FOLDER_EXTRA_STEPS for why this is a
+    of FOLDER_STEPS (core/auto_analyze_steps.py) for why this is a
     disclosed best-effort heuristic, not a guaranteed-correct lookup - no
     case-event or other reliable signal exists for "was a key pulled for
     this case" since pull_whatsapp_key() only logs a chain-of-custody
@@ -3796,9 +3795,14 @@ def _auto_analyze_mobile_step_mvt_scan(path, dest_dir, source_ip=None, user=None
     # all - this step is the first place MVT output becomes visible in
     # Reporting's per-exhibit "Recently analyzed" summary.
     identity = {"source_type": "real_fs", "path": path, "name": os.path.basename(path.rstrip(os.sep))}
-    summary = f"MVT scan complete - output at {result['output_dir']}"
+    summary = f"{result['summary']} Output at {result['output_dir']}"
+    if result["indicators"] == 0:
+        summary = f"FAILED - {summary}"
     _record_analysis_result(dest_dir, identity, "MVT (Mobile Verification Toolkit)", summary, result["output"], run_by=user)
-    log_chain_of_custody("mvt_scan", {"path": path, "platform": "android", "output_dir": result["output_dir"]}, source_ip=source_ip, user=user)
+    log_chain_of_custody("mvt_scan", {"path": path, "platform": "android", "output_dir": result["output_dir"],
+                                      "indicators": result["indicators"], "alerts": result["alerts"]}, source_ip=source_ip, user=user)
+    if result["indicators"] == 0:
+        return {"success": False, "error": result["summary"]}
     return {"success": True, "detail": summary}
 
 def _auto_analyze_mobile_step_whatsapp_decrypt_parse(path, dest_dir, source_ip=None, user=None):
@@ -3905,7 +3909,80 @@ def _auto_analyze_mobile_step_bugreport_parse(path, dest_dir, source_ip=None, us
         "summary": result["summary"]}, source_ip=source_ip, user=user)
     return {"success": True, "detail": f"{result['summary']}, {result['artifact_record_count']} record(s) indexed."}
 
+def _auto_analyze_folder_step(find_files, parse_file, coc_action, with_key=False):
+    """A step that runs one artifact parser over a folder: the work of its own
+    right-click action, logged under the same name. find_files returns
+    (paths, truncated); with_key means (artifact key, path) pairs and a list
+    of search gaps, as the Linux parser gives them."""
+    def step(path, dest_dir, source_ip=None, user=None):
+        if not os.path.isdir(path):
+            return {"success": True, "status": "not_applicable", "detail": "Not a folder."}
+        candidates, incomplete = find_files(path)
+        gaps = incomplete if with_key else []
+        counts, files_parsed = {}, 0
+        for candidate in candidates:
+            source = candidate[1] if with_key else candidate
+            records = parse_file(*candidate) if with_key else parse_file(candidate)
+            if not records:
+                continue
+            files_parsed += 1
+            for r in records:
+                counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
+            _record_parsed_artifacts(dest_dir, {"source_type": "real_fs", "path": source}, records)
+        log_chain_of_custody(coc_action, {
+            "directory": path, "candidates_found": len(candidates), "files_parsed": files_parsed,
+            "counts": counts, "truncated": bool(incomplete), **({"search_gaps": gaps} if with_key else {}),
+        }, source_ip=source_ip, user=user)
+        return {"success": True, "candidates_found": len(candidates), "files_parsed": files_parsed,
+                "counts": counts, "truncated": bool(incomplete), "search_gaps": gaps}
+    return step
+
+
+def _auto_analyze_mobile_step_browser_artifacts(path, dest_dir, source_ip=None, user=None):
+    url_list_sets = load_url_list_sets([r['id'] for r in get_url_lists()])
+    return _auto_analyze_folder_step(
+        find_browser_artifact_files,
+        lambda p: parse_browser_profile_file(p, os.path.basename(p), url_list_sets=url_list_sets),
+        "browser_artifacts_parsed")(path, dest_dir, source_ip=source_ip, user=user)
+
+
+def _auto_analyze_mobile_step_android_artifacts(path, dest_dir, source_ip=None, user=None):
+    if not os.path.isdir(path):
+        return {"success": True, "status": "not_applicable", "detail": "Not a folder."}
+    result = _mobile_artifacts_directory_body(path, dest_dir, source_ip=source_ip, user=user)
+    gaps = [f"{u['backup']}: {u['artifact_type']} could not be read ({u['reason']})." for u in result["unreadable"]]
+    if result["any_encrypted"]:
+        gaps.append("An encrypted iPhone backup was found and not read.")
+    return {**result, "search_gaps": gaps}
+
+
 _AUTO_ANALYZE_MOBILE_STEP_FUNCTIONS = {
+    "registry": _auto_analyze_folder_step(
+        find_registry_hive_files, lambda p: parse_registry_hive_file(p, os.path.basename(p)), "registry_hives_parsed"),
+    "evtx": _auto_analyze_folder_step(find_evtx_files, parse_evtx_file, "evtx_files_parsed"),
+    "prefetch": _auto_analyze_folder_step(find_prefetch_files, parse_prefetch_file, "prefetch_files_parsed"),
+    "recyclebin": _auto_analyze_folder_step(find_recyclebin_files, parse_recyclebin_file, "recyclebin_files_parsed"),
+    "browser_artifacts": _auto_analyze_mobile_step_browser_artifacts,
+    "jumplists": _auto_analyze_folder_step(find_jumplist_files, parse_jumplist_file, "jumplists_parsed"),
+    "scheduled_tasks": _auto_analyze_folder_step(
+        find_scheduled_task_files, parse_scheduled_task_file, "scheduled_tasks_parsed"),
+    "srum": _auto_analyze_folder_step(find_srum_files, parse_srum_file, "srum_files_parsed"),
+    "webcache": _auto_analyze_folder_step(find_webcache_files, parse_webcache_file, "webcache_parsed"),
+    "winsearch": _auto_analyze_folder_step(find_winsearch_files, parse_winsearch_file, "winsearch_parsed"),
+    "windows_activity": _auto_analyze_folder_step(
+        find_windows_activity_files, parse_windows_activity_file, "windows_activity_files_parsed"),
+    "powershell_history": _auto_analyze_folder_step(
+        find_powershell_history_files, parse_powershell_history_file, "powershell_history_parsed"),
+    "firewall_log": _auto_analyze_folder_step(find_firewall_log_files, parse_firewall_log_file, "firewall_log_parsed"),
+    "bits": _auto_analyze_folder_step(find_bits_files, parse_bits_file, "bits_parsed"),
+    "rdp_bitmap_cache": _auto_analyze_folder_step(
+        find_rdp_bitmap_cache_files, parse_rdp_bitmap_cache_file, "rdp_bitmap_cache_parsed"),
+    "macos_artifacts": _auto_analyze_folder_step(
+        find_launchd_plist_files, parse_macos_artifact_file, "macos_launchd_parsed"),
+    "linux_artifacts": _auto_analyze_folder_step(
+        lambda p: find_linux_artifact_files(p, LINUX_ARTIFACT_DEFAULT_TYPES), parse_linux_artifact,
+        "linux_artifacts_parsed", with_key=True),
+    "android_artifacts": _auto_analyze_mobile_step_android_artifacts,
     "hash_manifest": _auto_analyze_mobile_step_hash_manifest,
     "aleapp_scan": _auto_analyze_mobile_step_aleapp_scan,
     "mvt_scan": _auto_analyze_mobile_step_mvt_scan,
@@ -3954,10 +4031,10 @@ def execution_worker_auto_analyze_mobile(path, dest_dir, steps, source_ip=None, 
         update_job(format="auto_analyze_mobile", status="Starting Auto Analyze...", progress_percent=0.0,
                     transferred_bytes=0, total_bytes=total)
         append_log(f"[*] Auto Analyze starting against {path} - {total} step(s): "
-                   + ", ".join(AUTO_ANALYZE_MOBILE_STEP_LABELS.get(s, s) for s in steps))
+                   + ", ".join(FOLDER_STEP_LABELS.get(s, s) for s in steps))
 
         for i, step_key in enumerate(steps):
-            label = AUTO_ANALYZE_MOBILE_STEP_LABELS.get(step_key, step_key)
+            label = FOLDER_STEP_LABELS.get(step_key, step_key)
             if snapshot_job()["status"] == "Stopped":
                 step_results.append({"step": step_key, "status": "skipped", "reason": "stopped by user"})
                 continue
@@ -3970,8 +4047,14 @@ def execution_worker_auto_analyze_mobile(path, dest_dir, steps, source_ip=None, 
                     step_results.append({"step": step_key, "status": "not_applicable", "detail": result.get("detail")})
                     append_log(f"[*] Step {i + 1}/{total} not applicable: {result.get('detail')}")
                 elif result.get("success"):
-                    step_results.append({"step": step_key, "status": "ok", "detail": result})
-                    append_log(f"[+] Step {i + 1}/{total} complete.")
+                    gaps = result.get("search_gaps") or []
+                    incomplete = bool(gaps or result.get("truncated"))
+                    step_results.append({"step": step_key, "status": "ok", "incomplete": incomplete, "detail": result})
+                    found = f" {sum(result['counts'].values()):,} record(s)." if result.get("counts") else ""
+                    append_log(f"[+] Step {i + 1}/{total} complete.{found}"
+                               + (" NOT everything was searched." if incomplete else ""))
+                    for gap in gaps:
+                        append_log(f"[!]   {gap}")
                 else:
                     step_results.append({"step": step_key, "status": "error", "detail": result.get("error")})
                     append_log(f"[-] Step {i + 1}/{total} reported an error: {result.get('error')}")
@@ -4014,36 +4097,17 @@ def execution_worker_auto_analyze_mobile(path, dest_dir, steps, source_ip=None, 
 @requires_auth
 @requires_permission('file_explorer')
 def auto_analyze_mobile_steps():
-    """The Mobile/Android equivalent of /api/image/auto_analyze/steps -
-    single source of truth for the modal's checklist, avoiding the exact
-    class of drift bug that route's own docstring documents finding twice.
-    Unlike that route, this one also resolves target_kind from the real
-    path (see this section's own top-of-file comment for why detection
-    itself was deliberately left untouched) - the frontend needs this to
-    know which of the 3 default-step-lists to show."""
+    """The Auto Analyze step list for a folder, an Android backup or a bug
+    report (core/auto_analyze_steps.py). `profile` is the examiner's choice;
+    without it the folder's own content decides."""
     path = safe_path(request.args.get('path'))
     if not path or not (os.path.isdir(path) or os.path.isfile(path)):
         return jsonify({"success": False, "error": "Path not found or outside the permitted evidence directory."}), 400
 
-    if os.path.isdir(path):
-        target_kind = "pull_folder"
-        default_steps = AUTO_ANALYZE_MOBILE_PULL_FOLDER_DEFAULT_STEPS
-        extra_steps = AUTO_ANALYZE_MOBILE_PULL_FOLDER_EXTRA_STEPS
-    elif path.lower().endswith('.ab'):
-        target_kind = "backup_file"
-        default_steps = AUTO_ANALYZE_MOBILE_BACKUP_FILE_DEFAULT_STEPS
-        extra_steps = []
-    elif path.lower().endswith('.zip'):
-        target_kind = "bugreport_file"
-        default_steps = AUTO_ANALYZE_MOBILE_BUGREPORT_FILE_DEFAULT_STEPS
-        extra_steps = []
-    else:
-        target_kind = "unknown"
-        default_steps = []
-        extra_steps = []
-
+    target_kind = folder_target_kind(path, request.args.get('profile'))
+    default_steps, extra_steps = FOLDER_STEPS[target_kind]
     return jsonify({
-        "success": True, "target_kind": target_kind, "step_labels": AUTO_ANALYZE_MOBILE_STEP_LABELS,
+        "success": True, "target_kind": target_kind, "step_labels": FOLDER_STEP_LABELS,
         "default_steps": default_steps, "extra_steps": extra_steps,
     })
 

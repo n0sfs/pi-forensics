@@ -3434,16 +3434,8 @@ def correlate_contacts(case_folder):
 # not count, matching this app's own established "disclose gaps honestly"
 # posture rather than crediting a step that never actually completed.
 #
-# Deliberately returns raw step-key lists only, never labels or the full
-# step catalog - core/case_index_db.py has no import of routes/
-# image_browser.py's AUTO_ANALYZE_STEP_LABELS/routes/file_explorer.py's
-# AUTO_ANALYZE_MOBILE_STEP_LABELS (this app's own hard "no routes/*.py
-# module imports another" rule, with one narrow documented exception
-# elsewhere - this isn't it). The frontend already fetches both of those
-# registries itself (fetchAutoAnalyzeStepsRegistry() / the mobile steps
-# route) for the Auto Analyze modal's own checklist and reuses that same
-# cached data here to label/diff against - no duplicate Python-side copy
-# of either dict to let drift out of sync a third time.
+# Returns raw step keys only. routes/case_index.py adds each item's step names
+# and which of them suit it (core/auto_analyze_steps.py).
 # Bridges the two "has this been run" vocabularies (2026-09-14).
 #
 # This app grew two independent records of analysis work, which were never
@@ -3490,9 +3482,13 @@ ANALYSIS_RESULT_TOOL_TO_STEP = {
 # change slips through unnoticed.
 #
 # Only actions with a genuine Auto Analyze step equivalent are mapped. Several
-# have none (thumbcache, sticky notes, USN journal, LNK, macOS launchd, email,
-# Windows activity) and are deliberately absent rather than force-fitted, for
-# the same reason the tool-label map above excludes Strings and OCR.
+# have none (thumbcache, sticky notes, USN journal, LNK, email) and are
+# deliberately absent rather than force-fitted, for the same reason the
+# tool-label map above excludes Strings and OCR.
+#
+# The same work inside a disk image is logged as "<action>_image" and is looked
+# up by the name without it (_coverage_action()). Until 2026-12-29 it was not,
+# so nothing parsed by hand from an image was ever credited.
 COC_ACTION_TO_STEP = {
     "browser_artifacts_parsed": "browser_artifacts",
     "registry_hives_parsed": "registry",
@@ -3512,6 +3508,17 @@ COC_ACTION_TO_STEP = {
     "mobile_artifacts_parsed": "android_artifacts",
     "android_backup_parsed": "android_backup_parse",
     "bugreport_parsed": "bugreport_parse",
+    "mvt_scan": "mvt_scan",
+    "android_artifacts_parsed": "android_artifacts",
+    "android_backup_extracted": "android_backup_extract",
+    "macos_launchd_parsed": "macos_artifacts",
+    "windows_activity_files_parsed": "windows_activity",
+    "hash_manifest_export": "hash_manifest",
+    "hashdeep_manifest": "hash_manifest",
+    "yara_sweep": "yara_sweep",
+    "keyword_scan_auto_analyze": "keyword_scan",
+    "recover_deleted_files": "recover_deleted",
+    "geolocation_kml_export": "geolocation_export",
 }
 
 # Analysis that was genuinely run but has no Auto Analyze step equivalent
@@ -3531,11 +3538,18 @@ COC_ACTION_OTHER_ANALYSIS_LABELS = {
     "sticky_notes_parsed": "Sticky Notes",
     "usnjrnl_file_parsed": "USN Journal",
     "lnk_file_parsed": "LNK Shortcuts",
-    "macos_launchd_parsed": "macOS LaunchAgents/Daemons & Download History",
     "email_files_parsed": "Email Files",
-    "windows_activity_files_parsed": "Windows Activity (ActivitiesCache)",
     "whatsapp_databases_parsed": "WhatsApp Databases",
+    "crypto_wallets_scanned": "Crypto Wallet Files",
+    "mft_file_analyzed": "$MFT",
+    "image_triage_scan_complete": "Triage Scan (Whole Image)",
+    "clamav_scan": "ClamAV",
+    "vss_shadow_copies_listed": "Volume Shadow Copies",
 }
+
+
+def _coverage_action(action):
+    return (action or '').removesuffix('_image')
 
 # Whichever of these a given action happens to use for the thing it analyzed -
 # confirmed by reading all 27 call sites, which use "directory" for the
@@ -3628,7 +3642,7 @@ def compute_case_analysis_coverage(case_folder, case_data=None):
                         entry = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    action = entry.get('action')
+                    action = _coverage_action(entry.get('action'))
                     if action in ('auto_analyze_complete', 'auto_analyze_mobile_complete'):
                         coc_entries.append(entry)
                     elif action in COC_ACTION_TO_STEP or action in COC_ACTION_OTHER_ANALYSIS_LABELS:
@@ -3701,12 +3715,14 @@ def compute_case_analysis_coverage(case_folder, case_data=None):
         # ever log on success, so reaching one here means the step really ran.
         other_analysis = set()
         for entry in individual_coc_entries:
-            action = entry.get('action')
+            action = _coverage_action(entry.get('action'))
             step = COC_ACTION_TO_STEP.get(action)
             other_label = COC_ACTION_OTHER_ANALYSIS_LABELS.get(action)
             if not step and not other_label:
                 continue
             details = entry.get('details') or {}
+            if details.get('indicators') == 0:
+                continue  # an MVT scan with nothing to check against
             logged = next((details.get(k) for k in COC_ACTION_PATH_KEYS if details.get(k)), None)
             if not _path_is_within(logged, target_path):
                 continue

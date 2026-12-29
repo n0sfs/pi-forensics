@@ -72,6 +72,11 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   line.
 
 ### Added
+- **Auto Analyze works on folders, not only disk images.** A laptop's Logical Acquisition, an imported
+  collection or a full Android file-system extraction is recognised by the folders inside it and gets
+  the matching steps in one job. Macs are recognised too, as an image or a folder.
+- **Windows images get five more steps by default:** SRUM, WebCache, Windows Search, Notifications &
+  Timeline, and PowerShell history.
 - **More from evidence you already parse.** Browser scans add every visit (not just the last), search
   terms, typed form text and sites with a saved login (never the password). Event Logs add Microsoft
   Defender, Remote Desktop sessions, scheduled task and account changes, PowerShell scripts, use of
@@ -243,6 +248,14 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 **Re-run Parse Registry Hives, Event Logs, SRUM, Windows Search, IE/Edge WebCache and Browser
 Artifacts on every open Windows case.** See the next entries.
 
+- **Linux and Raspberry Pi disks are no longer taken for dual boot.** Their small FAT boot partition
+  counted as Windows, so Auto Analyze suggested the Windows steps, and "Automatically run Auto Analyze"
+  after an acquisition was skipped.
+- **Analysis Coverage counts work done inside a disk image,** and lists only the steps that suit each
+  item. Parsing done by hand on an image was never credited, and a laptop was shown phone tools.
+- **A failed MVT scan is reported as failed.** It was logged as complete. A scan on a station with no
+  spyware indicators installed now says that it could not detect anything, and does not count as done.
+- **Auto Analyze checks browser history against your URL lists,** as the single scan already did.
 - **SRUM records have their times, and Windows Search and IE/Edge WebCache find records at all.** On
   real files, SRUM gave no record a time and the other two scans came back empty.
 - **A cleared audit log is found.** Event 1102 was looked for under the wrong name and never matched.

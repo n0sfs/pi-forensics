@@ -29,6 +29,7 @@ from flask import Blueprint, request, jsonify
 from core.auth import requires_auth, requires_permission
 from core.paths import safe_path, case_consolidated_path, log_chain_of_custody
 from core.jobs import _read_case_file
+from core.evidence_profile import classify_evidence_folder
 from core.tsk_utils import classify_image_profile
 
 auto_analyze_bp = Blueprint('auto_analyze', __name__)
@@ -120,18 +121,26 @@ def auto_analyze_detect():
     mobile_hint = _mobile_profile_from_case_event(path, case_folder)
     if mobile_hint:
         log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": mobile_hint, "signal": "case_event"})
-        return jsonify({"success": True, "profile": mobile_hint, "signal": "case_event", "filesystems": []})
+        return jsonify({"success": True, "profile": mobile_hint, "signal": "case_event",
+                        "target": "folder" if os.path.isdir(path) else "file", "filesystems": []})
 
     if os.path.isdir(path):
         if _looks_like_ios_backup_dir(path):
             log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": "mobile_ios", "signal": "structural"})
-            return jsonify({"success": True, "profile": "mobile_ios", "signal": "structural", "filesystems": []})
-        # A directory that's neither a known case event's mobile output
-        # nor iOS-backup-shaped (most commonly an ad-hoc Android `pull`
-        # folder, which - per this app's own established documentation -
-        # has no reliable structural signal at all) - never guessed.
+            return jsonify({"success": True, "profile": "mobile_ios", "signal": "structural", "target": "folder", "filesystems": []})
+        # A laptop's Logical Acquisition, an imported collection or a full
+        # file-system extraction says what it is by the folders it holds.
+        found = classify_evidence_folder(path)
+        if found:
+            # There are no steps for an iPhone's own file system, only for a
+            # backup, so that one is named and left to the examiner.
+            profile = {'android': 'mobile_android', 'ios': 'ios_filesystem'}.get(found, found)
+            log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": profile, "signal": "folder_structure"})
+            return jsonify({"success": True, "profile": profile, "signal": "folder_structure", "target": "folder",
+                            "filesystems": []})
+        # Anything else (an ad-hoc `pull` folder, loose files) is never guessed.
         log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": "unknown_mobile", "signal": "none"})
-        return jsonify({"success": True, "profile": "unknown_mobile", "signal": "none", "filesystems": []})
+        return jsonify({"success": True, "profile": "unknown_mobile", "signal": "none", "target": "folder", "filesystems": []})
 
     ext = os.path.splitext(path)[1].lower()
     if ext in MEMORY_IMAGE_EXTENSIONS:
@@ -151,7 +160,7 @@ def auto_analyze_detect():
             # memory dump instead of a disk image. Never silently assumed
             # either way.
             log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": "ambiguous", "signal": "extension_raw"})
-            return jsonify({"success": True, "profile": "ambiguous", "candidates": ["memory", "windows", "linux"],
+            return jsonify({"success": True, "profile": "ambiguous", "candidates": ["memory", "windows", "linux", "macos"],
                              "signal": "extension_raw", "filesystems": []})
         log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": result["profile"], "signal": "filesystem"})
         return jsonify({"success": True, "profile": result["profile"], "signal": "filesystem",

@@ -51,7 +51,7 @@ def test_completed_windows_profile_chains_into_auto_analyze_and_never_releases_t
     m_worker.assert_called_once()
     m_classify.assert_called_once_with("/mnt/case/ITEM-01.dd")
     m_analyze.assert_called_once_with(
-        "/mnt/case/ITEM-01.dd", "/mnt/case", acquisition.AUTO_ANALYZE_WINDOWS_DEFAULT_STEPS,
+        "/mnt/case/ITEM-01.dd", "/mnt/case", acquisition.IMAGE_DEFAULT_STEPS["windows"],
         source_ip="1.2.3.4", user="examiner1",
     )
     # execution_worker_auto_analyze_image() is the last stage - its own
@@ -82,7 +82,7 @@ def test_completed_linux_profile_uses_the_linux_default_steps():
         )
 
     m_analyze.assert_called_once_with(
-        "/mnt/case/ITEM-01.dd", "/mnt/case", acquisition.AUTO_ANALYZE_LINUX_DEFAULT_STEPS,
+        "/mnt/case/ITEM-01.dd", "/mnt/case", acquisition.IMAGE_DEFAULT_STEPS["linux"],
         source_ip=None, user=None,
     )
     m_end.assert_not_called()

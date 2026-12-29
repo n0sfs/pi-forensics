@@ -90,3 +90,13 @@ def test_classify_skips_a_partition_that_fails_to_open_without_raising(monkeypat
     result = tsk.classify_image_profile("fake.dd")
     assert result["profile"] == "windows"
     assert len(result["filesystems"]) == 1  # the corrupt one is skipped, not fatal
+
+
+@pytest.mark.parametrize("types, profile", [
+    (("FAT32", "EXT4"), "linux"), (("FAT32", "APFS"), "macos"), (("FAT32", "NTFS"), "windows"), (("FAT32",), "windows"),
+    (("HFS",), "macos"), (("FAT32", "NTFS", "EXT4"), "mixed"), (("APFS", "NTFS"), "mixed"),
+])
+def test_a_fat_boot_partition_does_not_make_a_dual_boot(monkeypatch, types, profile):
+    monkeypatch.setattr(tsk, "_tsk_resolve_filesystems", lambda p: [{"offset": i} for i in range(len(types))])
+    monkeypatch.setattr(tsk, "_tsk_open_fs", lambda p, o: _FakeFs(getattr(pytsk3, "TSK_FS_TYPE_" + types[o])))
+    assert tsk.classify_image_profile("fake.dd")["profile"] == profile
