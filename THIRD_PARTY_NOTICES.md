@@ -81,6 +81,8 @@ this list should too (see the pointer comments near the top of each file).
 | pcsc-tools | GPL-2.0-or-later | a separate package from pcscd/libpcsclite-dev above |
 | exfatprogs | GPL-2.0-or-later | |
 | tesseract-ocr | Apache-2.0 | |
+| fonts-dejavu-core | Bitstream Vera license, public domain changes | Subsets embedded in exported PDF reports |
+| fonts-droid-fallback | Apache-2.0 | Subsets embedded in exported PDF reports |
 | ffmpeg | GPL-2.0-or-later, as built by Debian (`--enable-gpl`, no `--enable-nonfree`) | upstream's own default build (no `--enable-gpl`) is LGPL-2.1-or-later |
 
 ## Python packages (installed via `pip install -r requirements.txt`)

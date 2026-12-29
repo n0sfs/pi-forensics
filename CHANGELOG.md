@@ -248,6 +248,13 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 **Re-run Parse Registry Hives, Event Logs, SRUM, Windows Search, IE/Edge WebCache and Browser
 Artifacts on every open Windows case.** See the next entries.
 
+- **PDF reports print Chinese, Japanese and Korean text,** and Arabic and Hebrew in reading order with
+  joined letters. They came out as [U+XXXX] codes or back to front. Existing stations need
+  `sudo apt install fonts-dejavu-core fonts-droid-fallback` once, or a re-run of the installer.
+- **The audit trail in reports and on screen is readable.** It names the user behind each action and gives
+  each Auto Analyze step its own line, where it printed pages of program data.
+- **The report timeline prints full paths and plain event names,** puts one file's Modified, Changed and
+  Created times on one line when they match, and names the record types that did not fit.
 - **Old messages no longer vanish from the Evidence Timeline and Pattern of Life.** The timeline kept
   only the newest 6,000 events, so thousands of routine system events could push out every message and
   call, and Pattern of Life then said that none were parsed. The limit is now 20,000 and is shared out by

@@ -80,6 +80,7 @@ from core.jobs import (mark_job_slot_claimed, _read_case_file, _write_case_file,
                        snapshot_job, CaseFileUnreadable, case_write_lock, serialize_case_writes,
                        is_case_record_path)
 from core.case_file import refuses_read_only_case
+from core.pdf_text import visual_order
 from core.redaction import Redactor, RedactionError, REDACTION_MARK
 from core.case_index_db import (
     _tags_for_paths, _analysis_results_for_paths, _auto_tag_case_artifact,
@@ -1739,8 +1740,16 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
         # Nothing asked for file times, so skip the slow filesystem walk.
         macb = {"events": [], "notes": [], "truncated": False, "by_walk_order": False, "by_recency": False}
     macb_rows = []
+    same_moment = {}
     for row in macb["events"]:
         if not _in_range(row["timestamp"]):
+            continue
+        # One file's Modified, Changed and Created times are often the same
+        # second. One row saying so reads better than three, and leaves room.
+        moment = (int(row["timestamp"]), row["path"], row["evidence_id"], row["filesystem"], row.get("deleted", False))
+        if moment in same_moment:
+            earlier = same_moment[moment]
+            earlier["activity"] = ''.join(k for k in 'MACB' if k in earlier["activity"] + row["activity"])
             continue
         macb_rows.append({
             "timestamp": row["timestamp"], "source": "macb",
@@ -1757,6 +1766,7 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
             "counterparts": [],  # a filesystem MACB event is never a communication
             "content_preview": None,  # a filesystem MACB event has no message text
         })
+        same_moment[moment] = macb_rows[-1]
 
     # Resolves a parsed_artifacts row's own image_path column back to the
     # evidence_id of whichever acquisition produced it, mirroring
@@ -2110,6 +2120,44 @@ def _draw_pdf_header(c, header, title="Case Information"):
     y -= 15
     return y
 
+def _audit_value(value):
+    """One audit detail as a person would write it, not as Python prints it."""
+    if value is None or value == [] or value == {}:
+        return 'none'
+    if isinstance(value, bool):
+        return 'yes' if value else 'no'
+    if isinstance(value, dict):
+        return '; '.join(f"{PARSED_ARTIFACT_TYPE_LABELS.get(k, k)} {_audit_value(v)}" for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return ', '.join(_audit_value(v) for v in value)
+    if isinstance(value, int):
+        return f"{value:,}"
+    return str(value)
+
+
+def _audit_detail_lines(entry):
+    """The text under one audit entry: who did it and the plain details, then
+    a line for each Auto Analyze step."""
+    details = dict(entry.get('details') or {})
+    results = details.pop('results', None)
+    steps = results if isinstance(results, list) and all(isinstance(r, dict) and r.get('step') for r in results) else None
+    if results is not None and steps is None:
+        details['results'] = results
+    plain = [f"{k}={v if isinstance(v, (str, int)) and not isinstance(v, bool) else _audit_value(v)}"
+             for k, v in details.items()]
+    who = [f"user={entry['user']}"] if entry.get('user') else []
+    lines = [', '.join(who + plain)] if who or plain else []
+    for r in steps or []:
+        status = str(r.get('status') or 'unknown') + (' (incomplete)' if r.get('incomplete') else '')
+        detail = r.get('detail')
+        if isinstance(detail, dict):
+            # What it found or why not. Zero and empty entries say nothing.
+            detail = ', '.join(f"{k}={_audit_value(v)}" for k, v in detail.items()
+                               if k != 'success' and v not in (None, False, 0, '', [], {}))
+        lines.append(f"  {r['step']}: {status}" + (f" - {detail}" if detail else ''))
+    return lines
+
+
 def _draw_pdf_audit_trail(c, y, entries, title="Case Activity Log (Audit Trail)"):
     if y < 150:
         c.showPage()
@@ -2133,12 +2181,10 @@ def _draw_pdf_audit_trail(c, y, entries, title="Case Activity Log (Audit Trail)"
     for entry in entries:
         y = _draw_pdf_wrapped_text(c, y, f"{entry.get('timestamp', '')}  {entry.get('action', '')}",
                                    x=50, size=8, leading=11)
-        details = entry.get('details') or {}
-        if details:
-            c.setFillColorRGB(0.4, 0.4, 0.4)
-            y = _draw_pdf_wrapped_text(c, y, ', '.join(f'{k}={v}' for k, v in details.items()),
-                                       x=60, size=8, leading=11)
-            c.setFillColorRGB(0, 0, 0)
+        c.setFillColorRGB(0.4, 0.4, 0.4)
+        for line in _audit_detail_lines(entry):
+            y = _draw_pdf_wrapped_text(c, y, line.strip(), x=70 if line.startswith(' ') else 60, size=8, leading=11)
+        c.setFillColorRGB(0, 0, 0)
     return y
 
 def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results"):
@@ -4029,22 +4075,21 @@ def _embed_file_into_pdf(c, y, file_path, caption=None, exhibit_number=None, cat
 PDF_RIGHT_MARGIN = 550
 
 
-def _pdf_text_width(text, font, size):
+def _pdf_text_width(text, font, size, mixed=False):
     """Width `text` will really take on the page, including the switch to the
     Unicode font and the [U+XXXX] markers the canvas applies when drawing."""
     from reportlab.pdfbase.pdfmetrics import stringWidth
-    text, font = _pdf_drawable_text(text, font)
-    return stringWidth(text, font, size)
+    return sum(stringWidth(run, run_font, size) for run, run_font in _pdf_text_runs(text, font, mixed))
 
 
-def _pdf_break_long(token, max_width, font, size):
+def _pdf_break_long(token, max_width, font, size, mixed=False):
     """Splits one unbroken run (a path, a hash, a URL) into pieces that fit."""
     pieces, start = [], 0
     while start < len(token):
         lo, hi = 1, len(token) - start
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if _pdf_text_width(token[start:start + mid], font, size) <= max_width:
+            if _pdf_text_width(token[start:start + mid], font, size, mixed) <= max_width:
                 lo = mid
             else:
                 hi = mid - 1
@@ -4059,8 +4104,11 @@ def _pdf_wrap(text, max_width, font, size):
     prose stopped at about 70% of the page, while a long path or a run of
     capitals still ran off the right-hand edge of the paper."""
     lines, current, width = [], '', 0.0
+    # One foreign name switches its whole line to the wider Unicode font, so
+    # every word of such a paragraph is measured in it.
+    mixed = not _pdf_fits_builtin_font(text)
     for token in re.findall(r'\s+|\S+', text.expandtabs()):
-        token_width = _pdf_text_width(token, font, size)
+        token_width = _pdf_text_width(token, font, size, mixed)
         if width + token_width <= max_width:
             current += token
             width += token_width
@@ -4071,9 +4119,9 @@ def _pdf_wrap(text, max_width, font, size):
             continue
         if current.strip():
             lines.append(current.rstrip())
-        *full, current = _pdf_break_long(token, max_width, font, size)
+        *full, current = _pdf_break_long(token, max_width, font, size, mixed)
         lines.extend(full)
-        width = _pdf_text_width(current, font, size)
+        width = _pdf_text_width(current, font, size, mixed)
     if current.strip():
         lines.append(current.rstrip())
     return lines
@@ -4144,7 +4192,7 @@ def _format_smart_status(healthy):
     records None for "not reported", say that instead of guessing either way:
     an unknown is a gap in the record, not a pass and not a failure."""
     if healthy is None:
-        return "Not reported (device did not return SMART data)"
+        return "Not reported by the device"
     return "PASSED" if healthy else "FAILING"
 
 def _pdf_cell(value, width):
@@ -4343,7 +4391,7 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
     # Cells are fitted to their column by measured width (2026-11-21): the old
     # per-column character counts let a hash run straight into "NOT
     # RE-VERIFIED" and a serial into the capacity. Full hashes print below.
-    xpos = [50, 112, 172, 262, 337, 385, 478]
+    xpos = [50, 112, 172, 262, 333, 374, 467]
     col_right = xpos[1:] + [550]
     c.setFont("Helvetica-Bold", 8)
     for label, x in zip(headers, xpos):
@@ -4694,7 +4742,34 @@ def _draw_pdf_timeline_table(c, y, case_notes, title="Incident Timeline"):
     y -= 12
     return y
 
-def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", case_folder=None, include_previews=False):
+MACB_LABELS = {'M': 'Modified', 'A': 'Accessed', 'C': 'Changed', 'B': 'Created'}
+
+
+def _timeline_event_label(entry):
+    """"Modified, Changed" for file times, the record type's name otherwise."""
+    activity = str(entry.get('activity') or '')
+    if entry.get('source', 'macb') == 'macb':
+        return ', '.join(MACB_LABELS.get(letter, letter) for letter in activity)
+    return PARSED_ARTIFACT_TYPE_LABELS.get(activity, activity)
+
+
+def _timeline_limit_sentences(reasons):
+    """What a truncated timeline leaves out, for the reader of the report."""
+    out = []
+    if reasons.get('by_walk_order'):
+        out.append("File times stopped at a limit while folders were still being read, so whole folders may be "
+                   "missing from any part of the period shown.")
+    if reasons.get('by_recency'):
+        out.append("There are more file times than fit here. The most recent were kept.")
+    capped = reasons.get('capped_types') or []
+    if capped:
+        out.append("Only the newest records of these types fit here: " + ', '.join(
+            f"{PARSED_ARTIFACT_TYPE_LABELS.get(c['activity'], c['activity'])} ({c['shown']:,} of {c['total']:,})"
+            for c in capped) + ". Every other type is complete.")
+    return out or ["Not every event fits within the report's size limit."]
+
+
+def _draw_pdf_timeline_block(c, y, events, title="Evidence Timeline", case_folder=None, include_previews=False):
     """Renders the case's evidence timeline - see _build_enriched_case_
     timeline() for how these rows are gathered (MACB + parsed_artifacts,
     dedup/status-gating/per-image budget, entity-linked counterparts,
@@ -4732,7 +4807,7 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
     y -= 18
 
     if case_folder:
-        timeline_events, truncated, notes, contacts_summary, _ = _build_enriched_case_timeline(
+        timeline_events, truncated, notes, contacts_summary, reasons = _build_enriched_case_timeline(
             case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES)
     else:
         macb = _collect_case_timeline(events)
@@ -4743,6 +4818,7 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
         truncated = macb["truncated"]
         notes = macb["notes"]
         contacts_summary = []
+        reasons = macb
 
     # A row's own "counterparts" is a list of correlate_contacts() keys, not
     # display names - resolved to this case's first known display name per
@@ -4755,8 +4831,9 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
         for c in contacts_summary if c.get("key")
     }
 
-    headers = ["Timestamp", "Act.", "Evidence ID", "Detail"]
-    xpos = [50, 155, 195, 270]
+    headers = ["Time", "Evidence", "Event", "Detail"]
+    xpos = [50, 130, 195, 330]
+    widths = [78, 62, 131, PDF_RIGHT_MARGIN - 330]
 
     def _draw_header_row(y):
         c.setFont("Helvetica-Bold", 8)
@@ -4784,22 +4861,27 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
             # Helvetica font has no guaranteed glyph coverage for it - the
             # HTML counterpart below uses the real Unicode glyph instead,
             # since a browser's own font stack handles that fine.
-            activity_label = str(entry.get('activity', ''))
+            activity_label = _timeline_event_label(entry)
             if entry.get('suspicious'):
                 activity_label = '[!] ' + activity_label
             detail_text = str(entry.get('detail', ''))
             counterpart_names = [contact_name_by_key.get(k, k) for k in entry.get('counterparts', [])]
             if counterpart_names:
                 detail_text = f"{detail_text} - [{', '.join(counterpart_names)}]"
-            row = [
-                format_epoch(entry.get('timestamp')) or 'N/A',
-                _pdf_cell(activity_label, 20),
-                _pdf_cell(entry.get('evidence_id') or 'N/A', 14),
-                _pdf_cell(detail_text, 58),
-            ]
-            for val, x in zip(row, xpos):
-                c.drawString(x, y, val)
-            y -= 11
+            row = [format_epoch(entry.get('timestamp')) or 'N/A', entry.get('evidence_id') or 'N/A', activity_label]
+            if _pdf_text_width(activity_label, "Helvetica", 7.5) > widths[2]:
+                row[2] = activity_label.split(' (')[0]  # the bracketed hint goes first
+            for val, x, width in zip(row, xpos, widths):
+                c.drawString(x, y, _pdf_fit(val, width, "Helvetica", 7.5))
+            # Redacted before wrapping, like _draw_pdf_wrapped_text().
+            redactor = _ACTIVE_REDACTOR.get()
+            detail_text = ' '.join((redactor(detail_text) if redactor is not None else detail_text).split())
+            lines = _pdf_wrap(detail_text, widths[3], "Helvetica", 7.5) or ['']
+            if len(lines) > 3:
+                lines = lines[:2] + [_pdf_fit(' '.join(lines[2:]), widths[3], "Helvetica", 7.5)]
+            for i, line in enumerate(lines):
+                c.drawString(xpos[3], y - 9 * i, line)
+            y -= 11 + 9 * (len(lines) - 1)
             if include_previews and entry.get('content_preview'):
                 if y < 60:
                     c.showPage()
@@ -4812,11 +4894,10 @@ def _draw_pdf_timeline_block(c, y, events, title="Filesystem Timeline (MACB)", c
                 c.setFont("Helvetica", 7.5)
         y -= 6
         if truncated:
-            c.setFont("Helvetica-Oblique", 7)
             c.setFillColorRGB(0.4, 0.4, 0.4)
-            c.drawString(50, y, "Timeline truncated - not every timestamped event fit within the report's size limits.")
+            for sentence in ["This timeline is incomplete."] + _timeline_limit_sentences(reasons):
+                y = _draw_pdf_wrapped_text(c, y, sentence, font="Helvetica-Oblique", size=7.5, leading=10)
             c.setFillColorRGB(0, 0, 0)
-            y -= 12
 
     if notes:
         if y < 100:
@@ -5546,8 +5627,9 @@ def _draw_pdf_contents_page(c, resolved_sections, event_count, has_exhibits=True
 # emoji - in a case note, file name or contact came out as a black box or a
 # blank. Text that cp1252 can carry is still drawn in the built-in font
 # (unchanged output for every existing report); anything else switches to the
-# DejaVu equivalent for that one string, and a character DejaVu lacks too is
-# written as [U+XXXX] - visibly marked, never silently dropped.
+# DejaVu equivalent for that one string. Chinese, Japanese and Korean, which
+# DejaVu lacks, come from Droid Sans Fallback (2026-12-29), and a character
+# neither has is written as [U+XXXX] - visibly marked, never silently dropped.
 PDF_UNICODE_FONT_DIR = '/usr/share/fonts/truetype/dejavu'
 _PDF_UNICODE_FONT_FILES = {
     'Helvetica': 'DejaVuSans.ttf', 'Helvetica-Bold': 'DejaVuSans-Bold.ttf',
@@ -5555,6 +5637,9 @@ _PDF_UNICODE_FONT_FILES = {
     'Courier': 'DejaVuSansMono.ttf', 'Courier-Bold': 'DejaVuSansMono-Bold.ttf',
     'Courier-Oblique': 'DejaVuSansMono-Oblique.ttf', 'Courier-BoldOblique': 'DejaVuSansMono-BoldOblique.ttf',
 }
+# Both files come from one package; the first has no Korean syllables.
+PDF_CJK_FONT_PATHS = {'CJK': '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+                      'Hangul': '/usr/share/fonts-droid-fallback/truetype/DroidSansFallback.ttf'}
 _pdf_unicode_fonts = None  # builtin name -> registered TTF name, filled on first use
 
 
@@ -5572,21 +5657,45 @@ def _pdf_unicode_font_for(builtin_name):
                 registered[builtin] = ttf_name
             except Exception:
                 continue  # not installed - those strings fall back to [U+XXXX] markers
+        for name, path in PDF_CJK_FONT_PATHS.items():
+            try:
+                font = TTFont(f'PIF-{name}', path)
+                # Both files carry the same internal name, and reportlab would
+                # hand back the first one's glyphs for the second.
+                font.face.name = f'DroidSansFallback{name}'.encode()
+                pdfmetrics.registerFont(font)
+                registered[name] = f'PIF-{name}'
+            except Exception:
+                continue  # not installed - the same markers
         _pdf_unicode_fonts = registered
     return _pdf_unicode_fonts.get(builtin_name) or _pdf_unicode_fonts.get('Helvetica')
 
 
-def _pdf_drawable_text(text, builtin):
-    """(text, font) as they will be drawn: unchanged when the built-in font
-    covers it, else in the Unicode font, else with [U+XXXX] markers."""
-    if _pdf_fits_builtin_font(text):
-        return text, builtin
-    alt = _pdf_unicode_font_for(builtin)
-    if alt:
-        from reportlab.pdfbase import pdfmetrics
-        covered = pdfmetrics.getFont(alt).face.charToGlyph
-        return ''.join(ch if ord(ch) in covered or ch.isspace() else f"[U+{ord(ch):04X}]" for ch in text), alt
-    return ''.join(ch if _pdf_fits_builtin_font(ch) else f"[U+{ord(ch):04X}]" for ch in text), builtin
+def _pdf_text_runs(text, builtin, mixed=False):
+    """[(text, font)] as they will be drawn, left to right: one unchanged run
+    when the built-in font covers it, else the Unicode font, with the Chinese,
+    Japanese and Korean font for what that lacks, else [U+XXXX] markers. mixed: the text is
+    part of a line that needs those fonts, so it is not drawn in the built-in."""
+    if not mixed and _pdf_fits_builtin_font(text):
+        return [(text, builtin)]
+    text = visual_order(text)
+    from reportlab.pdfbase import pdfmetrics
+    fonts = [name for name in (_pdf_unicode_font_for(builtin), *(
+        _pdf_unicode_fonts.get(key) for key in PDF_CJK_FONT_PATHS)) if name]
+    covered = {name: pdfmetrics.getFont(name).face.charToGlyph for name in fonts}
+    base = fonts[0] if fonts else builtin
+    runs = []
+    for ch in text:
+        font = base if fonts and ch.isspace() else next((name for name in fonts if ord(ch) in covered[name]), None)
+        if font is None:
+            font = base
+            if fonts or not _pdf_fits_builtin_font(ch):
+                ch = f"[U+{ord(ch):04X}]"
+        if runs and runs[-1][1] == font:
+            runs[-1][0].append(ch)
+        else:
+            runs.append(([ch], font))
+    return [(''.join(chars), font) for chars, font in runs]
 
 
 def _pdf_fits_builtin_font(text):
@@ -5659,12 +5768,20 @@ def _numbered_canvas_class(header=None):
             # and a cut is marked rather than silent.
             if method is canvas.Canvas.drawString and x < PDF_RIGHT_MARGIN:
                 text = _pdf_fit(text, PDF_RIGHT_MARGIN + 12 - x, builtin, size)
-            text, font = _pdf_drawable_text(text, builtin)
-            if font == builtin:
-                return method(self, x, y, text, *args, **kwargs)
-            self.setFont(font, size)
+            runs = _pdf_text_runs(text, builtin)
+            if len(runs) == 1 and runs[0][1] == builtin:
+                return method(self, x, y, runs[0][0], *args, **kwargs)
+            from reportlab.pdfbase.pdfmetrics import stringWidth
+            widths = [stringWidth(run, font, size) for run, font in runs]
+            if method is canvas.Canvas.drawRightString:
+                x -= sum(widths)
+            elif method is canvas.Canvas.drawCentredString:
+                x -= sum(widths) / 2
             try:
-                return method(self, x, y, text, *args, **kwargs)
+                for (run, font), run_width in zip(runs, widths):
+                    self.setFont(font, size)
+                    canvas.Canvas.drawString(self, x, y, run, *args, **kwargs)
+                    x += run_width
             finally:
                 self.setFont(builtin, size)
 
@@ -5845,9 +5962,11 @@ def _key_findings_rows(events, hash_status_by_event, findings, exhibit_count):
         rows.append(("Keyword & indicator hits", hit_text, False))
         arts = findings.get('parsed_artifacts') or []
         art_total = sum(a.get('count') or 0 for a in arts)
-        art_text = f"{art_total} record(s)"
+        art_text = f"{art_total:,} record(s)"
         if arts:
-            art_text += " - " + ", ".join(f"{a.get('artifact_type')}: {a.get('count')}" for a in arts[:6])
+            art_text += ". Most numerous: " + ", ".join(
+                f"{PARSED_ARTIFACT_TYPE_LABELS.get(a.get('artifact_type'), a.get('artifact_type'))} - {a.get('count') or 0:,}"
+                for a in arts[:6])
             if len(arts) > 6:
                 art_text += f", and {len(arts) - 6} more types"
         rows.append(("Parsed artifacts", art_text, False))
@@ -6003,7 +6122,7 @@ REPORT_SECTION_BLOCKS = [
      "in_legacy_default": True, "requires_events": False, "force_page_break": True, "remappable": False},
     {"key": "audit_trail", "default_title": "Case Activity Log (Audit Trail)",
      "in_legacy_default": True, "requires_events": False, "force_page_break": False, "remappable": False},
-    {"key": "timeline", "default_title": "Filesystem Timeline (MACB)",
+    {"key": "timeline", "default_title": "Evidence Timeline",
      "in_legacy_default": False, "requires_events": True, "force_page_break": True, "remappable": False},
     {"key": "custody_log", "default_title": "Physical Evidence Custody Log",
      "in_legacy_default": True, "requires_events": False, "force_page_break": False, "remappable": False},
@@ -6697,7 +6816,7 @@ def _html_timeline_table(case_notes, title="Incident Timeline", anchor_id=None):
     parts.append('</table>')
     return ''.join(parts)
 
-def _html_timeline_block(events, title="Filesystem Timeline (MACB)", anchor_id=None, case_folder=None, include_previews=False):
+def _html_timeline_block(events, title="Evidence Timeline", anchor_id=None, case_folder=None, include_previews=False):
     """HTML counterpart to _draw_pdf_timeline_block - see that function's
     own docstring (and _build_enriched_case_timeline()) for the 2026-09-08
     enrichment rationale and the include_previews sensitivity note. Every
@@ -6710,7 +6829,7 @@ def _html_timeline_block(events, title="Filesystem Timeline (MACB)", anchor_id=N
     id_attr = f' id="{esc(anchor_id)}"' if anchor_id else ''
 
     if case_folder:
-        timeline_events, truncated, notes, contacts_summary, _ = _build_enriched_case_timeline(
+        timeline_events, truncated, notes, contacts_summary, reasons = _build_enriched_case_timeline(
             case_folder, events, max_total=REPORT_TIMELINE_MAX_ENTRIES)
     else:
         macb = _collect_case_timeline(events)
@@ -6721,6 +6840,7 @@ def _html_timeline_block(events, title="Filesystem Timeline (MACB)", anchor_id=N
         truncated = macb["truncated"]
         notes = macb["notes"]
         contacts_summary = []
+        reasons = macb
 
     contact_name_by_key = {
         c["key"]: (c["display_names"][0] if c.get("display_names") else c["key"])
@@ -6733,7 +6853,7 @@ def _html_timeline_block(events, title="Filesystem Timeline (MACB)", anchor_id=N
     else:
         parts.append('<table><tr><th>Timestamp</th><th>Activity</th><th>Evidence ID</th><th>Detail</th></tr>')
         for entry in timeline_events:
-            activity_label = str(entry.get("activity", ""))
+            activity_label = _timeline_event_label(entry)
             if entry.get("suspicious"):
                 # A real Unicode warning-triangle glyph is fine here, unlike
                 # the PDF path's own plain-ASCII "[!]" fallback - a browser's
@@ -6743,9 +6863,9 @@ def _html_timeline_block(events, title="Filesystem Timeline (MACB)", anchor_id=N
             counterpart_names = [contact_name_by_key.get(k, k) for k in entry.get("counterparts", [])]
             counterpart_html = f' <span class="muted">[{esc(", ".join(counterpart_names))}]</span>' if counterpart_names else ''
             parts.append(
-                f'<tr><td>{esc(format_epoch(entry.get("timestamp")) or "N/A")}</td>'
-                f'<td>{esc(activity_label)}</td>'
-                f'<td>{esc(str(entry.get("evidence_id") or "N/A"))}</td>'
+                f'<tr><td class="when">{esc(format_epoch(entry.get("timestamp")) or "N/A")}</td>'
+                f'<td class="when">{esc(activity_label)}</td>'
+                f'<td class="id">{esc(str(entry.get("evidence_id") or "N/A"))}</td>'
                 f'<td class="mono">{esc(str(entry.get("detail", "")))}{counterpart_html}</td></tr>'
             )
             if include_previews and entry.get("content_preview"):
@@ -6754,7 +6874,7 @@ def _html_timeline_block(events, title="Filesystem Timeline (MACB)", anchor_id=N
                 )
         parts.append('</table>')
         if truncated:
-            parts.append('<p class="muted">Timeline truncated - not every timestamped event fit within the report\'s size limits.</p>')
+            parts.append(f'<p class="muted">This timeline is incomplete. {esc(" ".join(_timeline_limit_sentences(reasons)))}</p>')
 
     if notes:
         parts.append('<p class="muted"><strong>Notes:</strong></p><ul>')
@@ -7077,11 +7197,11 @@ def _html_evidence_inventory_table(events, title="Evidence Inventory", anchor_id
                     if acq_failed else
                     f'<div class="muted">Acquisition: {esc(acq_status)}</div>')
         parts.append(
-            f'<tr><td>{esc(str(meta.get("evidence_id", "N/A")))}{acq_html}</td>'
-            f'<td>{esc(str(drive.get("device_path") or _inventory_source_label(event)))}</td>'
+            f'<tr><td class="id">{esc(str(meta.get("evidence_id", "N/A")))}{acq_html}</td>'
+            f'<td class="short">{esc(str(drive.get("device_path") or _inventory_source_label(event)))}</td>'
             f'<td>{esc(str(drive.get("vendor_model", "N/A")))}</td>'
-            f'<td>{esc(str(drive.get("serial_number", "N/A")))}</td>'
-            f'<td>{esc(_format_capacity(drive.get("capacity_gb", "N/A")))}</td>'
+            f'<td class="short">{esc(str(drive.get("serial_number", "N/A")))}</td>'
+            f'<td class="short">{esc(_format_capacity(drive.get("capacity_gb", "N/A")))}</td>'
             f'<td class="mono">{esc(str(hash_display))}</td>'
             f'<td><span class="{esc(status_meta["html_class"])}">{esc(status_meta["html_label"])}</span>{when_html}</td></tr>'
         )
@@ -7150,8 +7270,11 @@ def _html_audit_trail_block(audit_entries, anchor_id=None, title="Case Activity 
     if audit_entries:
         parts.append('<table><tr><th>Timestamp</th><th>Action</th><th>Details</th></tr>')
         for entry in audit_entries:
-            details_str = ', '.join(f'{k}={v}' for k, v in (entry.get('details') or {}).items())
-            parts.append(f'<tr><td>{esc(str(entry.get("timestamp", "")))}</td><td>{esc(str(entry.get("action", "")))}</td><td>{esc(details_str)}</td></tr>')
+            details_html = ''.join(
+                f'<div class="{"step" if line.startswith(" ") else ""}">{esc(line.strip())}</div>'
+                for line in _audit_detail_lines(entry))
+            action = esc(str(entry.get("action", ""))).replace('_', '_<wbr>')
+            parts.append(f'<tr><td class="when">{esc(str(entry.get("timestamp", "")))}</td><td class="id">{action}</td><td>{details_html}</td></tr>')
         parts.append('</table>')
     else:
         parts.append('<p class="muted">No activity log entries found for this case.</p>')
@@ -7289,9 +7412,12 @@ def _html_report_style_block():
         # A hash, path or unbroken name wraps in its cell instead of pushing the
         # page wider than the screen or the paper (2026-12-29).
         'td{overflow-wrap:anywhere;}'
+        # Room for an ordinary ID, serial or date, so it is not split mid-word.
+        'td.short{min-width:5.5em;}td.id{min-width:7.5em;}td.when{min-width:9.5em;}'
         '@media screen and (max-width:640px){table{display:block;overflow-x:auto;}}'
         '.job{margin-top:1.2em;padding:.8em;border:1px solid #ccc;border-radius:6px;}'
         '.muted{color:#666;font-size:.85em;}'
+        '.step{margin-left:1em;}'
         '.mono{font-family:"Courier New",monospace;}'
         '.hash-ok{color:#0a7d2c;font-weight:bold;}'
         '.hash-mismatch{color:#b00020;font-weight:bold;}'

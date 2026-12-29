@@ -15179,7 +15179,7 @@ function showPatternOfLifeActivityBarPopup(bucketLabel, rows) {
     shown.forEach((e) => {
         const row = document.createElement('div');
         row.className = 'border-top border-secondary pt-1 mt-1';
-        const activityLabel = e.source === 'macb' ? (MACB_ACTIVITY_LABEL[e.activity] || e.activity)
+        const activityLabel = e.source === 'macb' ? _macbLabel(e.activity)
                                                     : (FILE_VIEWS_WEB_ARTIFACT_LABELS[e.activity] || e.activity);
         const line1 = document.createElement('div');
         line1.className = 'text-subtle';
@@ -17578,7 +17578,7 @@ async function renderCaseDashboard() {
             const parsedArtifactTotal = Object.values(data.parsed_artifact_counts || {}).reduce((a, b) => a + b, 0);
             const analysisTotal = (data.analysis_results_count || 0) + (data.total_files || 0)
                 + ((data.keyword_hits || {}).unique_values ?? (data.keyword_hits || {}).total ?? 0) + parsedArtifactTotal;
-            if (analysisCountEl) analysisCountEl.textContent = data.has_analysis_activity ? String(analysisTotal) : '0';
+            if (analysisCountEl) analysisCountEl.textContent = data.has_analysis_activity ? analysisTotal.toLocaleString() : '0';
             if (analysisDetailEl) analysisDetailEl.textContent = data.has_analysis_activity
                 ? 'Tools have been run against this case' : 'No analysis tools run yet';
 
@@ -17848,6 +17848,10 @@ const CASE_TIMELINE_CATEGORY_BADGE = {
 // "A"/"C"/"B" codes unchanged, this is presentation-only. Parsed-artifact
 // rows reuse FILE_VIEWS_WEB_ARTIFACT_LABELS (defined above) rather than a
 // second copy of the same type->label mapping.
+// "MC" is one file whose Modified and Changed times fall in the same second.
+function _macbLabel(activity) {
+    return [...(activity || '')].map((letter) => MACB_ACTIVITY_LABEL[letter] || letter).join(', ');
+}
 const MACB_ACTIVITY_LABEL = { M: 'Modified', A: 'Accessed', C: 'Changed', B: 'Created (Born)' };
 let caseTimelineEvidenceFilter = '__all__'; // '__all__' | a real evidence_id string
 let caseTimelineYearFilter = '__all__';     // '__all__' | a year as a string, e.g. "2026"
@@ -18423,7 +18427,7 @@ let caseTimelineGranularity = null;         // the chart's current bucket size
 const caseTimelineHaystack = new WeakMap(); // event -> lower-cased searchable text, built lazily
 
 function _caseTimelineActivityLabel(e) {
-    return e.source === 'macb' ? (MACB_ACTIVITY_LABEL[e.activity] || e.activity)
+    return e.source === 'macb' ? _macbLabel(e.activity)
                                : (FILE_VIEWS_WEB_ARTIFACT_LABELS[e.activity] || e.activity);
 }
 
@@ -18811,7 +18815,7 @@ function exportCaseTimelineCsv() {
     const header = ['Timestamp (UTC)', 'Timestamp (Local)', 'Source', 'Category', 'Activity', 'Detail', 'Contact(s)', 'Content Preview', 'Evidence ID', 'Deleted', 'Suspicious', 'Device Time'];
     const lines = [header];
     caseTimelineFilteredRows.forEach((e) => {
-        const activityLabel = e.source === 'macb' ? (MACB_ACTIVITY_LABEL[e.activity] || e.activity)
+        const activityLabel = e.source === 'macb' ? _macbLabel(e.activity)
                                                     : (FILE_VIEWS_WEB_ARTIFACT_LABELS[e.activity] || e.activity);
         const contactLabel = (e.counterparts && e.counterparts.length)
             ? e.counterparts.map((k) => caseTimelineContactLabel[k] || k).join(' / ') : '';
@@ -19372,16 +19376,33 @@ async function saveCaseNoteEdit(noteId, newText) {
 // unreadable on screen. The stored entry was always correct, and the HTML
 // export printed a raw Python dict literal - readable but unformatted - so
 // only this view actually LOST the information.
+// One line of plain details, then one per Auto Analyze step: the same shape as
+// routes/reporting.py's _audit_detail_lines(), so screen and report agree.
 function formatCustodyDetails(details) {
+    const empty = (v) => v === null || v === undefined || v === false || v === 0 || v === ''
+        || (typeof v === 'object' && Object.keys(v).length === 0);
     const render = (v) => {
-        if (v === null || v === undefined) return '';
-        if (Array.isArray(v)) return v.map(render).join('; ');
+        if (v === null || v === undefined) return 'none';
+        if (typeof v === 'boolean') return v ? 'yes' : 'no';
+        if (Array.isArray(v)) return v.map(render).join(', ') || 'none';
         if (typeof v === 'object') {
-            return Object.entries(v).map(([k2, v2]) => `${k2}: ${render(v2)}`).join(', ');
+            return Object.entries(v).map(([k2, v2]) => `${FILE_VIEWS_WEB_ARTIFACT_LABELS[k2] || k2} ${render(v2)}`).join('; ') || 'none';
         }
         return String(v);
     };
-    return Object.entries(details || {}).map(([k, v]) => `${k}=${render(v)}`).join(', ');
+    const rest = { ...(details || {}) };
+    const steps = Array.isArray(rest.results) && rest.results.every((r) => r && r.step) ? rest.results : [];
+    if (steps.length) delete rest.results;
+    const lines = [Object.entries(rest).map(([k, v]) => `${k}=${render(v)}`).join(', ')];
+    steps.forEach((r) => {
+        let detail = r.detail;
+        if (detail && typeof detail === 'object') {
+            detail = Object.entries(detail).filter(([k, v]) => k !== 'success' && !empty(v))
+                .map(([k, v]) => `${k}=${render(v)}`).join(', ');
+        }
+        lines.push(`    ${r.step}: ${r.status || 'unknown'}${r.incomplete ? ' (incomplete)' : ''}${detail ? ` - ${detail}` : ''}`);
+    });
+    return lines.filter(Boolean).join('\n');
 }
 
 function renderCocEntries(container, entries) {
@@ -19417,6 +19438,7 @@ function renderCocEntries(container, entries) {
             const line2 = document.createElement('div');
             line2.className = 'text-light text-break';
             line2.style.fontSize = '0.85em';
+            line2.style.whiteSpace = 'pre-wrap';
             line2.textContent = detailsStr; // untrusted (contains file paths etc.) - text node only
             row.appendChild(line2);
         }

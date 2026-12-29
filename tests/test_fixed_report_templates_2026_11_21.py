@@ -159,7 +159,7 @@ def test_key_findings_rows_flag_incomplete_and_count_hits():
     assert rows["Evidence items"] == ("2 item(s) acquired, 1 incomplete", True)
     assert rows["Flagged by examiner"][0] == "3 item(s)"
     assert rows["Keyword & indicator hits"][0] == "5 distinct match(es) - Email: 4, Card: 1"
-    assert rows["Parsed artifacts"][0] == "10 record(s) - sms: 10"
+    assert rows["Parsed artifacts"][0] == "10 record(s). Most numerous: sms - 10"
     assert rows["Exhibits"][0] == "2 attached"
 
 

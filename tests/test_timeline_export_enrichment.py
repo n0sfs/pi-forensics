@@ -129,7 +129,7 @@ def test_html_export_uses_the_enriched_timeline_not_raw_macb(client, evidence_ro
     ])
     html_out = _export_preview(client, case_file)
     assert "quarterly_report.docx" in html_out
-    assert "registry_recent_docs" in html_out
+    assert "Registry: Recent Documents" in html_out  # its name, not the internal type
 
 
 def test_suspicious_row_gets_the_warning_marker_in_html_export(client, evidence_root):
@@ -139,7 +139,7 @@ def test_suspicious_row_gets_the_warning_marker_in_html_export(client, evidence_
          "value": "Audit log cleared", "timestamp": 1786784400.0, "extra": {}},
     ])
     html_out = _export_preview(client, case_file)
-    assert "⚠ evtx_audit_log_cleared" in html_out
+    assert "⚠ Event Log: Audit Log Cleared" in html_out
 
 
 def test_content_preview_absent_by_default_present_when_enabled(client, evidence_root):

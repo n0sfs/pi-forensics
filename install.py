@@ -272,6 +272,9 @@ apt_packages = [
                       # language data (tesseract-ocr-eng) ships bundled with this package on
                       # Debian - additional language packs are a disclosed, deliberate
                       # out-of-scope for v1, not silently missing.
+    "fonts-dejavu-core",  # Greek, Cyrillic, Arabic and Hebrew text in PDF reports.
+    "fonts-droid-fallback",  # Chinese, Japanese and Korean text in PDF reports. A character
+                             # neither font has is printed as its [U+XXXX] code.
     "ffmpeg",  # video keyframe/thumbnail contact-sheet extraction - a File Explorer analysis
                # action. Already present as a transitive dependency on the deployed station
                # (via the Raspberry Pi OS desktop image), but declared explicitly here rather
