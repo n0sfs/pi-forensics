@@ -40,7 +40,7 @@ from core.case_index_db import (scan_chunk_matches,
     _auto_tag_case_artifact, _record_parsed_artifacts,
 )
 from core.geo_utils import (
-    GEO_IMAGE_EXTENSIONS, _geo_points_from_exiftool_entries, _geo_points_from_leapp_records, _build_geo_kml,
+    GEO_IMAGE_EXTENSIONS, EXIF_GEO_TAGS, _geo_points_from_exiftool_entries, _geo_points_from_leapp_records, _build_geo_kml,
     exiftool_unreadable, exiftool_unreadable_warning,
 )
 from core.browser_artifacts import find_browser_artifact_files, parse_browser_profile_file, _open_sqlite_readonly
@@ -49,6 +49,7 @@ from core.leapp_tsv_utils import parse_leapp_tsv_exports, LEAPP_TSV_ALL_ARTIFACT
 from core.takeout_utils import prepare_takeout_root, import_takeout_archive
 from core.apple_export_utils import import_apple_export
 from core.crypto_artifacts import find_crypto_wallet_files, parse_crypto_wallet_file
+from core.android_artifacts import find_android_artifact_files, parse_android_artifact_file
 from core.mobile_artifacts import find_mobile_backup_manifest, parse_mobile_backup_manifest
 from core.prefetch_utils import find_prefetch_files, parse_prefetch_file
 from core.jumplist_utils import find_jumplist_files, parse_jumplist_file
@@ -843,6 +844,10 @@ def _hashdeep_directory_body(target_dir, dest_dir, algo='sha256'):
     route below, or an Auto Analyze step) does its own log_chain_of_
     custody()/response shaping."""
     manifest_path = os.path.join(dest_dir, f"{os.path.basename(target_dir.rstrip(os.sep))}_hashdeep_{algo}_manifest.txt")
+    # Checked before the manifest is opened: opening it empties an earlier run's
+    # manifest, and left a zero-byte one when the program was missing.
+    if not shutil.which('hashdeep'):
+        return {"success": False, "error": "hashdeep is not installed on this station (package hashdeep)."}
     try:
         # Written straight to the manifest file - it can be hundreds of MB for
         # a big folder, and capture_output held all of it in memory (2026-10-02).
@@ -860,7 +865,7 @@ def _hashdeep_directory_body(target_dir, dest_dir, algo='sha256'):
     except subprocess.TimeoutExpired:
         return {"success": False, "error": "hashdeep timed out (large directory - consider a subdirectory instead)."}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": friendly_error(e)}
 
 @file_explorer_bp.route('/api/files/hashdeep', methods=['POST'])
 @requires_auth
@@ -905,7 +910,7 @@ def _geolocation_kml_directory_body(target_dir, dest_dir):
         cmd += ['-ext', ext]
     # -Error: see exiftool_unreadable() - an unreadable photo is otherwise
     # indistinguishable from one with no GPS.
-    cmd += ['-GPSLatitude', '-GPSLongitude', '-GPSAltitude', '-DateTimeOriginal', '-FileName', '-Directory', '-Error', target_dir]
+    cmd += [*EXIF_GEO_TAGS, '-FileName', '-Directory', '-Error', target_dir]
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -1202,7 +1207,7 @@ def execution_worker_import_apple_export(export_root, case_folder, dest_dir, sou
             cmd = ['exiftool', '-j', '-n', '-r']
             for ext in GEO_IMAGE_EXTENSIONS:
                 cmd += ['-ext', ext]
-            cmd += ['-GPSLatitude', '-GPSLongitude', '-GPSAltitude', '-DateTimeOriginal', '-FileName', '-Directory', '-Error',
+            cmd += [*EXIF_GEO_TAGS, '-FileName', '-Directory', '-Error',
                     result["photos_dir"]]
             # A failed or timed-out exiftool run used to become an empty list
             # and "No GPS-tagged photos found" (2026-10-02) - it is reported as
@@ -2388,7 +2393,9 @@ def parse_linux_artifacts():
 def parse_mobile_artifacts():
     """Whole-directory scan for an already-pulled, unencrypted iOS backup
     (idevicebackup2 --full output) - SMS/iMessage, Contacts, and Call
-    History (core/mobile_artifacts.py). Unlike every other whole-directory
+    History (core/mobile_artifacts.py) - plus the Android message and contact
+    databases (mmssms.db/contacts2.db, core/android_artifacts.py) that a full
+    file-system extraction from another tool holds. Unlike every other whole-directory
     scanner above, "just try it, report 0 candidates if nothing matches" -
     left ungated in the frontend the same way, no directory-content
     sniffing needed before offering the button; a candidate here is a whole
@@ -2428,13 +2435,26 @@ def parse_mobile_artifacts():
         if case_folder:
             _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": manifest_dir}, records)
 
+    android_paths, android_truncated = ([], False) if requested_types else find_android_artifact_files(target_dir)
+    truncated = truncated or android_truncated
+    for path in android_paths:
+        records = parse_android_artifact_file(path, os.path.basename(path))
+        if not records:
+            continue
+        files_parsed += 1
+        for r in records:
+            counts[r["artifact_type"]] = counts.get(r["artifact_type"], 0) + 1
+        if case_folder:
+            _record_parsed_artifacts(case_folder, {"source_type": "real_fs", "path": path}, records)
+    candidates_found = len(manifest_dirs) + len(android_paths)
+
     log_chain_of_custody("mobile_artifacts_parsed", {
-        "directory": target_dir, "candidates_found": len(manifest_dirs),
+        "directory": target_dir, "candidates_found": candidates_found, "android_databases_found": len(android_paths),
         "files_parsed": files_parsed, "counts": counts, "truncated": truncated, "any_encrypted": any_encrypted,
         "unreadable": unreadable,
     })
     return jsonify({
-        "success": True, "candidates_found": len(manifest_dirs), "files_parsed": files_parsed,
+        "success": True, "candidates_found": candidates_found, "files_parsed": files_parsed,
         "counts": counts, "truncated": truncated, "indexed": bool(case_folder), "any_encrypted": any_encrypted,
         "unreadable": unreadable,
     })
@@ -3095,7 +3115,10 @@ def quick_triage_scan():
             except Exception as e:
                 print(f"Warning: quick_triage_scan could not write to case index: {e}")
 
-    lines = [f"Scanned {bytes_read / (1024*1024):.1f} MiB of {total_size / (1024*1024):.1f} MiB total."]
+    # Bytes for a small file: "0.0 MiB of 0.0 MiB" reads as if nothing was scanned.
+    def _size(n):
+        return f"{n / (1024*1024):.1f} MiB" if total_size >= 1024 * 1024 else f"{n:,} bytes"
+    lines = [f"Scanned {_size(bytes_read)} of {_size(total_size)} total."]
     if scan_truncated_to_prefix:
         lines.append("(First-32MB quick preview only - use the full Triage Scan tool in File Recovery for an exhaustive scan of the whole file.)")
     lines.append("")

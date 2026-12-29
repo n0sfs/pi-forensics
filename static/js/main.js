@@ -2970,10 +2970,10 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     mobile_sms_message: 'Mobile: SMS/iMessage',
     mobile_contact: 'Mobile: Contacts',
     mobile_call_log: 'Mobile: Call History',
-    android_sms_message: 'Android: SMS (Rooted Physical Image Only)',
-    android_contact: 'Android: Contacts (Rooted Physical Image Only)',
-    android_call_log: 'Android: Call Log (Rooted Physical Image Only)',
-    android_mms_message: 'Android: MMS (Rooted Physical Image Only)',
+    android_sms_message: 'Android: SMS',
+    android_contact: 'Android: Contacts',
+    android_call_log: 'Android: Call Log',
+    android_mms_message: 'Android: MMS',
     android_ab_sms_message: 'Android Backup (.ab): SMS',
     android_ab_mms_message: 'Android Backup (.ab): MMS',
     android_installed_app: 'Android: Installed App Inventory (adb pull)',
@@ -5526,7 +5526,9 @@ function parseKmlPlacemarks(kmlText) {
             // guessed. Mirrors _parse_kml_when() in routes/reporting.py.
             const whenText = pm.querySelector('TimeStamp > when')?.textContent?.trim();
             let timestamp = null;
-            if (whenText) {
+            // No zone means "local time" somewhere the file never says - left undated,
+            // as _parse_kml_when() does, rather than read in this browser's zone.
+            if (whenText && /(Z|[+-]\d\d:?\d\d)$/.test(whenText)) {
                 const ms = Date.parse(whenText);
                 if (isFinite(ms)) timestamp = ms / 1000;
             }
@@ -7688,6 +7690,8 @@ function showToolOutputModal(title, icon) {
     if (iconEl) iconEl.className = `bi ${icon} me-2`;
     if (badgeRow) badgeRow.style.display = 'none';
     if (container) container.textContent = 'Running...';
+    // Quick Triage's own footer - every other tool shares this window.
+    document.getElementById('quickTriageKeywordRerun')?.remove();
     toolOutputModalInstance.show();
 }
 
@@ -8450,7 +8454,7 @@ function scanCoverageNote(data) {
 // otherwise a warning that names what it did not cover.
 function showScanNoneFoundToast(data, message) {
     const { gaps, notes } = scanCoverageGaps(data);
-    if (!gaps.length && !notes.length) { showToast(message, 'success'); return; }
+    if (!gaps.length && !notes.length) { showToast(message, 'info'); return; }
     let text = message;
     if (gaps.length) text += ` Not everything was searched: ${gaps.join('; ')}.`;
     if (notes.length) text += ` ${notes.join('. ')}.`;
@@ -9621,20 +9625,21 @@ async function runSelectedMobileArtifactsParse() {
         const data = await res.json();
         if (!data.success) { showToast(`Mobile artifact scan failed: ${data.error}`, 'danger'); return; }
         if (data.candidates_found === 0) {
-            showScanNoneFoundToast(data, 'No iOS backup (Manifest.db + Info.plist) found under this folder.');
+            showScanNoneFoundToast(data, 'No iOS backup (Manifest.db + Info.plist) or Android message/contact database (mmssms.db, contacts2.db) found under this folder.');
             return;
         }
-        if (data.any_encrypted) {
+        if (data.any_encrypted && !data.files_parsed) {
             showToast('Found a backup here, but it is password-encrypted - cannot extract app data without the backup password.', 'info');
             return;
         }
         const truncNote = scanCoverageNote(data) + mobileUnreadableNote(data);
-        const partial = Array.isArray(data.unreadable) && data.unreadable.length > 0;
+        const partial = data.any_encrypted || (Array.isArray(data.unreadable) && data.unreadable.length > 0);
+        const encNote = data.any_encrypted ? ' An encrypted iOS backup was also found and skipped - it needs its password.' : '';
         const summary = summarizeParsedArtifactCounts(data.counts);
         if (!data.indexed) {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} backup(s): ${summary}${truncNote}. Select an active case to save these into File Views.`, partial ? 'warning' : 'info');
+            showToast(`Found ${data.files_parsed} of ${data.candidates_found} backup(s)/database(s): ${summary}${truncNote}.${encNote} Select an active case to save these into File Views.`, partial ? 'warning' : 'info');
         } else {
-            showToast(`Found ${data.files_parsed} of ${data.candidates_found} backup(s): ${summary}${truncNote}. See File Views > Parsed Artifacts.`, partial ? 'warning' : 'success');
+            showToast(`Found ${data.files_parsed} of ${data.candidates_found} backup(s)/database(s): ${summary}${truncNote}.${encNote} See File Views > Parsed Artifacts.`, partial ? 'warning' : 'success');
             initFileViewsTree(true);
         }
     } catch (err) {
@@ -12039,7 +12044,7 @@ async function renderReportGeolocationList() {
             name: p.name || '(unnamed)',
             description: p.timestamp
                 ? `Recorded: ${_formatContactCorrelationTimestamp(p.timestamp)}`
-                : '(no timestamp recorded for this point)',
+                : (p.time_note || '(no timestamp recorded for this point)'),
             lat: p.lat, lon: p.lon, timestamp: p.timestamp,
         }));
         renderPointMap(mapHolder, placemarks, 'clamp(300px, 50vh, 600px)');
@@ -12288,7 +12293,12 @@ function renderRelationshipGraph(data) {
     if (volumeLabel) volumeLabel.textContent = 'Show all';
     container.innerHTML = '';
 
-    if (!data || !data.contacts || data.contacts.length === 0) {
+    // Nothing to graph: the message alone, not a 480px empty canvas around it.
+    const hasContacts = !!(data && data.contacts && data.contacts.length);
+    container.style.display = hasContacts ? '' : 'none';
+    const graphSidebar = document.getElementById('relationshipGraphSidebar');
+    if (graphSidebar) graphSidebar.style.display = hasContacts ? '' : 'none';
+    if (!hasContacts) {
         if (emptyEl) emptyEl.style.display = '';
         if (truncNote) truncNote.style.display = 'none';
         if (metricBtn) metricBtn.style.display = 'none';
@@ -12635,7 +12645,10 @@ function setPatternOfLifeContactView(view) {
     // family class today, but matching the safer convention here costs
     // nothing and avoids ever needing to rediscover the same bug a third
     // time if that ever changes.
-    if (graphContainer) graphContainer.style.setProperty('display', showGraph ? '' : 'none', showGraph ? '' : 'important');
+    const showCanvas = showGraph && hasContacts;
+    if (graphContainer) graphContainer.style.setProperty('display', showCanvas ? '' : 'none', showCanvas ? '' : 'important');
+    const graphSidebar = document.getElementById('relationshipGraphSidebar');
+    if (graphSidebar) graphSidebar.style.display = showCanvas ? '' : 'none'; // an empty box above the table otherwise
     if (tableContainer) tableContainer.style.setProperty('display', showGraph ? 'none' : '', showGraph ? 'important' : '');
     if (legend) legend.style.display = (showGraph && hasContacts) ? '' : 'none';
     _setRelationshipGraphLegendHeadingVisible(showGraph && hasContacts);
@@ -13641,7 +13654,7 @@ function updatePatternOfLifeHighlights() {
     container.innerHTML = '';
     items.forEach((item) => {
         const span = document.createElement('span');
-        span.className = 'badge bg-app-dark border border-info text-info me-2 mb-1 fw-normal py-2 px-2';
+        span.className = 'badge bg-app-dark border border-info text-info fw-normal py-2 px-2 text-wrap text-start lh-base mw-100';
         const icon = document.createElement('i');
         icon.className = `bi ${item.icon} me-1`;
         span.appendChild(icon);
@@ -13848,7 +13861,7 @@ function _formatVisitCount(loc) {
     if (loc.visit_count === null || loc.visit_count === undefined) {
         // No timestamps, so visits genuinely cannot be derived - say so rather
         // than letting a sample count be read as a visit count.
-        return `${samples} recording(s), no timestamps to group into visits`;
+        return `${samples} recording${samples === 1 ? '' : 's'}, undated`;
     }
     const dwell = _formatDurationShort(loc.total_dwell_seconds);
     let text = `${loc.visit_count} visit${loc.visit_count === 1 ? '' : 's'}`;
@@ -13948,6 +13961,7 @@ async function loadPatternOfLifeGeoActivity() {
     if (emptyEl) emptyEl.style.display = 'none';
     if (listEl) listEl.innerHTML = '';
     mapEl.innerHTML = '';
+    mapEl.style.display = '';
 
     let data;
     try {
@@ -13961,12 +13975,14 @@ async function loadPatternOfLifeGeoActivity() {
         if (summaryEl) summaryEl.textContent = (data && data.error) || 'Failed to load location activity.';
         return;
     }
+    data.points = data.points.filter(p => !p.duplicate); // the same photo in a second KML is one recording
     patternOfLifeGeoActivityData = data; // cached for the contact<->location cross-linking below AND every date-range recompute, no re-fetch
     updatePatternOfLifeHighlights();
 
     if (data.points.length === 0) {
         if (summaryEl) summaryEl.textContent = '';
         if (emptyEl) emptyEl.style.display = 'block';
+        mapEl.style.display = 'none';
         return;
     }
     _recomputeAndRenderGeoActivity();
@@ -14773,6 +14789,7 @@ function renderPatternOfLifeActivityChart() {
     // runs on every mode switch and every data recompute, rather than only
     // on the button click, so it's never left mismatched after a re-filter.
     if (wrapEl) wrapEl.style.height = patternOfLifeActivityGranularity === 'heatmap' ? '260px' : '180px';
+    if (wrapEl) wrapEl.style.display = rows.length ? '' : 'none';
 
     if (rows.length === 0) {
         if (patternOfLifeActivityChart) { patternOfLifeActivityChart.destroy(); patternOfLifeActivityChart = null; }
@@ -14783,7 +14800,7 @@ function renderPatternOfLifeActivityChart() {
         return;
     }
     if (emptyEl) emptyEl.style.display = 'none';
-    if (hintEl) hintEl.style.display = '';
+    if (hintEl) hintEl.style.display = patternOfLifeActivityGranularity === 'heatmap' ? 'none' : ''; // the heatmap has no bars
 
     if (patternOfLifeActivityGranularity === 'heatmap') {
         canvas.style.display = 'none';
@@ -18399,8 +18416,10 @@ function _buildCaseTimelineRows(e) {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'btn btn-xs btn-outline-info';
-            btn.title = 'Show this event\'s recovered message/email/note text';
-            btn.innerHTML = '<i class="bi bi-chat-left-text me-1"></i>Message';
+            // "Message" only where the text is one; a web visit or a log line is not.
+            const isMessage = e.category === 'Communications' || e.category === 'Social Media';
+            btn.title = isMessage ? 'Show this event\'s recovered message/email/note text' : 'Show the full recovered text of this event';
+            btn.innerHTML = isMessage ? '<i class="bi bi-chat-left-text me-1"></i>Message' : '<i class="bi bi-card-text me-1"></i>Full text';
             btn.setAttribute('aria-expanded', 'false');
             btn.onclick = () => {
                 const open = previewRow.style.display === 'none';

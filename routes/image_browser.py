@@ -49,7 +49,7 @@ from core.tsk_utils import (
     _tsk_open_fs, _tsk_list_dir, _tsk_stream_file, _tsk_parse_inode,
     TSK_MAX_TIMELINE_ENTRIES, ImageUnreadable, TskShortRead, walk_incomplete_notes,
 )
-from core.geo_utils import GEO_IMAGE_EXTENSIONS, _geo_points_from_exiftool_entries, _build_geo_kml
+from core.geo_utils import GEO_IMAGE_EXTENSIONS, EXIF_GEO_TAGS, _geo_points_from_exiftool_entries, _build_geo_kml
 from core.decrypted_sources import get_decrypted_source_kind
 from core.case_file import refuses_closed_case_work
 from core.strings_utils import strings_first_lines, format_strings_output, run_capped
@@ -964,7 +964,7 @@ def execution_worker_image_geolocation_kml(image_path, dest_dir, source_ip=None,
                 with open(tmp_path, 'wb') as out:
                     _tsk_stream_file(tsk_file, out.write, max_bytes=IMAGE_GEO_MAX_FILE_BYTES)
                 res = subprocess.run(
-                    ['exiftool', '-j', '-n', '-GPSLatitude', '-GPSLongitude', '-GPSAltitude', '-DateTimeOriginal', tmp_path],
+                    ['exiftool', '-j', '-n', *EXIF_GEO_TAGS, tmp_path],
                     capture_output=True, text=True, timeout=15
                 )
                 if res.returncode == 0 and res.stdout.strip():

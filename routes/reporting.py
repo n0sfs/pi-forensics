@@ -63,10 +63,11 @@ import urllib.request
 from flask import Blueprint, jsonify, request, g, send_file, Response
 
 from core.errors import friendly_error
+from core.geo_utils import _exif_datetime_to_iso
 from core.auth import requires_auth, requires_permission, get_current_user_permissions, _effective_client_ip
 from core.paths import (
     safe_path, log_chain_of_custody, case_consolidated_path,
-    classify_extension, classify_case_role, sanitize_case_slug, format_epoch,
+    classify_extension, classify_case_role, classify_case_role_at, sanitize_case_slug, format_epoch,
     is_bulk_tool_output_dir, acquisition_output_location, acquisition_verification_target,
     path_is_within,
 )
@@ -2274,7 +2275,7 @@ def _discover_case_files(case_folder):
                 continue
             kind = 'image' if ext in ATTACHMENT_IMAGE_EXT else ('text' if ext in ATTACHMENT_TEXT_EXT else 'other')
             category, _ext = classify_extension(fname)
-            case_role = classify_case_role(fname)
+            case_role = classify_case_role_at(fpath, case_folder)
             results.append({
                 "path": fpath, "name": fname, "size_bytes": size, "kind": kind,
                 "category": category, "case_role": case_role,
@@ -2335,11 +2336,17 @@ def _parse_kml_placemarks(kml_text):
         # per-point time that previously died in the round trip. Absent or
         # unparseable stays None - never a guessed time.
         when_el = _kml_find_local(elem, 'when')
+        when_text = (when_el.text or '').strip() if when_el is not None else ''
+        # KML this app wrote before 2026-12-29 carries EXIF's own "2026:09:01 10:00:00".
+        when_text = _exif_datetime_to_iso(when_text) or when_text
         placemarks.append({
             "name": (name_el.text or '').strip() if name_el is not None else '',
             "description": (desc_el.text or '').strip() if desc_el is not None else '',
             "lat": lat, "lon": lon,
-            "timestamp": _parse_kml_when(when_el.text if when_el is not None else None),
+            "timestamp": _parse_kml_when(when_text),
+            # A clock reading with no zone cannot be placed on a timeline, but
+            # it is still evidence - shown as text, labelled for what it is.
+            "local_time": when_text if when_text and _parse_kml_when(when_text) is None else None,
         })
     return placemarks
 
@@ -2364,10 +2371,10 @@ def _parse_kml_when(text):
     outright, exactly as core/leapp_tsv_utils._parse_leapp_datetime_str()
     already does for the same reason. The point still plots and still
     exports; it is simply undated, which the UI already states plainly
-    ("N recording(s), no timestamps to group into visits").
+    ("N recordings, undated").
 
-    This costs nothing on KML this app generates itself - core/geo_utils.py's
-    _kml_timestamp_when() always writes a 'Z'-suffixed UTC value.
+    KML this app writes from epoch values always carries a 'Z'. Photo times
+    carry a zone only when the photo recorded one (GPS clock or UTC offset).
     """
     if not text or not str(text).strip():
         return None
@@ -2578,15 +2585,26 @@ def _collect_case_geo_activity(case_folder, attachment_files):
         finally:
             conn.close()
 
+    # The same photo exported twice (a folder export, then an Apple import of
+    # the same folder) is one recording, not two: it counted as a place the
+    # device returned to. The copy stays on its own file's map, flagged.
+    seen_in = {}
     for kml_entry in _collect_case_geolocation(case_folder, attachment_files):
+        source_path = kml_entry.get("path") or kml_entry["name"]
         for placemark in kml_entry["placemarks"]:
+            when = placemark.get("timestamp") or placemark.get("local_time")
+            key = (placemark["name"], placemark["lat"], placemark["lon"], when)
+            duplicate = bool(placemark["name"]) and seen_in.setdefault(key, source_path) != source_path
+            local_time = placemark.get("local_time")
             # Was hard-coded to None on the (then-true) basis that a KML
             # placemark carries no structured time. It can: _parse_kml_
             # placemarks() now reads KML's own <TimeStamp><when>, and this
             # app's own exporter now writes it. Still None for a placemark
             # that genuinely has none, which is most third-party KML.
             points.append({"lat": placemark["lat"], "lon": placemark["lon"],
-                            "timestamp": placemark.get("timestamp"),
+                            "timestamp": placemark.get("timestamp"), "duplicate": duplicate,
+                            "time_note": (f"Recorded: {local_time.replace('T', ' ')} (time zone not recorded)"
+                                          if local_time else None),
                             "name": placemark["name"] or kml_entry["name"], "source": kml_entry["name"],
                             "evidence_id": _resolve_row_evidence_id(None, kml_entry.get("path"), image_map, source_map)})
 
@@ -2632,6 +2650,8 @@ def _collect_case_geo_activity(case_folder, attachment_files):
     
     clusters = {}
     for point in points:
+        if point.get("duplicate"):
+            continue
         key = (round(point["lat"], GEO_ACTIVITY_CLUSTER_PRECISION), round(point["lon"], GEO_ACTIVITY_CLUSTER_PRECISION))
         cluster = clusters.setdefault(key, {"lat": key[0], "lon": key[1], "sample_count": 0,
                                              "timestamps": [], "first_seen": None, "last_seen": None})

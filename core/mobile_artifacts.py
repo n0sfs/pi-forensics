@@ -241,6 +241,33 @@ def _resolve_manifest_files(manifest_dir, domain, relative_path):
 
 # --- SMS / iMessage ---
 
+def _attributed_body_text(blob):
+    """The message text inside sms.db's attributedBody (an archived
+    NSAttributedString, "typedstream" format). Recent iOS versions often leave
+    `text` NULL and store the message only here. The string follows the first
+    NSString class name: 5 marker bytes, then a length (one byte, or 0x81 + 2
+    bytes / 0x82 + 4 bytes, little-endian), then UTF-8. Returns None when the
+    blob does not read that way - never a partial guess."""
+    if not isinstance(blob, bytes):
+        return None
+    _head, marker, rest = blob.partition(b'NSString')
+    rest = rest[5:]
+    if not marker or not rest:
+        return None
+    width = {0x81: 2, 0x82: 4}.get(rest[0], 0)
+    if not width and rest[0] >= 0x80:
+        return None
+    length = int.from_bytes(rest[1:1 + width], 'little') if width else rest[0]
+    raw = rest[1 + width:1 + width + length]
+    if len(raw) != length:
+        return None
+    try:
+        # U+FFFC stands in for each attachment in the message.
+        return raw.decode('utf-8').replace('\ufffc', '').strip() or None
+    except UnicodeDecodeError:
+        return None
+
+
 def parse_mobile_sms(manifest_dir):
     """HomeDomain/Library/SMS/sms.db - message/handle join. Returns
     (records, found) - found=False means sms.db itself was never located
@@ -253,14 +280,16 @@ def parse_mobile_sms(manifest_dir):
     conn = None
     try:
         conn, _sqlite_cleanup = _open_sqlite_readonly(content_path)
+        has_body = any(c[1] == 'attributedBody' for c in conn.execute("PRAGMA table_info(message)"))
         cur = conn.execute(
             "SELECT message.ROWID, message.text, message.date, message.is_from_me, "
-            "handle.id AS handle_address "
+            f"handle.id AS handle_address, {'message.attributedBody' if has_body else 'NULL'} "
             "FROM message LEFT JOIN handle ON message.handle_id = handle.ROWID "
             "ORDER BY message.date DESC LIMIT 20000")
-        for row_id, text, date, is_from_me, handle_address in cur:
-            if not text:
-                continue
+        for row_id, text, date, is_from_me, handle_address, body in cur:
+            # A message without readable text (a photo, a reaction) is still
+            # kept: who and when are evidence on their own.
+            text = text or _attributed_body_text(body) or "(no message text - an attachment or app message)"
             direction = "Sent" if is_from_me else "Received"
             counterpart = handle_address or "(unknown)"
             records.append({

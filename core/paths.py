@@ -446,6 +446,29 @@ def classify_case_role(name):
         return 'geolocation'
     return None
 
+_CASE_ROLE_OWN_NAME_RE = re.compile(
+    r'^sim_read_.+\.log$|_(dc3dd|md5|sha1|sha256|sha384|sha512)\.log$'
+    r'|_geolocation_export\.kml$|_leapp_location_history\.kml$'
+    r'|^(takeout|apple_photos)_location_history_.+\.kml$', re.IGNORECASE)
+
+
+def classify_case_role_at(path, case_folder):
+    """classify_case_role() for a file found by walking a case folder, where a
+    name alone is not enough: auth.log or a photo app's .kml inside a phone or
+    disk extraction is evidence, not something this station wrote. A bare
+    .log/.kml extension therefore only counts directly in the case folder or
+    inside a folder that is itself this app's output. Deeper down the name has
+    to be one this app writes (item_dc3dd.log, x_geolocation_export.kml)."""
+    name = os.path.basename(path)
+    role = classify_case_role(name)
+    if role not in ('analysis_log', 'geolocation') or _CASE_ROLE_ANALYSIS_LOG_RE.search(name):
+        return role
+    rel = os.path.relpath(os.path.dirname(path), case_folder)
+    if rel == '.' or any(classify_case_role(part) for part in rel.split(os.sep)):
+        return role
+    return role if _CASE_ROLE_OWN_NAME_RE.search(name) else None
+
+
 # --- Where an acquisition event actually wrote its output ------------------
 #
 # An event's acquisition_parameters record their output under one of THREE

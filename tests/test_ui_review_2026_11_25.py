@@ -88,7 +88,7 @@ def test_explorer_breadcrumb_repins_to_current_folder():
 def test_explorer_tree_root_shows_folder_name_with_path_tooltip():
     assert "const rootName = rootPath.split('/').filter(Boolean).pop() || rootPath;" in MAIN_JS
     assert "row.title = node.path || adapter.label(node);" in MAIN_JS
-    assert ".explorer-tree-node > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis;" in INDEX
+    assert ".explorer-tree-node > span:last-child { min-width: 0; overflow: hidden; display: -webkit-box;" in INDEX
 
 
 def test_sub_tab_strips_are_one_row_on_the_kiosk():

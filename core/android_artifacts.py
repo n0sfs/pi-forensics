@@ -32,12 +32,36 @@ this project's own established pattern for BitLocker/LUKS/Prefetch/mquire,
 all of which shipped the same way before real hardware existed for each.
 Verified instead against a hand-built synthetic SQLite fixture matching
 the real schemas below (tests/test_android_artifacts.py).
+
+Folder scan added 2026-12-29 (find_android_artifact_files): an extraction
+made with another tool, or files copied out of an image, does put these
+databases in an ordinary folder.
 """
+import os
 import sqlite3
 
 from core.browser_artifacts import _open_sqlite_readonly
 
+from core.evidence_walk import walk_evidence
+
 ANDROID_ARTIFACT_DB_FILENAMES = {'mmssms.db', 'contacts2.db'}
+ANDROID_FOLDER_SCAN_MAX_CANDIDATES = 50
+ANDROID_FOLDER_SCAN_MAX_WALKED = 200_000  # a full file-system extraction holds far more files than a pull
+
+
+def find_android_artifact_files(root_dir):
+    """Every mmssms.db/contacts2.db under root_dir. Returns (paths, truncated)."""
+    found, walked = [], 0
+    for root, _dirs, files in walk_evidence(root_dir):
+        walked += len(files)
+        for fname in files:
+            if fname.lower() in ANDROID_ARTIFACT_DB_FILENAMES:
+                if len(found) >= ANDROID_FOLDER_SCAN_MAX_CANDIDATES:
+                    return found, True
+                found.append(os.path.join(root, fname))
+        if walked > ANDROID_FOLDER_SCAN_MAX_WALKED:
+            return found, True
+    return found, False
 
 ANDROID_SCAN_MAX_CANDIDATES = 20
 ANDROID_SMS_MAX_ROWS = 20_000
@@ -130,13 +154,11 @@ def _parse_sms(path):
                 "ORDER BY date DESC LIMIT ?", (ANDROID_SMS_MAX_ROWS,)
             )
             for row_id, address, date_ms, msg_type, body in cur:
-                if not body:
-                    continue
                 direction = _SMS_TYPE_LABELS.get(msg_type, f"Type {msg_type}")
                 records.append({
                     "artifact_type": "android_sms_message",
                     "title": f"{direction} - {address or '(unknown)'}",
-                    "url": "", "value": body,
+                    "url": "", "value": body or "(no message text)",  # who and when still count
                     "timestamp": android_ms_to_unix(date_ms),
                     "extra": {"row_id": row_id, "direction": direction, "address": address},
                 })

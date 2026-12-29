@@ -82,11 +82,13 @@ def test_parse_android_sms_db_real_schema(tmp_path):
     _build_sms_db(db_path, [
         (1, "+15551234567", 1700000000000, 1700000000000, 1, "Hey, are we still on for tonight?"),
         (2, "+15551234567", 1700000100000, 1700000100000, 2, "Yes! See you at 7."),
-        (3, "+15559999999", 1700000200000, 1700000200000, 1, ""),  # empty body - skipped
+        (3, "+15559999999", 1700000200000, 1700000200000, 1, ""),  # empty body
     ])
     records = android.parse_android_sms_db(db_path, "mmssms.db")
-    assert len(records) == 2  # the empty-body row is correctly excluded
-    inbox = next(r for r in records if r["extra"]["direction"] == "Inbox")
+    assert len(records) == 3  # an empty body still says who and when (2026-12-29)
+    assert next(r for r in records if r["extra"]["row_id"] == 3)["value"] == "(no message text)"
+    inbox = next(r for r in records if r["extra"]["row_id"] == 1)
+    assert inbox["extra"]["direction"] == "Inbox"
     assert inbox["artifact_type"] == "android_sms_message"
     assert inbox["value"] == "Hey, are we still on for tonight?"
     assert inbox["extra"]["address"] == "+15551234567"

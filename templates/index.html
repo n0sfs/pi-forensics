@@ -805,7 +805,9 @@
         }
         /* Folder tree: long names (the case root showed its full path) wrapped mid-word inside the
            narrow tree column. One line, ellipsis, full name as the tooltip. */
-        .explorer-tree-node > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        /* Two lines before the ellipsis: on one line the narrow kiosk tree cut
+           "Android: SMS" and "Android: Contacts" to the same few letters. */
+        .explorer-tree-node > span:last-child { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; line-height: 1.25; }
         /* Reporting / Settings / Help sub-tab strips wrapped to two rows on the kiosk (~50px).
            One swipeable row below 1200px, as on a phone. */
         @media (min-width: 768px) and (max-width: 1199.98px) {

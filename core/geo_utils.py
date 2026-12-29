@@ -24,6 +24,42 @@ def _kml_escape(text):
     return html.escape(str(text), quote=True)
 
 
+# The tags every photo-GPS scan asks exiftool for (folder, Apple export and
+# in-image scans), so the three cannot drift apart.
+EXIF_GEO_TAGS = ['-GPSLatitude', '-GPSLongitude', '-GPSAltitude', '-DateTimeOriginal',
+                 '-OffsetTimeOriginal', '-GPSDateTime']
+
+_EXIF_DATETIME_RE = re.compile(
+    r'^(\d{4}):(\d\d):(\d\d) (\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)?$')
+
+
+def _exif_datetime_to_iso(value, offset=None):
+    """'2026:09:01 10:00:00' -> '2026-09-01T10:00:00', plus the zone when the
+    value or `offset` states one. None for anything else, including the
+    all-zero date cameras write when their clock was never set."""
+    m = _EXIF_DATETIME_RE.match(str(value or '').strip())
+    if not m:
+        return None
+    zone = m.group(5) or (offset if re.match(r'^(Z|[+-]\d\d:\d\d)$', str(offset or '').strip()) else '') or ''
+    iso = f"{m.group(1)}-{m.group(2)}-{m.group(3)}T{m.group(4)}{zone.strip()}"
+    try:
+        datetime.datetime.fromisoformat(iso.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return iso
+
+
+def _exif_capture_time(entry):
+    """When a photo was taken, as ISO 8601 text. The GPS clock comes first: it
+    is always UTC. DateTimeOriginal is the camera's own clock, and only names
+    an instant when the photo also records its UTC offset; without one it is
+    returned with no zone, never presented as UTC."""
+    gps = _exif_datetime_to_iso(entry.get('GPSDateTime'), 'Z')
+    if gps:
+        return gps
+    return _exif_datetime_to_iso(entry.get('DateTimeOriginal'), entry.get('OffsetTimeOriginal'))
+
+
 def _geo_points_from_exiftool_entries(entries):
     """Shared by both the real-directory and in-image geolocation routes -
     turns exiftool -j -n JSON output into a filtered list of GPS points."""
@@ -37,7 +73,7 @@ def _geo_points_from_exiftool_entries(entries):
             "directory": entry.get('Directory', ''),
             "lat": lat, "lon": lon,
             "alt": entry.get('GPSAltitude') if isinstance(entry.get('GPSAltitude'), (int, float)) else None,
-            "timestamp": entry.get('DateTimeOriginal'),
+            "timestamp": _exif_capture_time(entry),
         })
     return points
 
@@ -154,7 +190,10 @@ def _build_geo_kml(points, doc_title):
     placemarks = []
     for p in points:
         alt_str = f"{p['alt']:.1f} m" if p['alt'] is not None else "Unknown"
-        desc = f"File: {p['name']}\nPath: {p['directory']}\nCaptured: {p['timestamp'] or 'Unknown'}\nAltitude: {alt_str}"
+        captured = p['timestamp'] or 'Unknown'
+        if isinstance(captured, str) and re.search(r'T\d\d:\d\d:\d\d$', captured):
+            captured = f"{captured.replace('T', ' ')} (camera clock, time zone not recorded)"
+        desc = f"File: {p['name']}\nPath: {p['directory']}\nCaptured: {captured}\nAltitude: {alt_str}"
         # A real KML <TimeStamp> element, not just the free-text description
         # above (2026-09-14). Until now a point's own time was written ONLY
         # into that human-readable blob, so every reader - this app's own KML

@@ -90,6 +90,8 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   (System32\Tasks): the command, triggers, account, author, and whether a task is hidden or disabled.
   Before, tasks were only visible through a Live Collection from a running PC. Auto Analyze runs it on
   Windows images by default.
+- **Android messages, contacts and calls from a folder.** Parse Mobile Chat/App Artifacts also reads
+  mmssms.db and contacts2.db from an extraction made with another tool, not only from inside an image.
 - **More Linux evidence.** The Linux scan also reads systemd services and timers, SSH authorized keys and
   known hosts, ld.so.preload, fish/sh/ksh and database-prompt histories, account and password changes,
   and logins, logouts, failed logins and boots (wtmp, btmp and Debian 13's wtmp.db). It walks the evidence
@@ -224,8 +226,23 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
 ### Fixed
 
 **Re-run Parse Linux Artifacts and Parse Browser Artifacts on open cases that used them.** The fixes
-below add records those scans missed.
+below add records those scans missed. For iPhone backups and Android databases, re-run Parse Mobile
+Chat/App Artifacts, and re-run Extract Geolocation to give existing photo maps their capture times.
 
+- **iPhone messages with no plain text are no longer dropped.** Recent iOS versions often store a
+  message only in a second, formatted field, and the scan skipped those rows without saying so. It now
+  reads that field. Photo-only messages, and empty Android texts, are kept with their sender and time.
+- **Photo maps carry the time each photo was taken.** The date was written in a form no map viewer
+  accepts, so every photo showed as undated. GPS time and the camera's recorded UTC offset are now used;
+  a photo with neither shows its camera clock, marked "time zone not recorded".
+- **The same photo in two map files counts once** in Pattern of Life. Exporting a folder twice used to
+  make every photo a place the device had returned to.
+- **Logs inside an extraction are evidence again.** A phone or computer's own auth.log was filed under
+  "Analysis Log / Hash" as if the station had written it. Existing wrong tags are removed.
+- **A missing analysis program is named.** Binwalk and ClamAV reported "The file or folder no longer
+  exists", pointing at the evidence. A missing hashdeep also emptied the previous hash manifest.
+- **Pattern of Life fits a phone screen**, and its sections no longer show large empty boxes when there
+  is nothing to draw. File Explorer's tree shows full category names on the touchscreen.
 - **SSH logins and sudo commands in a systemd journal are found.** The scan looked for them in the format
   text logs use, which a real journal doesn't, so it only ever reported sessions.
 - **Login history from x86 PCs and servers is read.** Only the ARM64 format was recognised; every other

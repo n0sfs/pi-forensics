@@ -31,6 +31,10 @@ def friendly_error(e):
     '<plain sentence> (<path>).'; anything else is str(e) unchanged."""
     if isinstance(e, OSError) and e.errno in _PLAIN:
         where = e.filename2 or e.filename
+        # subprocess names the program it could not start by its bare name;
+        # every evidence path in this app is absolute.
+        if e.errno == errno.ENOENT and isinstance(where, str) and where and '/' not in where:
+            return f"The program '{where}' is not installed on this station."
         text = _PLAIN[e.errno]
         return f"{text} ({where})." if where else f"{text}."
     return str(e)

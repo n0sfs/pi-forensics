@@ -18,7 +18,7 @@ import multiprocessing
 import email.utils
 from flask import g
 
-from core.paths import (safe_path, case_consolidated_path, classify_case_role, is_bulk_tool_output_dir,
+from core.paths import (safe_path, case_consolidated_path, classify_case_role, classify_case_role_at, is_bulk_tool_output_dir,
                         acquisition_output_location, path_is_within, CASE_STATUSES_READ_ONLY,
                         case_status_blocking_new_work)
 from core.config import get_keyword_lists, get_privacy_tool_apps
@@ -1688,6 +1688,22 @@ _ARTIFACT_BACKFILL_INTERVAL_SECONDS = 300  # same interval/reasoning as core/aut
 _artifact_backfill_last_run = {}  # case_folder -> epoch seconds of last completed sweep, in-memory (resets on restart - a restart just means the next request re-sweeps once, harmless)
 
 
+def _untag_misfiled_evidence(conn, case_folder):
+    """Removes the station-output tags earlier versions of this sweep put on
+    evidence (an extraction's own auth.log filed under "Analysis Log / Hash").
+    Only rows the station itself added are considered - never an examiner's."""
+    placeholders = ','.join('?' * len(CASE_ROLE_TAG_NAMES))
+    rows = conn.execute(
+        "SELECT i.id, i.path FROM tagged_items i JOIN tags t ON t.id = i.tag_id "
+        f"WHERE i.source_type='real_fs' AND i.tagged_by='system' AND t.name IN ({placeholders})",
+        list(CASE_ROLE_TAG_NAMES.values())).fetchall()
+    stale = [(row_id,) for row_id, path in rows
+             if path and classify_case_role(os.path.basename(path)) and not classify_case_role_at(path, case_folder)]
+    if stale:
+        conn.executemany("DELETE FROM tagged_items WHERE id=?", stale)
+        conn.commit()
+
+
 def _backfill_case_artifact_tags(case_folder):
     """Best-effort sweep: walk the case folder and apply the correct
     role-specific tag (CASE_ROLE_TAG_NAMES) to anything classify_case_role()
@@ -1731,6 +1747,7 @@ def _backfill_case_artifact_tags(case_folder):
             conn = _case_index_connect(db_path)
             try:
                 _migrate_legacy_case_artifact_tag(conn)
+                _untag_misfiled_evidence(conn, case_folder)
             finally:
                 conn.close()
         scanned = 0
@@ -1741,8 +1758,9 @@ def _backfill_case_artifact_tags(case_folder):
                 if scanned >= _ARTIFACT_SCAN_MAX_FILES:
                     return
                 scanned += 1
-                if classify_case_role(fname):
-                    _auto_tag_case_artifact(case_folder, os.path.join(root, fname))
+                fpath = os.path.join(root, fname)
+                if classify_case_role_at(fpath, case_folder):
+                    _auto_tag_case_artifact(case_folder, fpath)
     except Exception as e:
         print(f"Warning: case artifact backfill sweep failed for {case_folder}: {e}")
 
