@@ -67,7 +67,7 @@ def test_application_usage_has_its_time_program_and_user(tables):
          'BackgroundBytesRead': 234, 'ForegroundBytesWritten': b'********'}])
     (r,) = su.parse_srum_file('SRUDB.dat')
     assert (r['artifact_type'], r['title'], r['timestamp']) == ('srum_app_usage', 'x.exe', 1517486400.0)
-    assert r['value'] == 'on screen 14 min 13 s, read 1,234 bytes, wrote ? bytes'
+    assert r['value'] == 'active time 14 min 13 s, read 1,234 bytes, wrote ? bytes'
     assert r['extra']['user'] == 'S-1-5-21-1-2-3-1001'
     assert r['extra']['application'].endswith('\\Tools\\x.exe')
     assert 'end of the recorded period' in r['extra']['timestamp_is']

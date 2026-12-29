@@ -44,6 +44,7 @@ import stat
 import zipfile
 import fnmatch
 import contextvars
+import functools
 import itertools
 # defusedxml, not the bare stdlib xml.etree.ElementTree - _parse_kml_placemarks()
 # below parses KML files that may be hand-edited or third-party (not
@@ -82,6 +83,9 @@ from core.jobs import (mark_job_slot_claimed, _read_case_file, _write_case_file,
 from core.case_file import refuses_read_only_case
 from core.pdf_text import visual_order
 from core.windows_activity_utils import format_seconds
+from core import report_charts
+from core.report_blocks import overview_blocks, activity_blocks
+from core.report_insights import build_report_insights
 from core.redaction import Redactor, RedactionError, REDACTION_MARK
 from core.case_index_db import (
     _tags_for_paths, _analysis_results_for_paths, _auto_tag_case_artifact,
@@ -2254,24 +2258,29 @@ def _draw_pdf_acquisition_method(c, y, events, job_fields, title="Acquisition Me
     only for the block's bookmark/Report Contents label - there is no
     on-page heading for the block as a whole, each event draws its own
     "Evidence Item: ..." heading, matching this block's existing behavior.
-    Every event after the first always starts on a fresh page (unchanged
-    from before); the *first* event does NOT force its own page break here -
-    the caller (the registry-driven loop) is responsible for that via this
-    block's force_page_break=True registry entry, since _draw_pdf_job_section
-    has no internal pagination guard of its own and would otherwise risk
-    drawing past the bottom margin if this block isn't first in a custom
-    template's order."""
+    Each item is kept whole: it moves to the next page only when it does not
+    fit on this one (2026-12-29; every item used to take a page of its own)."""
     for i, event in enumerate(events):
-        if i > 0:
+        # Heading, date and the three blocks at their usual height.
+        needed = 60 + 15 * len(event.get('computed_verification_hashes') or [1])
+        needed += (75 if job_fields.get('telemetry', True) else 0) + (55 if job_fields.get('params', True) else 0)
+        if y - needed < 50:
             c.showPage()
             y = 750
+        elif i or y < 750:
+            y -= 14
+            c.setStrokeColorRGB(0.8, 0.8, 0.8)
+            c.setLineWidth(0.5)
+            c.line(50, y + 10, 550, y + 10)
+            c.setStrokeColorRGB(0, 0, 0)
+            y -= 8
         meta = event.get('case_metadata', {})
         c.setFont("Helvetica-Bold", 13)
         c.drawString(50, y, f"Evidence Item: {meta.get('evidence_id', 'N/A')} ({event.get('tool', 'N/A')})")
-        y -= 20
+        y -= 16
         c.setFont("Helvetica", 10)
         c.drawString(50, y, f"Date: {event.get('timestamp_start', 'N/A')}")
-        y -= 25
+        y -= 20
         y = _draw_pdf_job_section(c, y, event, job_fields)
     return y
 
@@ -2297,9 +2306,12 @@ def _report_timezone_label():
     return f"{name} ({utc})" if name and name != utc else utc
 
 
-def _draw_pdf_header(c, header, title="Case Information"):
+def _draw_pdf_header(c, header, title="Case Information", y=745):
+    if y < 260:
+        c.showPage()
+        y = 745
+    y -= 15
     c.setFont("Helvetica-Bold", 12)
-    y = 730
     c.drawString(50, y, title)
     y -= 20
     c.setFont("Helvetica", 10)
@@ -2353,6 +2365,10 @@ def _audit_value(value):
         return 'none'
     if isinstance(value, bool):
         return 'yes' if value else 'no'
+    if isinstance(value, dict) and len(value) > 4 and all(isinstance(v, int) and not isinstance(v, bool) for v in value.values()):
+        # Every kind is counted in the report's own tables.
+        kinds = [v for v in value.values() if v]
+        return f"{sum(kinds):,} records of {len(kinds)} kinds"
     if isinstance(value, dict):
         return '; '.join(f"{PARSED_ARTIFACT_TYPE_LABELS.get(k, k)} {_audit_value(v)}" for k, v in value.items())
     if isinstance(value, (list, tuple)):
@@ -2385,6 +2401,21 @@ def _audit_detail_lines(entry):
     return lines
 
 
+def _audit_groups(entries):
+    """[(when, action, detail lines)], with an entry that repeats the one
+    before it word for word counted instead of printed again."""
+    groups = []
+    for entry in entries:
+        lines, when, action = _audit_detail_lines(entry), str(entry.get('timestamp', '')), str(entry.get('action', ''))
+        if groups and groups[-1][1:3] == [action, lines]:
+            groups[-1][3] += 1
+            groups[-1][4] = when
+        else:
+            groups.append([when, action, lines, 1, when])
+    return [(first if n == 1 else f"{first} to {last}", action, lines, f" ({n} times)" if n > 1 else "")
+            for first, action, lines, n, last in groups]
+
+
 def _draw_pdf_audit_trail(c, y, entries, title="Case Activity Log (Audit Trail)"):
     if y < 150:
         c.showPage()
@@ -2405,16 +2436,218 @@ def _draw_pdf_audit_trail(c, y, entries, title="Case Activity Log (Audit Trail)"
     # Wrapped, never cut (2026-10-02): these lines used to stop at 120/130
     # characters with nothing marking the cut - a path or hash in an audit
     # record that looks complete but isn't.
-    for entry in entries:
-        y = _draw_pdf_wrapped_text(c, y, f"{entry.get('timestamp', '')}  {entry.get('action', '')}",
-                                   x=50, size=8, leading=11)
+    for when, action, lines, repeats in _audit_groups(entries):
+        if y < 71:
+            c.showPage()
+            y = 750
+        y = _draw_pdf_wrapped_text(c, y, f"{when}  {action}{repeats}", x=50, size=8, leading=11)
         c.setFillColorRGB(0.4, 0.4, 0.4)
-        for line in _audit_detail_lines(entry):
+        for line in lines:
             y = _draw_pdf_wrapped_text(c, y, line.strip(), x=70 if line.startswith(' ') else 60, size=8, leading=11)
         c.setFillColorRGB(0, 0, 0)
     return y
 
-def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results"):
+def _artifact_type_table(insights):
+    """Every kind of record in the case with its dates and evidence, grouped."""
+    day = lambda ts: (format_epoch(ts) or '')[:10] if ts and ts > 0 else 'no date'
+    return {"title": "", "note": "", "kind": "group",
+            "columns": [("Kind of record", 3.6), ("Records", 0.9), ("First", 1.1), ("Last", 1.1), ("Evidence", 2.6)],
+            "groups": [r["category"] for r in insights["type_rows"]],
+            "rows": [[r["label"], f"{r['count']:,}", day(r["first"]), day(r["last"]), ', '.join(r["evidence"]) or 'not attributed']
+                     for r in insights["type_rows"]]}
+
+
+def _draw_pdf_table(c, y, table, size=7.5):
+    """A table with the headings repeated on every page and cells wrapped to
+    at most table["lines"] lines (three when not given). Numbers line up on
+    the right."""
+    most = table.get("lines", 3)
+    total = sum(w for _, w in table["columns"])
+    widths = [500 * w / total for _, w in table["columns"]]
+    lefts = [50 + sum(widths[:i]) for i in range(len(widths))]
+    numeric = [bool(table["rows"]) and all(re.fullmatch(r'[\d,]+', r[i]) for r in table["rows"]) for i in range(len(widths))]
+    leading = size + 1.8
+
+    def cells(values, y, font, color=(0, 0, 0)):
+        c.setFont(font, size)
+        c.setFillColorRGB(*color)
+        lines = []
+        for value, w in zip(values, widths):
+            wrapped = _pdf_wrap(value, w - 8, font, size) or ['']
+            lines.append(wrapped if len(wrapped) <= most else wrapped[:most - 1] + [_pdf_fit(' '.join(wrapped[most - 1:]), w - 8, font, size)])
+        for column, (x, w, right) in zip(lines, zip(lefts, widths, numeric)):
+            for i, text in enumerate(column):
+                if right:
+                    c.drawRightString(x + w - 12, y - leading * i, text)
+                else:
+                    c.drawString(x, y - leading * i, text)
+        c.setFillColorRGB(0, 0, 0)
+        return leading * max(len(column) for column in lines)
+
+    def rule(y, shade, width):
+        c.setStrokeColorRGB(shade, shade, shade)
+        c.setLineWidth(width)
+        c.line(50, y, 550, y)
+        c.setStrokeColorRGB(0, 0, 0)
+
+    def heading(y):
+        y -= cells([name for name, _ in table["columns"]], y, "Helvetica-Bold", (0.35, 0.35, 0.35))
+        rule(y + 5, 0.55, 0.7)
+        return y - 5
+
+    if y < 100:
+        c.showPage()
+        y = 745
+    if table["title"]:
+        c.setFont("Helvetica-Bold", 10)
+        c.drawString(50, y, table["title"])
+        y -= 13
+    if table["note"]:
+        c.setFillColorRGB(0.4, 0.4, 0.4)
+        y = _draw_pdf_wrapped_text(c, y, table["note"], size=7.5, leading=10) - 3
+        c.setFillColorRGB(0, 0, 0)
+    y = heading(y)
+    group = None
+    for n, row in enumerate(table["rows"]):
+        tallest = max(len(_pdf_wrap(v, w - 8, "Helvetica", size)) for v, w in zip(row, widths))
+        if y - leading * min(tallest, most) < 50:
+            c.showPage()
+            y = heading(745)
+            group = None if table.get("groups") else group
+        if table.get("groups") and table["groups"][n] != group:
+            group = table["groups"][n]
+            if y < 90:
+                c.showPage()
+                y = heading(745)
+            y -= 2
+            c.setFont("Helvetica-Bold", 8)
+            c.drawString(50, y, group)
+            y -= 12
+        y -= cells(row, y, "Helvetica")
+        rule(y + 5.5, 0.88, 0.4)
+        y -= 3.5
+    return y - 4
+
+
+def _html_table(table):
+    esc = html.escape
+    numeric = [bool(table["rows"]) and all(re.fullmatch(r'[\d,]+', r[i]) for r in table["rows"]) for i in range(len(table["columns"]))]
+    cls = lambda i, v='': ' class="num"' if numeric[i] else ' class="date"' if re.match(r'\d{4}-\d\d-\d\d', v) else ''
+    parts = [f'<h3>{esc(table["title"])}</h3>' if table["title"] else '',
+             f'<p class="muted">{esc(table["note"])}</p>' if table["note"] else '', '<table class="data"><thead><tr>',
+             ''.join(f'<th{cls(i)} style="min-width:{w * 4.6:.1f}em">{esc(name)}</th>' for i, (name, w) in enumerate(table["columns"])), '</tr></thead><tbody>']
+    group = None
+    for n, row in enumerate(table["rows"]):
+        if table.get("groups") and table["groups"][n] != group:
+            group = table["groups"][n]
+            parts.append(f'<tr class="group"><th colspan="{len(row)}">{esc(group)}</th></tr>')
+        parts.append('<tr>' + ''.join(f'<td{cls(i, v)}>{esc(v)}</td>' for i, v in enumerate(row)) + '</tr>')
+    parts.append('</tbody></table>')
+    return ''.join(parts)
+
+
+def _draw_pdf_blocks(c, y, title, blocks):
+    """Draws the figures and tables of core/report_blocks.py."""
+    from reportlab.lib.colors import HexColor
+    if y < 150:
+        c.showPage()
+        y = 745
+    y -= 15
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, title)
+    y -= 18
+    for block in blocks:
+        kind = block[0]
+        if kind == "table":
+            y = _draw_pdf_table(c, y, block[1]) - 8
+            continue
+        if kind == "note":
+            c.setFillColorRGB(0.4, 0.4, 0.4)
+            y = _draw_pdf_wrapped_text(c, y, block[1], font="Helvetica-Oblique", size=8, leading=11) - 8
+            c.setFillColorRGB(0, 0, 0)
+            continue
+        _, heading, note, content = block
+        scene = content(500) if kind == "chart" else None
+        needed = (13 if heading else 0) + (10 * len(_pdf_wrap(note, 500, "Helvetica", 7.5)) + 3 if note else 0) + (scene.h if scene else 40)
+        if y - needed < 48:
+            c.showPage()
+            y = 745
+        if heading:
+            c.setFont("Helvetica-Bold", 10)
+            c.drawString(50, y, heading)
+            y -= 13
+        if note:
+            c.setFillColorRGB(0.4, 0.4, 0.4)
+            y = _draw_pdf_wrapped_text(c, y, note, size=7.5, leading=10) - (1 if scene else 4)
+            c.setFillColorRGB(0, 0, 0)
+        if scene:
+            y += 6
+            scene.draw(c, 50, y)
+            y -= scene.h + 20
+            continue
+        for text, status in content:
+            if y < 72:
+                c.showPage()
+                y = 750
+            c.setFillColor(HexColor({"bad": report_charts.BAD, "warn": report_charts.WARN}.get(status, report_charts.BASE)))
+            c.roundRect(51, y - 0.5, 6, 6, 1.5, stroke=0, fill=1)
+            c.setFillColorRGB(0, 0, 0)
+            y = _draw_pdf_wrapped_text(c, y, text, x=63, size=9, leading=12) - 2
+        y -= 10
+    return y
+
+
+def _html_blocks(title, blocks, anchor_id=None):
+    esc = html.escape
+    id_attr = f' id="{esc(anchor_id)}"' if anchor_id else ''
+    parts = [f'<h2{id_attr}>{esc(title)}</h2>']
+    for n, block in enumerate(blocks):
+        kind = block[0]
+        if kind == "table":
+            parts.append(_html_table(block[1]))
+        elif kind == "note":
+            parts.append(f'<p class="muted">{esc(block[1])}</p>')
+        else:
+            _, heading, note, content = block
+            parts.append('<figure>' if kind == "chart" else '<div>')
+            parts.append((f'<h3>{esc(heading)}</h3>' if heading else '') + (f'<p class="muted">{esc(note)}</p>' if note else ''))
+            if kind == "chart":
+                # Laid out twice, so a phone gets readable labels as well.
+                uid = f'{anchor_id or "fig"}-{n}'
+                parts.append(content(640).svg("wide", uid + "w") + content(330).svg("narrow", uid + "n") + '</figure>')
+            else:
+                parts.append('<ul class="facts">' + ''.join(
+                    f'<li class="{status or "plain"}">{esc(text)}</li>' for text, status in content) + '</ul></div>')
+    return ''.join(parts)
+
+
+def _key_event_rows(key_events, evidence_ids, include_previews):
+    """The events the examiner marked in the timeline, as table rows, without
+    those of an evidence item that this export leaves out. Message text follows
+    the station's own setting for the report timeline."""
+    rows = []
+    for e in key_events or []:
+        if not isinstance(e, dict) or (e.get('evidence_id') and str(e['evidence_id']) not in evidence_ids):
+            continue
+        detail = _timeline_report_detail(e)
+        if include_previews and e.get('content_preview'):
+            detail += f' "{e["content_preview"]}"'
+        rows.append([format_epoch(e.get('timestamp')) or 'no date', _timeline_event_label(e), detail,
+                     str(e.get('note') or ''), str(e.get('evidence_id') or 'not attributed')])
+    return rows
+
+
+def _overview_content(insights, events, hash_status_by_event, findings, key_events=None):
+    states = {"hash-ok": "good", "hash-mismatch": "bad", "hash-warn": "warn"}
+    statuses = []
+    for event in events or []:
+        meta = _HASH_STATUS_META.get(_hash_status_entry((hash_status_by_event or {}).get(event.get('event_id')))[0], _HASH_STATUS_UNKNOWN)
+        statuses.append((meta["html_label"], states.get(meta["html_class"])))
+    incomplete = sum(1 for e in events or [] if str(e.get('acquisition_status') or 'UNKNOWN').upper() != 'COMPLETED')
+    return overview_blocks(insights, len(events or []), incomplete, statuses, findings, key_events)
+
+
+def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results", insights=None):
     """PDF counterpart to _html_analysis_findings_block - same three tables,
     same caps, same disclosures. Uses the internal-pagination-guard shape of
     _draw_pdf_audit_trail (this section's length is driven by case data and can
@@ -2495,6 +2728,8 @@ def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results"):
 
     artifacts = findings.get('parsed_artifacts') or []
     heading("Parsed Artifacts")
+    if artifacts and insights:
+        return _draw_pdf_table(c, y, _artifact_type_table(insights)) - 6
     if artifacts:
         for art in artifacts:
             label = PARSED_ARTIFACT_TYPE_LABELS.get(art.get('artifact_type'), art.get('artifact_type', ''))
@@ -2987,6 +3222,11 @@ def _collect_case_geo_activity(case_folder, attachment_files):
             kept.extend(source_points[:n])
         points = kept
     
+    return points, _frequent_locations(points), truncated, truncation_detail
+
+
+def _frequent_locations(points):
+    """The places the points keep coming back to, most visited first."""
     clusters = {}
     for point in points:
         if point.get("duplicate"):
@@ -3026,9 +3266,7 @@ def _collect_case_geo_activity(case_folder, attachment_files):
         key=lambda c: (c["visit_count"] is not None, c["visit_count"] or 0,
                        c["total_dwell_seconds"] or 0, c["sample_count"]),
         reverse=True)
-    frequent_locations = frequent_locations[:GEO_ACTIVITY_MAX_FREQUENT_LOCATIONS]
-
-    return points, frequent_locations, truncated, truncation_detail
+    return frequent_locations[:GEO_ACTIVITY_MAX_FREQUENT_LOCATIONS]
 
 
 @reporting_bp.route('/api/cases/geo_activity', methods=['GET'])
@@ -4309,6 +4547,10 @@ def _pdf_text_width(text, font, size, mixed=False):
     return sum(stringWidth(run, run_font, size) for run, run_font in _pdf_text_runs(text, font, mixed))
 
 
+report_charts.text_width = lambda text, size, bold=False: _pdf_text_width(
+    str(text), "Helvetica-Bold" if bold else "Helvetica", size)
+
+
 def _pdf_break_long(token, max_width, font, size, mixed=False):
     """Splits one unbroken run (a path, a hash, a URL) into pieces that fit."""
     pieces, start = [], 0
@@ -4356,7 +4598,7 @@ def _pdf_wrap(text, max_width, font, size):
 
 def _pdf_fit(text, max_width, font, size):
     """One line that fits max_width, ending in an ellipsis when it was cut."""
-    text = str(text)
+    text = ' '.join(str(text if text is not None else 'N/A').split())
     if _pdf_text_width(text, font, size) <= max_width:
         return text
     lo, hi = 0, len(text)
@@ -4378,12 +4620,17 @@ def _draw_pdf_wrapped_text(c, y, text, x=50, font="Helvetica", size=9, leading=1
     redactor = _ACTIVE_REDACTOR.get()
     text = redactor(str(text or '')) if redactor is not None else str(text or '')
     c.setFont(font, size)
+    # A new page starts in black, so the caller's grey was lost half way
+    # through a paragraph.
+    color = getattr(c, '_fillColorObj', None)
     for para in text.splitlines() or ['']:
         for line in (_pdf_wrap(para, PDF_RIGHT_MARGIN - x, font, size) or ['']):
             if y < 60:
                 c.showPage()
                 y = 750
                 c.setFont(font, size)
+                if color is not None:
+                    c.setFillColor(color)
             c.drawString(x, y, line)
             y -= leading
     return y
@@ -4569,18 +4816,6 @@ def _hash_summary(events, hash_status_by_event):
         line += f". Most recent verification: {latest}."
     problem = any(counts.get(_HASH_STATUS_META[k]["html_label"]) for k in ("mismatch", "missing_file"))
     return line, problem
-
-
-def _pdf_fit(value, max_width, font, size):
-    """value as one PDF cell line no wider than max_width points, cut with
-    an ellipsis when it has to be."""
-    from reportlab.pdfbase.pdfmetrics import stringWidth
-    text = ' '.join(str(value if value is not None else 'N/A').split())
-    if stringWidth(text, font, size) <= max_width:
-        return text
-    while text and stringWidth(text + '\u2026', font, size) > max_width:
-        text = text[:-1]
-    return text.rstrip() + '\u2026'
 
 
 _INVENTORY_SOURCE_LABELS = {
@@ -4957,15 +5192,11 @@ def _draw_pdf_timeline_table(c, y, case_notes, title="Incident Timeline"):
         if y < 60:
             c.showPage()
             y = 750
-            c.setFont("Helvetica", 7.5)
-        row = [
-            str(note.get('timestamp', 'N/A'))[:19],
-            _pdf_cell(note.get('category', 'General'), 14),
-            _pdf_cell(str(note.get('text', '')).replace('\n', ' '), 62),
-        ]
-        for val, x in zip(row, xpos):
-            c.drawString(x, y, val)
-        y -= 11
+        c.setFont("Helvetica", 7.5)
+        c.drawString(xpos[0], y, str(note.get('timestamp', 'N/A'))[:19])
+        c.drawString(xpos[1], y, _pdf_cell(note.get('category', 'General'), 14))
+        # The examiner's own words, in full.
+        y = _draw_pdf_wrapped_text(c, y, note.get('text', ''), x=xpos[2], size=7.5, leading=9.5) - 2
     y -= 12
     return y
 
@@ -5239,6 +5470,9 @@ def _draw_pdf_methodology_tools(c, y, events, title="Forensic Methodology & Tool
     y -= 10
 
     tools = sorted({str(e.get('tool')).upper() for e in events if e.get('tool')})
+    if y < 90:
+        c.showPage()
+        y = 750
     c.setFont("Helvetica-Bold", 10)
     c.drawString(50, y, "Tools Used in This Case:")
     y -= 14
@@ -5521,7 +5755,13 @@ def _geo_map_unavailable_note(total, shown, kml_name):
             "point in full.")
 
 
-def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidence"):
+def _no_location_files_note(insights):
+    if (insights or {}).get("places"):
+        return "No location files (KML) in this case. Locations from other records are mapped under Activity Analysis."
+    return "No geolocation (KML) evidence with GPS placemarks found for this case."
+
+
+def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidence", insights=None):
     """Renders each case KML file with >=1 valid placemark (see
     _collect_case_geolocation) as a static tile-mosaic map image with pin
     markers, followed by a Name/Latitude/Longitude/Description placemark
@@ -5542,7 +5782,7 @@ def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidenc
     if not kml_data:
         c.setFont("Helvetica-Oblique", 9)
         c.setFillColorRGB(0.5, 0.5, 0.5)
-        c.drawString(50, y, "No geolocation (KML) evidence with GPS placemarks found for this case.")
+        c.drawString(50, y, _no_location_files_note(insights))
         c.setFillColorRGB(0, 0, 0)
         y -= 14
         return y
@@ -5565,13 +5805,16 @@ def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidenc
 
         map_y0 = y - GEO_MAP_PX_HEIGHT
         drawn = _draw_pdf_geo_map_image(c, 50, map_y0, entry['placemarks'])
-        if not drawn:
-            c.setFont("Helvetica-Oblique", 8)
-            c.setFillColorRGB(0.5, 0.5, 0.5)
-            c.drawCentredString(50 + GEO_MAP_PX_WIDTH / 2.0, map_y0 + GEO_MAP_PX_HEIGHT / 2.0,
-                                 "Map imagery unavailable for this evidence item - showing coordinates only.")
-            c.setFillColorRGB(0, 0, 0)
         y = map_y0 - 12
+        if not drawn:
+            # No internet and no cached tiles: the built-in outline map.
+            report_charts.location_map(GEO_MAP_PX_WIDTH, entry['placemarks'], height=GEO_MAP_PX_HEIGHT).draw(
+                c, 50, map_y0 + GEO_MAP_PX_HEIGHT)
+            c.setFont("Helvetica-Oblique", 7.5)
+            c.setFillColorRGB(0.4, 0.4, 0.4)
+            c.drawString(50, map_y0 - 9, "Street map not available when this report was made. Outline map: Natural Earth.")
+            c.setFillColorRGB(0, 0, 0)
+            y -= 11
 
         headers = ["Name", "Latitude", "Longitude", "Description"]
         # The description carries the source path and the capture time, so it
@@ -5818,45 +6061,6 @@ def _draw_pdf_pattern_of_life_block(c, y, case_folder, title="Pattern of Life: C
     y -= 12
     return y
 
-def _draw_pdf_contents_page(c, resolved_sections, event_count, has_exhibits=True):
-    """A plain Report Contents listing, not page-number cross-referenced -
-    this renderer draws in a single streaming pass with no forward
-    knowledge of final page numbers, so a real "Executive Summary ... 4"
-    style TOC would need a second pass. This still gives the upfront
-    section outline the DFIR report structure this feature was built
-    against calls for; real point-and-click navigation is handled
-    separately via the PDF outline/bookmarks added at each section below,
-    which don't need page numbers at all.
-
-    `resolved_sections` is the already-filtered, already-ordered list from
-    _resolve_section_order() - this function only decides how to *display*
-    each entry (the one special case: acquisition_method gets an evidence-
-    item-count suffix here, matching its pre-existing behavior, while its
-    bookmark/on-page label elsewhere stays plain).
-
-    `has_exhibits` skips the attachments entry when the export has nothing
-    attached (2026-09-15). _build_html_toc() has always done this and the HTML
-    draw loop skips the section itself too, so an empty export's HTML simply
-    has no Exhibits; the PDF listed "Exhibits" in Report Contents and then
-    drew an empty section under it. Two formats of the same export disagreeing
-    about which sections exist is the kind of small inconsistency a reader
-    notices and has no way to resolve."""
-    y = 700
-    c.setFont("Helvetica-Bold", 13)
-    c.drawString(50, y, "Report Contents")
-    y -= 25
-    c.setFont("Helvetica", 10.5)
-
-    shown = [e for e in resolved_sections
-             if not (e["key"] == "attachments" and not has_exhibits)]
-    for i, entry in enumerate(shown, start=1):
-        display = entry["title"]
-        if entry["key"] == "acquisition_method" and event_count > 0:
-            plural = "s" if event_count != 1 else ""
-            display = f"{display} ({event_count} evidence item{plural})"
-        c.drawString(60, y, f"{i}.  {display}")
-        y -= 18
-
 # Unicode text in PDFs (2026-10-02). The built-in Helvetica/Courier fonts only
 # encode cp1252, so any other character - Cyrillic, Greek, Arabic, CJK, most
 # emoji - in a case note, file name or contact came out as a black box or a
@@ -5989,11 +6193,25 @@ def _numbered_canvas_class(header=None):
         def __init__(self, *args, **kwargs):
             canvas.Canvas.__init__(self, *args, **kwargs)
             self._saved_page_states = []
+            self._section_pages, self._contents_slots = {}, []
+            self._pending_section = None
             if case_number and case_number != 'N/A':
                 self.setTitle(f"Case Report - {case_number}")
             self.setCreator("Pi Forensics Suite")
 
+        def begin_section(self, key, title):
+            """The bookmark goes where the section's first words land: a
+            heading that does not fit moves to the next page by itself."""
+            self._pending_section = (key, title)
+
+        def end_section(self, top=None):
+            if self._pending_section:
+                (key, title), self._pending_section = self._pending_section, None
+                self.bookmarkPage(key, fit="XYZ", left=0, top=top or 760, zoom=0)
+                self.addOutlineEntry(title, key, level=0)
+
         def _draw_text(self, method, x, y, text, *args, **kwargs):
+            self.end_section(y + self._fontsize + 6)
             text = '' if text is None else str(text)
             redactor = _ACTIVE_REDACTOR.get()
             if redactor is not None:
@@ -6029,6 +6247,22 @@ def _numbered_canvas_class(header=None):
         def drawCentredString(self, x, y, text, *args, **kwargs):
             return self._draw_text(canvas.Canvas.drawCentredString, x, y, text, *args, **kwargs)
 
+        def bookmarkPage(self, key, *args, **kwargs):
+            # Pages are only written by save(), so reportlab's own idea of
+            # "this page" is still the first one and every bookmark went there.
+            from reportlab.pdfbase.pdfdoc import PDFObjectReference
+            dest = canvas.Canvas.bookmarkPage(self, key, *args, **kwargs)
+            number = len(self._saved_page_states) + 1
+            dest.setPage(PDFObjectReference(f'Page{number}'))
+            self._section_pages.setdefault(key, number)
+            return dest
+
+        def contents_line(self, y, key, title):
+            """One entry of the contents list; save() adds its page number."""
+            self.drawString(60, y, _pdf_fit(title, 450, "Helvetica", 10.5))
+            self._contents_slots.append((key, y, min(515, 66 + _pdf_text_width(_pdf_fit(title, 450, "Helvetica", 10.5), "Helvetica", 10.5))))
+            self.linkRect('', key, (50, y - 4, 550, y + 11), relative=0)
+
         def showPage(self):
             self._saved_page_states.append(dict(self.__dict__))
             self._startPage()
@@ -6039,6 +6273,16 @@ def _numbered_canvas_class(header=None):
             total = len(self._saved_page_states)
             for number, state in enumerate(self._saved_page_states, start=1):
                 self.__dict__.update(state)
+                self._pending_section = None
+                for key, slot_y, start in self._contents_slots if number == 1 else ():
+                    self.setFont("Helvetica", 10.5)
+                    self.setFillColorRGB(0, 0, 0)
+                    self.drawRightString(550, slot_y, str(self._section_pages.get(key, '')))
+                    self.setStrokeColorRGB(0.7, 0.7, 0.7)
+                    self.setLineWidth(0.6)
+                    self.setDash(1, 3)
+                    self.line(start, slot_y + 1, 532, slot_y + 1)
+                    self.setDash()
                 self.setFont("Helvetica", 8)
                 self.setFillColorRGB(0.45, 0.45, 0.45)
                 self.drawString(50, 30, footer_left)
@@ -6049,20 +6293,72 @@ def _numbered_canvas_class(header=None):
 
     return _NumberedCanvas
 
-def _draw_pdf_fixed_contents_page(c, entries):
-    """Simpler counterpart to _draw_pdf_contents_page for the DFIR/Police
-    templates below, which have a fixed section list (no per-section
-    sections dict to check) - entries is just the final ordered list of
-    section titles to print, already resolved by the caller (e.g.
-    conditionally including "Exhibits" only when there are attachments)."""
-    y = 700
+def _start_pdf_report(pdf_path, header, title):
+    """The canvas with the title block drawn. The station's own header text
+    and logo are added to the fixed title, never in place of it."""
+    from reportlab.lib.pagesizes import letter
+    c = _numbered_canvas_class(header)(pdf_path, pagesize=letter)
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(50, 750, title)
+    branding = header.get('branding', {})
+    title_bottom = 740
+    header_text = (branding.get('header_text') or '').strip()
+    if header_text:
+        c.setFont("Helvetica", 10)
+        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
+        title_bottom = 720
+    logo_path = branding.get('logo_path') or ''
+    if logo_path and os.path.exists(logo_path):
+        try:
+            from reportlab.lib.utils import ImageReader
+            c.drawImage(ImageReader(logo_path), 470, 725, width=80, height=40, preserveAspectRatio=True, anchor='ne')
+        except Exception:
+            pass
+    c.setLineWidth(1)
+    c.line(50, title_bottom, 550, title_bottom)
+    return c, title_bottom
+
+
+NARRATIVES_OMITTED_NOTE = "Not written by the examiner, so left out: "
+
+
+def _section(key, title, draw, page_break=False, written=True, contents=None):
+    """One part of a report. draw(y) returns the y below it. written False
+    leaves it out and names it on the contents page (2026-12-29: each empty
+    heading used to be printed with "(Not provided)" under it). contents is a
+    longer name for the contents list alone."""
+    return {"key": key, "title": title, "draw": draw, "page_break": page_break, "written": written, "contents": contents}
+
+
+def _finish_pdf_report(c, top, sections):
+    """Contents list under the title, then every section, then the page
+    numbers. The list is clickable, and so is the PDF's own outline."""
+    shown = [s for s in sections if s["written"]]
+    omitted = [s["title"] for s in sections if not s["written"]]
+    y = top - 30
     c.setFont("Helvetica-Bold", 13)
     c.drawString(50, y, "Report Contents")
-    y -= 25
-    c.setFont("Helvetica", 10.5)
-    for i, entry in enumerate(entries, start=1):
-        c.drawString(60, y, f"{i}.  {entry}")
-        y -= 18
+    y -= 22
+    step = 17 if len(shown) <= 24 else 14
+    for i, section in enumerate(shown, start=1):
+        c.setFont("Helvetica", 10.5)
+        c.contents_line(y, section["key"], f"{i}.  {section['contents'] or section['title']}")
+        y -= step
+    if omitted:
+        y -= 4
+        c.setFillColorRGB(0.4, 0.4, 0.4)
+        y = _draw_pdf_wrapped_text(c, y, NARRATIVES_OMITTED_NOTE + ", ".join(omitted) + ".", x=60, size=8.5, leading=11)
+        c.setFillColorRGB(0, 0, 0)
+    y -= 12
+    for i, section in enumerate(shown):
+        if section["page_break"] and y < 745:
+            c.showPage()
+            y = 750
+        c.begin_section(section["key"], section["title"])
+        y = section["draw"](y)
+        c.end_section()
+    c.save()
+
 
 # Registry of selectable report shapes (Settings > Case & Reporting sets a
 # station default; the Export pane can override it per-export). Only used
@@ -6118,20 +6414,10 @@ REPORT_TEMPLATES = {
 #                        the case has zero acquisition/recovery events,
 #                        regardless of whether it's enabled - there is
 #                        nothing to show either way.
-#   force_page_break   - the registry-driven draw loop unconditionally
-#                        starts this block on a fresh page (unless it's the
-#                        very first block rendered, which is already on one)
-#                        rather than trusting the block's own drawer to be
-#                        pagination-safe at an arbitrary position. Needed
-#                        because _draw_pdf_header ignores its y argument
-#                        entirely (always draws at a hardcoded y=730) and
-#                        _draw_pdf_job_section (the per-event acquisition
-#                        loop's first event) has no internal pagination
-#                        guard at all - both are safe today only because
-#                        case_info/acquisition_method are always drawn in a
-#                        fixed, page-fresh position; a reordered custom
-#                        template could otherwise silently overlap/clip
-#                        content.
+#   force_page_break   - starts this block on a fresh page, for the long
+#                        blocks that read better from the top. Every drawer
+#                        guards its own pagination, so this is about reading,
+#                        not about safety.
 #   remappable         - whether a custom template can point this block at a
 #                        different narrative field than its own default (see
 #                        NARRATIVE_BLOCK_FIELD_MAP below and source_field in
@@ -6271,6 +6557,9 @@ def _html_glossary(anchor_id=None, title="Glossary"):
 
 REPORT_SECTION_BLOCKS = [
     {"key": "case_info", "default_title": "Case Information",
+     "in_legacy_default": True, "requires_events": False, "force_page_break": False, "remappable": False},
+    # Headline figures, what stands out and activity over time (2026-12-29).
+    {"key": "overview", "default_title": "Case at a Glance",
      "in_legacy_default": True, "requires_events": False, "force_page_break": True, "remappable": False},
     {"key": "executive_summary", "default_title": "Executive Summary",
      "in_legacy_default": True, "requires_events": False, "force_page_break": False, "remappable": True},
@@ -6282,7 +6571,7 @@ REPORT_SECTION_BLOCKS = [
     {"key": "evidence_inventory", "default_title": "Evidence Inventory",
      "in_legacy_default": True, "requires_events": True, "force_page_break": False, "remappable": False},
     {"key": "acquisition_method", "default_title": "Acquisition Method",
-     "in_legacy_default": True, "requires_events": True, "force_page_break": True, "remappable": False},
+     "in_legacy_default": True, "requires_events": True, "force_page_break": False, "remappable": False},
     {"key": "forensic_analysis", "default_title": "Forensic Analysis / Steps Taken (Case Notes)",
      "in_legacy_default": True, "requires_events": False, "force_page_break": False, "remappable": False},
     {"key": "relevant_findings", "default_title": "Relevant Findings",
@@ -6339,6 +6628,9 @@ REPORT_SECTION_BLOCKS = [
     # below, like geolocation and analysis_results - a case with no comms or
     # GPS should not grow an empty section, and an existing caller that omits
     # the key must keep getting its current output.
+    # Charts, maps and top lists drawn from the parsed records (2026-12-29).
+    {"key": "activity_analysis", "default_title": "Activity Analysis",
+     "in_legacy_default": True, "requires_events": False, "force_page_break": True, "remappable": False},
     {"key": "pattern_of_life", "default_title": "Pattern of Life: Contact Correlation & Location Activity",
      "in_legacy_default": True, "requires_events": False, "force_page_break": True, "remappable": False},
     # What the analysis tools actually found, and what the examiner flagged
@@ -6444,12 +6736,13 @@ FEATURE_MODULES = {
 # avoid. Its own <input> starting unchecked is what keeps it off in practice.
 # Decided 2026-11-20 (tasks.md D16): keep it that way; pinned by
 # tests/test_geolocation_legacy_default.py.
-LEGACY_SECTIONS_OFF_WHEN_UNSPECIFIED = {"analysis_results", "pattern_of_life", "signoff", "key_findings", "glossary"}
+LEGACY_SECTIONS_OFF_WHEN_UNSPECIFIED = {"analysis_results", "pattern_of_life", "signoff", "key_findings", "glossary",
+                                        "overview", "activity_analysis"}
 # The same rule for a custom template saved without one of these keys
 # (_custom_report_template_from_payload): an opt-in block a caller never sent
 # is filled in disabled, not enabled. Only blocks added from 2026-10-03 on -
 # widening it would change what re-saving an existing template produces.
-CUSTOM_TEMPLATE_BLOCKS_OFF_WHEN_OMITTED = {"signoff", "key_findings", "glossary"}
+CUSTOM_TEMPLATE_BLOCKS_OFF_WHEN_OMITTED = {"signoff", "key_findings", "glossary", "overview", "activity_analysis"}
 
 def _expand_legacy_sections_dict(sections_dict):
     """Converts the plain sections:{key: bool} dict (today's Export-modal
@@ -6516,6 +6809,11 @@ def _resolve_section_order(mode, sections_dict, custom_record, event_count):
         raw = _expand_legacy_sections_dict(sections_dict)
     return [e for e in raw if not _REPORT_SECTION_BLOCK_MAP[e["key"]]["requires_events"] or event_count > 0]
 
+def _is_written(entry, header):
+    """False for a free-text section the examiner left empty."""
+    return entry["key"] not in NARRATIVE_BLOCK_FIELD_MAP or bool(str(header.get(entry.get("source_field")) or '').strip())
+
+
 def _resolve_template_ref(value, cfg):
     """Single source of truth for turning a 'template' string (from an
     export request or a saved station default) into what to actually
@@ -6543,43 +6841,9 @@ def _resolve_template_ref(value, cfg):
         raise ValueError(f"Selected custom template '{template_id}' no longer exists.")
     return 'standard', None
 
-def _build_pdf_report_standard(pdf_path, header, events, urls, files, audit_entries, case_notes, resolved_sections, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, custody_log=None, case_folder=None, include_timeline_previews=False, attachment_files=None, hash_status_by_event=None, analysis_findings=None):
-    from reportlab.lib.pagesizes import letter
-
-    c = _numbered_canvas_class(header)(pdf_path, pagesize=letter)
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(50, 750, "PI FORENSICS SUITE ACQUISITION AUDIT REPORT")
-
-    # Station branding (Settings > Case & Reporting) renders as an ADDED
-    # subtitle line and/or a small top-right logo, never replacing the
-    # fixed title above - keeps every report immediately recognizable as
-    # coming from this app regardless of what a station has customized.
-    branding = header.get('branding', {})
-    title_bottom = 740
-    header_text = (branding.get('header_text') or '').strip()
-    if header_text:
-        c.setFont("Helvetica", 10)
-        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
-        title_bottom = 720
-    logo_path = branding.get('logo_path') or ''
-    if logo_path and os.path.exists(logo_path):
-        try:
-            from reportlab.lib.utils import ImageReader
-            c.drawImage(ImageReader(logo_path), 470, 725, width=80, height=40, preserveAspectRatio=True, anchor='ne')
-        except Exception:
-            pass
-
-    c.setLineWidth(1)
-    c.line(50, title_bottom, 550, title_bottom)
-
-    # Report Contents gets its own page, right after the title - so the
-    # title page reads as a title page and the outline reads as an outline,
-    # rather than blending into the Case Information that follows.
-    c.showPage()
+def _build_pdf_report_standard(pdf_path, header, events, urls, files, audit_entries, case_notes, resolved_sections, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, custody_log=None, case_folder=None, include_timeline_previews=False, attachment_files=None, hash_status_by_event=None, analysis_findings=None, insights=None):
+    c, top = _start_pdf_report(pdf_path, header, "PI FORENSICS SUITE ACQUISITION AUDIT REPORT")
     has_exhibits = bool(urls or files)
-    _draw_pdf_contents_page(c, resolved_sections, len(events), has_exhibits=has_exhibits)
-    c.showPage()
-    y = 750
 
     # Per-key dispatch table - each entry knows how to draw its own block
     # given the current y and its (possibly custom) title. Built fresh per
@@ -6592,7 +6856,10 @@ def _build_pdf_report_standard(pdf_path, header, events, urls, files, audit_entr
     # single uniform dispatch[key](y, title, field) with no per-block
     # special-casing.
     dispatch = {
-        "case_info": lambda y, title, field: _draw_pdf_header(c, header, title=title),
+        "case_info": lambda y, title, field: _draw_pdf_header(c, header, title=title, y=y),
+        "overview": lambda y, title, field: _draw_pdf_blocks(c, y, title, _overview_content(
+            insights, events, hash_status_by_event, analysis_findings, header.get('key_events'))),
+        "activity_analysis": lambda y, title, field: _draw_pdf_blocks(c, y, title, activity_blocks(insights)),
         "executive_summary": lambda y, title, field: _draw_pdf_narrative_section(c, y, title, header.get(field)),
         "objectives": lambda y, title, field: _draw_pdf_narrative_section(c, y, title, header.get(field)),
         "evidence_inventory": lambda y, title, field: _draw_pdf_evidence_inventory(c, y, events, title=title, hash_status_by_event=hash_status_by_event),
@@ -6606,10 +6873,10 @@ def _build_pdf_report_standard(pdf_path, header, events, urls, files, audit_entr
         "attachments": lambda y, title, field: _draw_pdf_attachments(c, y, urls, files, title=title, captions=captions,
                                                                        tags_by_path=tags_by_path, analysis_by_path=analysis_by_path,
                                                                        exhibit_numbers=exhibit_numbers),
-        "analysis_results": lambda y, title, field: _draw_pdf_analysis_findings(c, y, analysis_findings, title=title),
+        "analysis_results": lambda y, title, field: _draw_pdf_analysis_findings(c, y, analysis_findings, title=title, insights=insights),
         "audit_trail": lambda y, title, field: _draw_pdf_audit_trail(c, y, audit_entries, title=title),
         "timeline": lambda y, title, field: _draw_pdf_timeline_block(c, y, events, title=title, case_folder=case_folder, include_previews=include_timeline_previews),
-        "geolocation": lambda y, title, field: _draw_pdf_geolocation_block(c, y, geo_data or [], title=title),
+        "geolocation": lambda y, title, field: _draw_pdf_geolocation_block(c, y, geo_data or [], title=title, insights=insights),
         "pattern_of_life": lambda y, title, field: _draw_pdf_pattern_of_life_block(c, y, case_folder, title=title, attachment_files=attachment_files),
         "custody_log": lambda y, title, field: _draw_pdf_custody_log_block(c, y, custody_log or [], title=title, exhibit_numbers=exhibit_numbers),
         "signoff": lambda y, title, field: _draw_pdf_signoff(c, y, header.get('examiner'), title=title),
@@ -6618,29 +6885,21 @@ def _build_pdf_report_standard(pdf_path, header, events, urls, files, audit_entr
         "glossary": lambda y, title, field: _draw_pdf_glossary(c, y, title=title),
     }
 
-    for i, entry in enumerate(resolved_sections):
-        key, title = entry["key"], entry["title"]
+    sections = []
+    for entry in resolved_sections:
+        key, title, field = entry["key"], entry["title"], entry.get("source_field")
         if key == "attachments" and not has_exhibits:
-            # Matches _build_html_toc()/the HTML draw loop - see
-            # _draw_pdf_contents_page()'s note on why the two formats must
+            # Matches _build_html_toc()/the HTML draw loop: both formats must
             # agree about which sections exist.
             continue
-        # Some blocks (case_info, acquisition_method) draw at a fixed
-        # y/page-fresh position internally and have no pagination guard of
-        # their own - safe today only because they're always drawn first,
-        # unsafe at an arbitrary custom-template position unless the loop
-        # itself forces a fresh page before them. See REPORT_SECTION_BLOCKS'
-        # force_page_break docstring.
-        if i > 0 and _REPORT_SECTION_BLOCK_MAP[key]["force_page_break"]:
-            c.showPage()
-            y = 750
-        c.bookmarkPage(key)
-        c.addOutlineEntry(title, key, level=0)
-        y = dispatch[key](y, title, entry.get("source_field"))
+        plural = "s" if len(events) != 1 else ""
+        sections.append(_section(
+            key, title, functools.partial(lambda k, t, f, y: dispatch[k](y, t, f), key, title, field),
+            page_break=_REPORT_SECTION_BLOCK_MAP[key]["force_page_break"], written=_is_written(entry, header),
+            contents=f"{title} ({len(events)} evidence item{plural})" if key == "acquisition_method" and events else None))
+    _finish_pdf_report(c, top, sections)
 
-    c.save()
-
-def _build_pdf_report_dfir(pdf_path, header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, analysis_findings=None):
+def _build_pdf_report_dfir(pdf_path, header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, analysis_findings=None, insights=None):
     """Fixed-structure DFIR Incident Report - no sections/job_fields dict,
     since a template's whole point is a defined shape. Reuses the same
     low-level drawing helpers the Standard template uses; only the section
@@ -6649,102 +6908,45 @@ def _build_pdf_report_dfir(pdf_path, header, events, urls, files, audit_entries,
     most sections reuse existing narrative fields under a different label
     for this template, only Indicators of Compromise and Containment/Next
     Steps are genuinely new fields)."""
-    from reportlab.lib.pagesizes import letter
+    c, top = _start_pdf_report(pdf_path, header, "DIGITAL FORENSICS AND INCIDENT RESPONSE REPORT")
 
-    c = _numbered_canvas_class(header)(pdf_path, pagesize=letter)
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(50, 750, "DIGITAL FORENSICS AND INCIDENT RESPONSE REPORT")
+    def narrative(key, title, field):
+        return _section(key, title, lambda y: _draw_pdf_narrative_section(c, y, title, header.get(field)),
+                        written=bool(str(header.get(field) or '').strip()))
 
-    branding = header.get('branding', {})
-    title_bottom = 740
-    header_text = (branding.get('header_text') or '').strip()
-    if header_text:
-        c.setFont("Helvetica", 10)
-        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
-        title_bottom = 720
-    logo_path = branding.get('logo_path') or ''
-    if logo_path and os.path.exists(logo_path):
-        try:
-            from reportlab.lib.utils import ImageReader
-            c.drawImage(ImageReader(logo_path), 470, 725, width=80, height=40, preserveAspectRatio=True, anchor='ne')
-        except Exception:
-            pass
-    c.setLineWidth(1)
-    c.line(50, title_bottom, 550, title_bottom)
+    def evidence(y):
+        # Evidence Acquired (2026-11-21): the DFIR report never listed the
+        # acquired evidence or its hashes at all.
+        if not events:
+            return _draw_pdf_narrative_section(c, y, "Evidence Acquired & Integrity Hashing", "No acquisitions are recorded in this case.")
+        return _draw_pdf_evidence_inventory(c, y, events, title="Evidence Acquired & Integrity Hashing",
+                                            hash_status_by_event=hash_status_by_event)
 
-    # Evidence Acquired (2026-11-21): the DFIR report never listed the acquired
-    # evidence or its hashes at all - `events` was accepted and unused - so a
-    # report on two imaged drives named neither drive nor any hash.
-    entries = ["Case Information", "Executive Summary", "Incident Overview & Scope",
-               "Evidence Acquired & Integrity Hashing",
-               "Incident Timeline", "Technical Analysis & Forensic Findings",
-               "Analysis Results", "Indicators of Compromise", "Containment, Eradication & Next Steps"]
-    has_exhibits = bool(urls or files)
-    if has_exhibits:
-        entries.append("Exhibits")
-    entries.append("Audit Trail")
+    sections = [
+        _section('case_info', "Case Information", lambda y: _draw_pdf_header(c, header, y=y)),
+        _section('overview', "Case at a Glance", lambda y: _draw_pdf_blocks(c, y, "Case at a Glance", _overview_content(
+            insights, events, hash_status_by_event, analysis_findings, header.get('key_events'))), page_break=True),
+        narrative('exec_summary', "Executive Summary", 'executive_summary'),
+        narrative('overview_scope', "Incident Overview & Scope", 'objectives'),
+        _section('evidence', "Evidence Acquired & Integrity Hashing", evidence),
+        _section('timeline', "Incident Timeline", lambda y: _draw_pdf_timeline_table(c, y, case_notes, title="Incident Timeline")),
+        narrative('technical_analysis', "Technical Analysis & Forensic Findings", 'findings_summary'),
+        _section('activity_analysis', "Activity Analysis",
+                 lambda y: _draw_pdf_blocks(c, y, "Activity Analysis", activity_blocks(insights)), page_break=True),
+        # The tool output behind the narrative above (2026-11-21, maintainer).
+        # The Police template deliberately stays without it.
+        _section('analysis_results', "Analysis Results", lambda y: _draw_pdf_analysis_findings(c, y, analysis_findings, insights=insights)),
+        narrative('iocs', "Indicators of Compromise", 'iocs'),
+        narrative('containment', "Containment, Eradication & Next Steps", 'recommendations_next_steps'),
+    ]
+    if urls or files:
+        sections.append(_section('exhibits', "Exhibits", lambda y: _draw_pdf_attachments(
+            c, y, urls, files, captions=captions, tags_by_path=tags_by_path, analysis_by_path=analysis_by_path,
+            exhibit_numbers=exhibit_numbers)))
+    sections.append(_section('audit_trail', "Audit Trail", lambda y: _draw_pdf_audit_trail(c, y, audit_entries)))
+    _finish_pdf_report(c, top, sections)
 
-    c.showPage()
-    _draw_pdf_fixed_contents_page(c, entries)
-    c.showPage()
-
-    c.bookmarkPage('case_info')
-    c.addOutlineEntry("Case Information", 'case_info', level=0)
-    y = _draw_pdf_header(c, header)
-
-    c.bookmarkPage('exec_summary')
-    c.addOutlineEntry("Executive Summary", 'exec_summary', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Executive Summary", header.get('executive_summary'))
-
-    c.bookmarkPage('overview_scope')
-    c.addOutlineEntry("Incident Overview & Scope", 'overview_scope', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Incident Overview & Scope", header.get('objectives'))
-
-    c.bookmarkPage('evidence')
-    c.addOutlineEntry("Evidence Acquired & Integrity Hashing", 'evidence', level=0)
-    if events:
-        y = _draw_pdf_evidence_inventory(c, y, events, title="Evidence Acquired & Integrity Hashing",
-                                         hash_status_by_event=hash_status_by_event)
-    else:
-        y = _draw_pdf_narrative_section(c, y, "Evidence Acquired & Integrity Hashing",
-                                        "No acquisitions are recorded in this case.")
-
-    c.bookmarkPage('timeline')
-    c.addOutlineEntry("Incident Timeline", 'timeline', level=0)
-    y = _draw_pdf_timeline_table(c, y, case_notes, title="Incident Timeline")
-
-    c.bookmarkPage('technical_analysis')
-    c.addOutlineEntry("Technical Analysis & Forensic Findings", 'technical_analysis', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Technical Analysis & Forensic Findings", header.get('findings_summary'))
-
-    # Analysis Results (2026-11-21, maintainer): the tool output - flagged items,
-    # keyword/IOC hits, parsed-artifact counts - behind the narrative above.
-    # The Police template deliberately stays without it.
-    c.bookmarkPage('analysis_results')
-    c.addOutlineEntry("Analysis Results", 'analysis_results', level=0)
-    y = _draw_pdf_analysis_findings(c, y, analysis_findings)
-
-    c.bookmarkPage('iocs')
-    c.addOutlineEntry("Indicators of Compromise", 'iocs', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Indicators of Compromise", header.get('iocs'))
-
-    c.bookmarkPage('containment')
-    c.addOutlineEntry("Containment, Eradication & Next Steps", 'containment', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Containment, Eradication & Next Steps", header.get('recommendations_next_steps'))
-
-    if has_exhibits:
-        c.bookmarkPage('exhibits')
-        c.addOutlineEntry("Exhibits", 'exhibits', level=0)
-        y = _draw_pdf_attachments(c, y, urls, files, captions=captions,
-                                   tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers)
-
-    c.bookmarkPage('audit_trail')
-    c.addOutlineEntry("Audit Trail", 'audit_trail', level=0)
-    y = _draw_pdf_audit_trail(c, y, audit_entries)
-
-    c.save()
-
-def _build_pdf_report_police(pdf_path, header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, custody_log=None):
+def _build_pdf_report_police(pdf_path, header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, custody_log=None, analysis_findings=None, insights=None):
     """Fixed-structure Forensics (Police) Report, modeled on the reference
     law-enforcement examination report. Reuses the same low-level drawing
     helpers as the other two templates - see the plan's field-mapping table
@@ -6760,86 +6962,51 @@ def _build_pdf_report_police(pdf_path, header, events, urls, files, audit_entrie
     the one still substituting an activity log for it. Both are now drawn,
     each under its own accurate heading, so a reader can tell a person-to-
     person handoff from an action taken in this software."""
-    from reportlab.lib.pagesizes import letter
+    c, top = _start_pdf_report(pdf_path, header, "POLICE FORENSICS INVESTIGATION REPORT")
 
-    c = _numbered_canvas_class(header)(pdf_path, pagesize=letter)
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(50, 750, "POLICE FORENSICS INVESTIGATION REPORT")
+    def narrative(key, title, field):
+        return _section(key, title, lambda y: _draw_pdf_narrative_section(c, y, title, header.get(field)),
+                        written=bool(str(header.get(field) or '').strip()))
 
-    branding = header.get('branding', {})
-    title_bottom = 740
-    header_text = (branding.get('header_text') or '').strip()
-    if header_text:
-        c.setFont("Helvetica", 10)
-        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
-        title_bottom = 720
-    logo_path = branding.get('logo_path') or ''
-    if logo_path and os.path.exists(logo_path):
-        try:
-            from reportlab.lib.utils import ImageReader
-            c.drawImage(ImageReader(logo_path), 470, 725, width=80, height=40, preserveAspectRatio=True, anchor='ne')
-        except Exception:
-            pass
-    c.setLineWidth(1)
-    c.line(50, title_bottom, 550, title_bottom)
+    def chain_of_custody(y):
+        y = _draw_pdf_evidence_inventory(c, y, events, title="Itemized Evidence & Integrity Hashing", hash_status_by_event=hash_status_by_event)
+        y = _draw_pdf_custody_log_block(c, y, custody_log or [], title="Physical Evidence Custody Log", exhibit_numbers=exhibit_numbers)
+        return _draw_pdf_audit_trail(c, y, audit_entries, title="Software Activity Log (actions taken in this application)")
 
-    has_exhibits = bool(urls or files)
-    entries = ["Administrative Information", "Executive Summary", "Case Background & Scope",
-               "Evidence Collection & Chain of Custody", "Forensic Methodology & Tools",
-               "Detailed Findings & Analysis", "Conclusion & Summary", "Sign-off & Signatures"]
-    if has_exhibits:
-        entries.append("Exhibits & Appendices")
+    def written(field):
+        return bool(str(header.get(field) or '').strip())
 
-    c.showPage()
-    _draw_pdf_fixed_contents_page(c, entries)
-    c.showPage()
+    def findings(y):
+        y = _draw_pdf_timeline_table(c, y, case_notes, title="Chronological Timeline of Events")
+        return _draw_pdf_narrative_section(c, y, "Artifact Analysis", header.get('findings_summary')) if written('findings_summary') else y
 
-    c.bookmarkPage('admin_info')
-    c.addOutlineEntry("Administrative Information", 'admin_info', level=0)
-    y = _draw_pdf_header(c, header, title="Administrative Information")
+    def conclusion(y):
+        for title, field in (("Conclusion", 'conclusion'), ("Recommendations", 'recommendations_next_steps')):
+            if written(field):
+                y = _draw_pdf_narrative_section(c, y, title, header.get(field))
+        return y
 
-    c.bookmarkPage('exec_summary')
-    c.addOutlineEntry("Executive Summary", 'exec_summary', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Executive Summary", header.get('executive_summary'))
+    sections = [
+        _section('admin_info', "Administrative Information", lambda y: _draw_pdf_header(c, header, title="Administrative Information", y=y)),
+        _section('overview', "Case at a Glance", lambda y: _draw_pdf_blocks(c, y, "Case at a Glance", _overview_content(
+            insights, events, hash_status_by_event, analysis_findings, header.get('key_events'))), page_break=True),
+        narrative('exec_summary', "Executive Summary", 'executive_summary'),
+        narrative('background_scope', "Case Background & Scope", 'objectives'),
+        _section('evidence_coc', "Evidence Collection & Chain of Custody", chain_of_custody),
+        _section('methodology', "Forensic Methodology & Tools", lambda y: _draw_pdf_methodology_tools(c, y, events)),
+        _section('findings', "Detailed Findings & Analysis", findings),
+        _section('activity_analysis', "Activity Analysis",
+                 lambda y: _draw_pdf_blocks(c, y, "Activity Analysis", activity_blocks(insights)), page_break=True),
+        _section('conclusion', "Conclusion & Summary", conclusion, written=written('conclusion') or written('recommendations_next_steps')),
+        _section('signoff', "Sign-off & Signatures", lambda y: _draw_pdf_signoff(c, y, header['examiner'])),
+    ]
+    if urls or files:
+        sections.append(_section('exhibits', "Exhibits & Appendices", lambda y: _draw_pdf_attachments(
+            c, y, urls, files, captions=captions, tags_by_path=tags_by_path, analysis_by_path=analysis_by_path,
+            exhibit_numbers=exhibit_numbers)))
+    _finish_pdf_report(c, top, sections)
 
-    c.bookmarkPage('background_scope')
-    c.addOutlineEntry("Case Background & Scope", 'background_scope', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Case Background & Scope", header.get('objectives'))
-
-    c.bookmarkPage('evidence_coc')
-    c.addOutlineEntry("Evidence Collection & Chain of Custody", 'evidence_coc', level=0)
-    y = _draw_pdf_evidence_inventory(c, y, events, title="Itemized Evidence & Integrity Hashing", hash_status_by_event=hash_status_by_event)
-    y = _draw_pdf_custody_log_block(c, y, custody_log or [], title="Physical Evidence Custody Log",
-                                    exhibit_numbers=exhibit_numbers)
-    y = _draw_pdf_audit_trail(c, y, audit_entries, title="Software Activity Log (actions taken in this application)")
-
-    c.bookmarkPage('methodology')
-    c.addOutlineEntry("Forensic Methodology & Tools", 'methodology', level=0)
-    y = _draw_pdf_methodology_tools(c, y, events)
-
-    c.bookmarkPage('findings')
-    c.addOutlineEntry("Detailed Findings & Analysis", 'findings', level=0)
-    y = _draw_pdf_timeline_table(c, y, case_notes, title="Chronological Timeline of Events")
-    y = _draw_pdf_narrative_section(c, y, "Artifact Analysis", header.get('findings_summary'))
-
-    c.bookmarkPage('conclusion')
-    c.addOutlineEntry("Conclusion & Summary", 'conclusion', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Conclusion", header.get('conclusion'))
-    y = _draw_pdf_narrative_section(c, y, "Recommendations", header.get('recommendations_next_steps'))
-
-    c.bookmarkPage('signoff')
-    c.addOutlineEntry("Sign-off & Signatures", 'signoff', level=0)
-    y = _draw_pdf_signoff(c, y, header['examiner'])
-
-    if has_exhibits:
-        c.bookmarkPage('exhibits')
-        c.addOutlineEntry("Exhibits & Appendices", 'exhibits', level=0)
-        y = _draw_pdf_attachments(c, y, urls, files, captions=captions,
-                                   tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers)
-
-    c.save()
-
-def _build_pdf_report_caseuco(pdf_path, header, events, urls, files, audit_entries, case_notes, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, hash_status_by_event=None):
+def _build_pdf_report_caseuco(pdf_path, header, events, urls, files, audit_entries, case_notes, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, hash_status_by_event=None, analysis_findings=None, insights=None):
     """Fixed-structure report aligned with the CASE/UCO cyber-forensic
     ontology (caseontology.org) - Investigation, ObservableObject,
     InvestigativeAction, ProvenanceRecord, Analysis, Tool, Location. Reuses
@@ -6871,104 +7038,41 @@ def _build_pdf_report_caseuco(pdf_path, header, events, urls, files, audit_entri
     immediately before it - see _draw_pdf_acquisition_method's own
     docstring for why. Every other helper below already guards its own
     pagination internally."""
-    from reportlab.lib.pagesizes import letter
+    c, top = _start_pdf_report(pdf_path, header, "CASE/UCO CYBER-INVESTIGATION REPORT")
 
-    c = _numbered_canvas_class(header)(pdf_path, pagesize=letter)
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(50, 750, "CASE/UCO CYBER-INVESTIGATION REPORT")
+    def narrative(key, title, field):
+        return _section(key, title, lambda y: _draw_pdf_narrative_section(c, y, title, header.get(field)),
+                        written=bool(str(header.get(field) or '').strip()))
 
-    branding = header.get('branding', {})
-    title_bottom = 740
-    header_text = (branding.get('header_text') or '').strip()
-    if header_text:
-        c.setFont("Helvetica", 10)
-        c.drawString(50, 730, _pdf_fit(header_text, 410 if branding.get('logo_path') else 500, "Helvetica", 10))
-        title_bottom = 720
-    logo_path = branding.get('logo_path') or ''
-    if logo_path and os.path.exists(logo_path):
-        try:
-            from reportlab.lib.utils import ImageReader
-            c.drawImage(ImageReader(logo_path), 470, 725, width=80, height=40, preserveAspectRatio=True, anchor='ne')
-        except Exception:
-            pass
-    c.setLineWidth(1)
-    c.line(50, title_bottom, 550, title_bottom)
-
-    has_exhibits = bool(urls or files)
-    entries = ["Investigation Overview", "Investigation Focus & Scope", "Executive Summary",
-               "Observable Objects (Digital Evidence)", "Investigative Actions",
-               "Analysis & Analytic Results (Case Notes)", "Relevant Findings",
-               "Tools & Configured Tools", "Geolocation / Location Evidence", "Conclusion",
-               "Limitations & Data Handling Markings", "Provenance Record / Chain of Custody"]
-    if has_exhibits:
-        entries.append("Exhibits (Evidence Provenance Records)")
-    entries.append("Sign-off & Signatures")
-
-    c.showPage()
-    _draw_pdf_fixed_contents_page(c, entries)
-    c.showPage()
-
-    c.bookmarkPage('investigation_overview')
-    c.addOutlineEntry("Investigation Overview", 'investigation_overview', level=0)
-    y = _draw_pdf_header(c, header, title="Investigation Overview")
-
-    c.bookmarkPage('focus_scope')
-    c.addOutlineEntry("Investigation Focus & Scope", 'focus_scope', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Investigation Focus & Scope", header.get('objectives'))
-
-    c.bookmarkPage('exec_summary')
-    c.addOutlineEntry("Executive Summary", 'exec_summary', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Executive Summary", header.get('executive_summary'))
-
-    c.bookmarkPage('observable_objects')
-    c.addOutlineEntry("Observable Objects (Digital Evidence)", 'observable_objects', level=0)
-    y = _draw_pdf_evidence_inventory(c, y, events, title="Observable Objects (Digital Evidence)", hash_status_by_event=hash_status_by_event)
-
-    c.showPage()
-    y = 750
-    c.bookmarkPage('investigative_actions')
-    c.addOutlineEntry("Investigative Actions", 'investigative_actions', level=0)
-    y = _draw_pdf_acquisition_method(c, y, events, job_fields, title="Investigative Actions")
-
-    c.bookmarkPage('analysis_findings')
-    c.addOutlineEntry("Analysis & Analytic Results (Case Notes)", 'analysis_findings', level=0)
-    y = _draw_pdf_case_notes(c, y, case_notes, title="Analysis & Analytic Results (Case Notes)", exhibit_numbers=exhibit_numbers)
-
-    c.bookmarkPage('relevant_findings')
-    c.addOutlineEntry("Relevant Findings", 'relevant_findings', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Relevant Findings", header.get('findings_summary'))
-
-    c.bookmarkPage('tools')
-    c.addOutlineEntry("Tools & Configured Tools", 'tools', level=0)
-    y = _draw_pdf_methodology_tools(c, y, events, title="Tools & Configured Tools")
-
-    c.bookmarkPage('geolocation')
-    c.addOutlineEntry("Geolocation / Location Evidence", 'geolocation', level=0)
-    y = _draw_pdf_geolocation_block(c, y, geo_data or [], title="Geolocation / Location Evidence")
-
-    c.bookmarkPage('conclusion')
-    c.addOutlineEntry("Conclusion", 'conclusion', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Conclusion", header.get('conclusion'))
-
-    c.bookmarkPage('limitations')
-    c.addOutlineEntry("Limitations & Data Handling Markings", 'limitations', level=0)
-    y = _draw_pdf_narrative_section(c, y, "Limitations & Data Handling Markings", header.get('limitations'))
-
-    c.bookmarkPage('provenance_coc')
-    c.addOutlineEntry("Provenance Record / Chain of Custody", 'provenance_coc', level=0)
-    y = _draw_pdf_audit_trail(c, y, audit_entries, title="Provenance Record / Chain of Custody")
-
-    if has_exhibits:
-        c.bookmarkPage('exhibits')
-        c.addOutlineEntry("Exhibits (Evidence Provenance Records)", 'exhibits', level=0)
-        y = _draw_pdf_attachments(c, y, urls, files, title="Exhibits (Evidence Provenance Records)", captions=captions,
-                                   tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers)
-
-    c.bookmarkPage('signoff')
-    c.addOutlineEntry("Sign-off & Signatures", 'signoff', level=0)
-    y = _draw_pdf_signoff(c, y, header['examiner'])
-
-    c.save()
+    sections = [
+        _section('investigation_overview', "Investigation Overview", lambda y: _draw_pdf_header(c, header, title="Investigation Overview", y=y)),
+        _section('overview', "Case at a Glance", lambda y: _draw_pdf_blocks(c, y, "Case at a Glance", _overview_content(
+            insights, events, hash_status_by_event, analysis_findings, header.get('key_events'))), page_break=True),
+        narrative('focus_scope', "Investigation Focus & Scope", 'objectives'),
+        narrative('exec_summary', "Executive Summary", 'executive_summary'),
+        _section('observable_objects', "Observable Objects (Digital Evidence)", lambda y: _draw_pdf_evidence_inventory(
+            c, y, events, title="Observable Objects (Digital Evidence)", hash_status_by_event=hash_status_by_event)),
+        _section('investigative_actions', "Investigative Actions", lambda y: _draw_pdf_acquisition_method(
+            c, y, events, job_fields, title="Investigative Actions")),
+        _section('analysis_findings', "Analysis & Analytic Results (Case Notes)", lambda y: _draw_pdf_case_notes(
+            c, y, case_notes, title="Analysis & Analytic Results (Case Notes)", exhibit_numbers=exhibit_numbers)),
+        narrative('relevant_findings', "Relevant Findings", 'findings_summary'),
+        _section('activity_analysis', "Activity Analysis",
+                 lambda y: _draw_pdf_blocks(c, y, "Activity Analysis", activity_blocks(insights)), page_break=True),
+        _section('tools', "Tools & Configured Tools", lambda y: _draw_pdf_methodology_tools(c, y, events, title="Tools & Configured Tools")),
+        _section('geolocation', "Geolocation / Location Evidence", lambda y: _draw_pdf_geolocation_block(
+            c, y, geo_data or [], title="Geolocation / Location Evidence", insights=insights)),
+        narrative('conclusion', "Conclusion", 'conclusion'),
+        narrative('limitations', "Limitations & Data Handling Markings", 'limitations'),
+        _section('provenance_coc', "Provenance Record / Chain of Custody", lambda y: _draw_pdf_audit_trail(
+            c, y, audit_entries, title="Provenance Record / Chain of Custody")),
+    ]
+    if urls or files:
+        sections.append(_section('exhibits', "Exhibits (Evidence Provenance Records)", lambda y: _draw_pdf_attachments(
+            c, y, urls, files, title="Exhibits (Evidence Provenance Records)", captions=captions, tags_by_path=tags_by_path, analysis_by_path=analysis_by_path,
+            exhibit_numbers=exhibit_numbers)))
+    sections.append(_section('signoff', "Sign-off & Signatures", lambda y: _draw_pdf_signoff(c, y, header['examiner'])))
+    _finish_pdf_report(c, top, sections)
 
 def _embed_file_into_html(file_path, caption=None, exhibit_number=None, category=None, tags=None, analysis_summary=None):
     """HTML counterpart to _embed_file_into_pdf - shared by Exhibits (case
@@ -7157,7 +7261,7 @@ def _html_leaflet_assets_block():
         return ''
     return f'<style>{css}</style><script>{js}</script>'
 
-def _html_geolocation_block(kml_data, title="Geolocation / GPS Evidence", anchor_id=None):
+def _html_geolocation_block(kml_data, title="Geolocation / GPS Evidence", anchor_id=None, insights=None):
     """HTML counterpart to _draw_pdf_geolocation_block - a real interactive
     Leaflet map (live OSM tiles only; no offline-cache fallback attempt,
     since this exported file may be reopened completely disconnected from
@@ -7175,7 +7279,7 @@ def _html_geolocation_block(kml_data, title="Geolocation / GPS Evidence", anchor
     parts = [f'<h2{id_attr}>{esc(title)}</h2>']
 
     if not kml_data:
-        parts.append('<p class="muted">No geolocation (KML) evidence with GPS placemarks found for this case.</p>')
+        parts.append(f'<p class="muted">{esc(_no_location_files_note(insights))}</p>')
         return ''.join(parts)
 
     for i, entry in enumerate(kml_data):
@@ -7371,33 +7475,28 @@ def _html_signoff(examiner, anchor_id=None, title="Sign-off & Signatures"):
 
 def _html_narrative_block(title, text, anchor_id=None):
     esc = html.escape
-    text = (text or '').strip()
-    body = f'<span style="white-space:pre-wrap;">{esc(text)}</span>' if text else '<span class="muted">(Not provided)</span>'
+    text = str(text or '').strip()
+    if not text:
+        return ''  # named under the contents list instead, as in the PDF
+    body = f'<span style="white-space:pre-wrap;">{esc(text)}</span>'
     id_attr = f' id="{esc(anchor_id)}"' if anchor_id else ''
     return f'<h2{id_attr}>{esc(title)}</h2><p>{body}</p>'
 
-def _build_html_toc(resolved_sections, has_exhibits):
-    """Mirrors the PDF's Report Contents page - a plain section list, but as
-    real anchor links since HTML doesn't have the PDF's single-pass-render
-    page-number problem to work around. resolved_sections is the same
-    already-filtered/ordered list the draw loop below consumes (see
-    _resolve_section_order) - the one condition not modeled there, since
-    it's a property of this specific export's data rather than a fixed
-    property of the block itself, is 'attachments': skipped here (and in
-    the draw loop) when there's nothing to attach, matching this section's
-    pre-existing behavior."""
+def _html_contents(entries):
+    """entries: [(anchor, title, written)]. The PDF's contents list as links."""
     esc = html.escape
-    entries = []
-    for entry in resolved_sections:
-        if entry["key"] == "attachments" and not has_exhibits:
-            continue
-        anchor = "sec-" + entry["key"].replace("_", "-")
-        entries.append((anchor, esc(entry["title"])))
+    items = ''.join(f'<li><a href="#{esc(anchor)}">{esc(title)}</a></li>' for anchor, title, written in entries if written)
+    omitted = ', '.join(title for _, title, written in entries if not written)
+    note = f'<p class="muted">{esc(NARRATIVES_OMITTED_NOTE + omitted)}.</p>' if omitted else ''
+    return f'<nav class="toc"><h2>Report Contents</h2><ol>{items}</ol>{note}</nav>' if items or note else ''
 
-    if not entries:
-        return ''
-    items = ''.join(f'<li><a href="#{anchor}">{label}</a></li>' for anchor, label in entries)
-    return f'<nav class="toc"><h2>Report Contents</h2><ol>{items}</ol></nav>'
+
+def _build_html_toc(resolved_sections, has_exhibits, header=None):
+    """The contents of a Standard or custom report, from the same resolved
+    list the draw loop uses."""
+    return _html_contents([("sec-" + e["key"].replace("_", "-"), e["title"], header is None or _is_written(e, header))
+                           for e in resolved_sections if not (e["key"] == "attachments" and not has_exhibits)])
+
 
 def _html_evidence_inventory_table(events, title="Evidence Inventory", anchor_id=None, hash_status_by_event=None):
     """HTML counterpart to _draw_pdf_evidence_inventory - shared by all
@@ -7504,18 +7603,17 @@ def _html_audit_trail_block(audit_entries, anchor_id=None, title="Case Activity 
                      f'case - the full log is in Settings &gt; Security (Station Audit Log).</p>')
     if audit_entries:
         parts.append('<table><tr><th>Timestamp</th><th>Action</th><th>Details</th></tr>')
-        for entry in audit_entries:
+        for when, action, lines, repeats in _audit_groups(audit_entries):
             details_html = ''.join(
-                f'<div class="{"step" if line.startswith(" ") else ""}">{esc(line.strip())}</div>'
-                for line in _audit_detail_lines(entry))
-            action = esc(str(entry.get("action", ""))).replace('_', '_<wbr>')
-            parts.append(f'<tr><td class="when">{esc(str(entry.get("timestamp", "")))}</td><td class="id">{action}</td><td>{details_html}</td></tr>')
+                f'<div class="{"step" if line.startswith(" ") else ""}">{esc(line.strip())}</div>' for line in lines)
+            action = esc(action).replace('_', '_<wbr>') + esc(repeats)
+            parts.append(f'<tr><td class="when">{esc(when)}</td><td class="id">{action}</td><td>{details_html}</td></tr>')
         parts.append('</table>')
     else:
         parts.append('<p class="muted">No activity log entries found for this case.</p>')
     return ''.join(parts)
 
-def _html_analysis_findings_block(findings, anchor_id=None, title="Analysis Results"):
+def _html_analysis_findings_block(findings, anchor_id=None, title="Analysis Results", insights=None):
     """What this app's own analysis tools found, and what the examiner flagged
     (2026-09-16). See collect_case_analysis_findings() for why this had no
     report section at all until now.
@@ -7587,7 +7685,9 @@ def _html_analysis_findings_block(findings, anchor_id=None, title="Analysis Resu
 
     artifacts = findings.get('parsed_artifacts') or []
     parts.append('<h3>Parsed Artifacts</h3>')
-    if artifacts:
+    if artifacts and insights:
+        parts.append(_html_table(_artifact_type_table(insights)))
+    elif artifacts:
         parts.append('<table><tr><th>Artifact Type</th><th>Records</th></tr>')
         for art in artifacts:
             label = PARSED_ARTIFACT_TYPE_LABELS.get(art.get('artifact_type'), art.get('artifact_type', ''))
@@ -7672,8 +7772,62 @@ def _html_report_style_block():
         '.toc li{margin:.25em 0;}'
         '.toc a{color:#1a4d8f;text-decoration:none;}'
         '.toc a:hover{text-decoration:underline;}'
+        'figure{margin:1.2em 0;}figure h3,figure p{margin:0 0 .3em;}figure svg{margin-top:.4em;}'
+        'svg.chart{display:block;width:100%;height:auto;font-family:Arial,Helvetica,sans-serif;}svg.narrow{display:none;}'
+        'svg.chart path:hover,svg.chart circle:hover{filter:brightness(.85);}'
+        'ul.facts{list-style:none;padding:0;margin:.4em 0;}'
+        'ul.facts li{border-left:4px solid #c2c2c2;padding:.15em 0 .15em .7em;margin:.35em 0;}'
+        'ul.facts li.warn{border-color:#fbb315;}ul.facts li.bad{border-color:#dc3c3d;font-weight:bold;}'
+        'td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}'
+        'td.date{white-space:nowrap;}'
+        'tr.group th{background:#f1f3f5;}'
+        'table.data thead th,table.long>tbody>tr:first-child>th{background:#e9ecef;}'
+        '.tools{display:flex;flex-wrap:wrap;gap:.5em;align-items:center;margin:.5em 0;font-size:.85em;}'
+        '.tools input,.tools button{font:inherit;padding:.45em .6em;border:1px solid #8a8a8a;border-radius:4px;background:#fff;color:#111;}'
+        '.tools input{flex:1 1 12em;max-width:20em;}.tools button{cursor:pointer;}'
+        '@media screen and (max-width:640px){svg.wide{display:none;}svg.narrow{display:block;}td{min-width:5em;}}'
+        '@media screen and (min-width:641px){table.data thead th,table.long>tbody>tr:first-child>th{position:sticky;top:0;}}'
+        '@media print{body{max-width:none;margin:0;}.tools{display:none;}figure,.job,.attach-item,tr{break-inside:avoid;}'
+        'h2,h3{break-after:avoid;}thead{display:table-header-group;}}'
         '</style>'
     )
+
+
+def _html_report_script_block():
+    """A filter box and a CSV button for every long table. The report reads
+    the same without it, and it asks nothing of any server."""
+    return """<script>(function(){
+document.querySelectorAll('table').forEach(function(table,n){
+  var rows=[].slice.call(table.rows),head=rows[0];
+  if(rows.length<16||!head||head.querySelector('td'))return;
+  table.classList.add('long');
+  var body=rows.slice(1),bar=document.createElement('div'),box=document.createElement('input'),
+      save=document.createElement('button'),count=document.createElement('span');
+  bar.className='tools';box.type='search';box.placeholder='Filter this table';box.setAttribute('aria-label','Filter this table');
+  save.type='button';save.textContent='Save as CSV';count.setAttribute('role','status');
+  bar.appendChild(box);bar.appendChild(save);bar.appendChild(count);table.parentNode.insertBefore(bar,table);
+  function data(){return body.filter(function(r){return !r.classList.contains('group');});}
+  function show(){
+    var words=box.value.toLowerCase().split(/\\s+/).filter(Boolean),shown=0,group=null,any=false;
+    body.forEach(function(r){
+      if(r.classList.contains('group')){if(group)group.hidden=!any;group=r;any=false;return;}
+      var text=r.textContent.toLowerCase(),ok=words.every(function(w){return text.indexOf(w)>=0;});
+      r.hidden=!ok;if(ok){shown++;any=true;}
+    });
+    if(group)group.hidden=!any;
+    count.textContent=shown.toLocaleString()+' of '+data().length.toLocaleString()+' rows';
+  }
+  box.addEventListener('input',show);show();
+  save.addEventListener('click',function(){
+    function cell(c){var v=c.innerText.trim();if(/^[=+@\\t]|^-(?![\\d.])/.test(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"';}
+    var out=[head].concat(data().filter(function(r){return !r.hidden;}));
+    var csv='\\ufeff'+out.map(function(r){return [].map.call(r.cells,cell).join(',');}).join('\\r\\n');
+    var a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+    var h=table;while(h&&!/^H[123]$/.test(h.tagName))h=h.previousElementSibling||h.parentElement;
+    a.download=((h?h.textContent:'table').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_|_$/g,'')||'table')+'.csv';
+    document.body.appendChild(a);a.click();a.remove();
+  });
+});})();</script>"""
 
 # Schemes an exported report is willing to make CLICKABLE. Deliberately an
 # allowlist, not a javascript:-blocklist - data:, vbscript: and any future
@@ -7835,7 +7989,7 @@ def _html_case_notes_block(case_notes, anchor_id=None, title="Forensic Analysis 
         parts.append('</div>')
     return ''.join(parts)
 
-def _build_html_report_standard(header, events, urls, files, audit_entries, case_notes, resolved_sections, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, custody_log=None, case_folder=None, include_timeline_previews=False, attachment_files=None, hash_status_by_event=None, analysis_findings=None):
+def _build_html_report_standard(header, events, urls, files, audit_entries, case_notes, resolved_sections, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, custody_log=None, case_folder=None, include_timeline_previews=False, attachment_files=None, hash_status_by_event=None, analysis_findings=None, insights=None):
     """Self-contained HTML report - every value is escaped since it may
     contain examiner-entered text or evidence-derived strings (filenames,
     device paths) that this file could later be reopened/served from disk.
@@ -7858,12 +8012,15 @@ def _build_html_report_standard(header, events, urls, files, audit_entries, case
         _html_report_branding_header(header, "Pi Forensics Suite Acquisition Audit Report"),
     ]
 
-    parts.append(_build_html_toc(resolved_sections, has_exhibits))
+    parts.append(_build_html_toc(resolved_sections, has_exhibits, header))
 
     # See the PDF builder's own dispatch dict for why every lambda takes a
     # uniform (anchor, title, field) signature even when it ignores `field`.
     dispatch = {
         "case_info": lambda anchor, title, field: _html_case_info_block(header, len(events), anchor_id=anchor, title=title),
+        "overview": lambda anchor, title, field: _html_blocks(title, _overview_content(
+            insights, events, hash_status_by_event, analysis_findings, header.get('key_events')), anchor),
+        "activity_analysis": lambda anchor, title, field: _html_blocks(title, activity_blocks(insights), anchor),
         "executive_summary": lambda anchor, title, field: _html_narrative_block(title, header.get(field), anchor),
         "objectives": lambda anchor, title, field: _html_narrative_block(title, header.get(field), anchor),
         "evidence_inventory": lambda anchor, title, field: _html_evidence_inventory_table(events, title=title, anchor_id=anchor, hash_status_by_event=hash_status_by_event),
@@ -7877,10 +8034,10 @@ def _build_html_report_standard(header, events, urls, files, audit_entries, case
         "attachments": lambda anchor, title, field: _html_exhibits_block(urls, files, anchor_id=anchor, title=title, captions=captions,
                                                                            tags_by_path=tags_by_path, analysis_by_path=analysis_by_path,
                                                                            exhibit_numbers=exhibit_numbers),
-        "analysis_results": lambda anchor, title, field: _html_analysis_findings_block(analysis_findings, anchor_id=anchor, title=title),
+        "analysis_results": lambda anchor, title, field: _html_analysis_findings_block(analysis_findings, anchor_id=anchor, title=title, insights=insights),
         "audit_trail": lambda anchor, title, field: _html_audit_trail_block(audit_entries, anchor_id=anchor, title=title),
         "timeline": lambda anchor, title, field: _html_timeline_block(events, title=title, anchor_id=anchor, case_folder=case_folder, include_previews=include_timeline_previews),
-        "geolocation": lambda anchor, title, field: _html_geolocation_block(geo_data or [], title=title, anchor_id=anchor),
+        "geolocation": lambda anchor, title, field: _html_geolocation_block(geo_data or [], title=title, anchor_id=anchor, insights=insights),
         "pattern_of_life": lambda anchor, title, field: _html_pattern_of_life_block(case_folder, title=title, anchor_id=anchor, attachment_files=attachment_files),
         "custody_log": lambda anchor, title, field: _html_custody_log_block(custody_log or [], anchor_id=anchor, title=title, exhibit_numbers=exhibit_numbers),
         "signoff": lambda anchor, title, field: _html_signoff(header.get('examiner'), anchor_id=anchor, title=title),
@@ -7896,19 +8053,23 @@ def _build_html_report_standard(header, events, urls, files, audit_entries, case
         anchor = "sec-" + key.replace("_", "-")
         parts.append(dispatch[key](anchor, title, entry.get("source_field")))
 
-    parts.append('</body></html>')
+    parts.append(_html_report_script_block() + '</body></html>')
     return ''.join(parts)
 
-def _build_html_report_dfir(header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, analysis_findings=None):
+def _build_html_report_dfir(header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, analysis_findings=None, insights=None):
     """HTML counterpart to _build_pdf_report_dfir - same fixed section list,
     same reused data sources, see that function's docstring."""
     esc = html.escape
     has_exhibits = bool(urls or files)
+    has = lambda field: bool(str(header.get(field) or '').strip())
+    written = {'sec-exec-summary': has('executive_summary'), 'sec-overview-scope': has('objectives'), 'sec-technical-analysis': has('findings_summary'), 'sec-iocs': has('iocs'), 'sec-containment': has('recommendations_next_steps')}
     toc_entries = [
-        ('sec-case-info', 'Case Information'), ('sec-exec-summary', 'Executive Summary'),
+        ('sec-case-info', 'Case Information'),
+        ('sec-overview', 'Case at a Glance'), ('sec-exec-summary', 'Executive Summary'),
         ('sec-overview-scope', 'Incident Overview &amp; Scope'),
         ('sec-evidence', 'Evidence Acquired &amp; Integrity Hashing'), ('sec-timeline', 'Incident Timeline'),
         ('sec-technical-analysis', 'Technical Analysis &amp; Forensic Findings'),
+        ('sec-activity', 'Activity Analysis'),
         ('sec-analysis-results', 'Analysis Results'),
         ('sec-iocs', 'Indicators of Compromise'),
         ('sec-containment', 'Containment, Eradication &amp; Next Steps'),
@@ -7916,7 +8077,7 @@ def _build_html_report_dfir(header, events, urls, files, audit_entries, case_not
     if has_exhibits:
         toc_entries.append(('sec-exhibits', 'Exhibits'))
     toc_entries.append(('sec-audit-trail', 'Audit Trail'))
-    toc_items = ''.join(f'<li><a href="#{esc(a)}">{t}</a></li>' for a, t in toc_entries)
+    contents = _html_contents([(a, html.unescape(t), written.get(a, True)) for a, t in toc_entries])
 
     parts = [
         '<!doctype html><html><head><meta charset="utf-8">',
@@ -7924,7 +8085,7 @@ def _build_html_report_dfir(header, events, urls, files, audit_entries, case_not
         _html_report_style_block(),
         '</head><body>',
         _html_report_branding_header(header, "Digital Forensics and Incident Response Report"),
-        f'<nav class="toc"><h2>Report Contents</h2><ol>{toc_items}</ol></nav>',
+        contents,
     ]
 
     parts.append('<h2 id="sec-case-info">Case Information</h2><table>')
@@ -7935,6 +8096,8 @@ def _build_html_report_dfir(header, events, urls, files, audit_entries, case_not
         parts.append(f'<tr><th>{esc(str(field["label"]))}</th><td colspan="3">{esc(str(field["value"]))}</td></tr>')
     parts.append('</table>')
 
+    parts.append(_html_blocks("Case at a Glance", _overview_content(
+        insights, events, hash_status_by_event, analysis_findings, header.get('key_events')), 'sec-overview'))
     parts.append(_html_narrative_block('Executive Summary', header.get('executive_summary'), 'sec-exec-summary'))
     parts.append(_html_narrative_block('Incident Overview & Scope', header.get('objectives'), 'sec-overview-scope'))
     if events:
@@ -7944,7 +8107,8 @@ def _build_html_report_dfir(header, events, urls, files, audit_entries, case_not
         parts.append(_html_narrative_block('Evidence Acquired & Integrity Hashing', "No acquisitions are recorded in this case.", 'sec-evidence'))
     parts.append(_html_timeline_table(case_notes, title="Incident Timeline", anchor_id='sec-timeline'))
     parts.append(_html_narrative_block('Technical Analysis & Forensic Findings', header.get('findings_summary'), 'sec-technical-analysis'))
-    parts.append(_html_analysis_findings_block(analysis_findings, anchor_id='sec-analysis-results'))
+    parts.append(_html_blocks("Activity Analysis", activity_blocks(insights), 'sec-activity'))
+    parts.append(_html_analysis_findings_block(analysis_findings, anchor_id='sec-analysis-results', insights=insights))
     parts.append(_html_narrative_block('Indicators of Compromise', header.get('iocs'), 'sec-iocs'))
     parts.append(_html_narrative_block('Containment, Eradication & Next Steps', header.get('recommendations_next_steps'), 'sec-containment'))
 
@@ -7954,28 +8118,32 @@ def _build_html_report_dfir(header, events, urls, files, audit_entries, case_not
 
     parts.append(_html_audit_trail_block(audit_entries, anchor_id='sec-audit-trail'))
 
-    parts.append('</body></html>')
+    parts.append(_html_report_script_block() + '</body></html>')
     return ''.join(parts)
 
-def _build_html_report_police(header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, custody_log=None):
+def _build_html_report_police(header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, custody_log=None, analysis_findings=None, insights=None):
     """HTML counterpart to _build_pdf_report_police - same fixed section
     list, same reused data sources, and (since 2026-09-15) the same real
     Physical Evidence Custody Log alongside the software Activity Log rather
     than the latter standing in for the former. See that function's docstring."""
     esc = html.escape
     has_exhibits = bool(urls or files)
+    has = lambda field: bool(str(header.get(field) or '').strip())
+    written = {'sec-exec-summary': has('executive_summary'), 'sec-background-scope': has('objectives'), 'sec-conclusion': has('conclusion') or has('recommendations_next_steps')}
     toc_entries = [
-        ('sec-admin-info', 'Administrative Information'), ('sec-exec-summary', 'Executive Summary'),
+        ('sec-admin-info', 'Administrative Information'),
+        ('sec-overview', 'Case at a Glance'), ('sec-exec-summary', 'Executive Summary'),
         ('sec-background-scope', 'Case Background &amp; Scope'),
         ('sec-evidence-coc', 'Evidence Collection &amp; Chain of Custody'),
         ('sec-methodology', 'Forensic Methodology &amp; Tools'),
         ('sec-findings', 'Detailed Findings &amp; Analysis'),
+        ('sec-activity', 'Activity Analysis'),
         ('sec-conclusion', 'Conclusion &amp; Summary'),
         ('sec-signoff', 'Sign-off &amp; Signatures'),
     ]
     if has_exhibits:
         toc_entries.append(('sec-exhibits', 'Exhibits &amp; Appendices'))
-    toc_items = ''.join(f'<li><a href="#{esc(a)}">{t}</a></li>' for a, t in toc_entries)
+    contents = _html_contents([(a, html.unescape(t), written.get(a, True)) for a, t in toc_entries])
 
     parts = [
         '<!doctype html><html><head><meta charset="utf-8">',
@@ -7983,7 +8151,7 @@ def _build_html_report_police(header, events, urls, files, audit_entries, case_n
         _html_report_style_block(),
         '</head><body>',
         _html_report_branding_header(header, "Police Forensics Investigation Report"),
-        f'<nav class="toc"><h2>Report Contents</h2><ol>{toc_items}</ol></nav>',
+        contents,
     ]
 
     parts.append('<h2 id="sec-admin-info">Administrative Information</h2><table>')
@@ -7994,6 +8162,8 @@ def _build_html_report_police(header, events, urls, files, audit_entries, case_n
         parts.append(f'<tr><th>{esc(str(field["label"]))}</th><td colspan="3">{esc(str(field["value"]))}</td></tr>')
     parts.append('</table>')
 
+    parts.append(_html_blocks("Case at a Glance", _overview_content(
+        insights, events, hash_status_by_event, analysis_findings, header.get('key_events')), 'sec-overview'))
     parts.append(_html_narrative_block('Executive Summary', header.get('executive_summary'), 'sec-exec-summary'))
     parts.append(_html_narrative_block('Case Background & Scope', header.get('objectives'), 'sec-background-scope'))
 
@@ -8010,7 +8180,9 @@ def _build_html_report_police(header, events, urls, files, audit_entries, case_n
     parts.append(_html_timeline_table(case_notes, title="Chronological Timeline of Events"))
     parts.append(_html_narrative_block('Artifact Analysis', header.get('findings_summary')))
 
-    parts.append(f'<h2 id="sec-conclusion">Conclusion &amp; Summary</h2>')
+    parts.append(_html_blocks("Activity Analysis", activity_blocks(insights), 'sec-activity'))
+    if written['sec-conclusion']:
+        parts.append('<h2 id="sec-conclusion">Conclusion &amp; Summary</h2>')
     parts.append(_html_narrative_block('Conclusion', header.get('conclusion')))
     parts.append(_html_narrative_block('Recommendations', header.get('recommendations_next_steps')))
 
@@ -8020,10 +8192,10 @@ def _build_html_report_police(header, events, urls, files, audit_entries, case_n
         parts.append(_html_exhibits_block(urls, files, anchor_id='sec-exhibits', captions=captions,
                                            tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers))
 
-    parts.append('</body></html>')
+    parts.append(_html_report_script_block() + '</body></html>')
     return ''.join(parts)
 
-def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_notes, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, hash_status_by_event=None):
+def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_notes, job_fields, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, geo_data=None, hash_status_by_event=None, analysis_findings=None, insights=None):
     """HTML counterpart to _build_pdf_report_caseuco - same fixed section
     list, same reused data sources, same disclosed role/provenance
     simplifications, see that function's docstring.
@@ -8037,14 +8209,18 @@ def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_
     same loop."""
     esc = html.escape
     has_exhibits = bool(urls or files)
+    has = lambda field: bool(str(header.get(field) or '').strip())
+    written = {'sec-focus-scope': has('objectives'), 'sec-exec-summary': has('executive_summary'), 'sec-relevant-findings': has('findings_summary'), 'sec-conclusion': has('conclusion'), 'sec-limitations': has('limitations')}
     toc_entries = [
         ('sec-investigation-overview', 'Investigation Overview'),
+        ('sec-overview', 'Case at a Glance'),
         ('sec-focus-scope', 'Investigation Focus &amp; Scope'),
         ('sec-exec-summary', 'Executive Summary'),
         ('sec-observable-objects', 'Observable Objects (Digital Evidence)'),
         ('sec-investigative-actions', 'Investigative Actions'),
         ('sec-analysis-findings', 'Analysis &amp; Analytic Results (Case Notes)'),
         ('sec-relevant-findings', 'Relevant Findings'),
+        ('sec-activity', 'Activity Analysis'),
         ('sec-tools', 'Tools &amp; Configured Tools'),
         ('sec-geolocation', 'Geolocation / Location Evidence'),
         ('sec-conclusion', 'Conclusion'),
@@ -8054,7 +8230,7 @@ def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_
     if has_exhibits:
         toc_entries.append(('sec-exhibits', 'Exhibits (Evidence Provenance Records)'))
     toc_entries.append(('sec-signoff', 'Sign-off &amp; Signatures'))
-    toc_items = ''.join(f'<li><a href="#{esc(a)}">{t}</a></li>' for a, t in toc_entries)
+    contents = _html_contents([(a, html.unescape(t), written.get(a, True)) for a, t in toc_entries])
 
     # Only inlined when this export actually has real placemark data to
     # render - every export that doesn't use it stays exactly as small as
@@ -8068,10 +8244,12 @@ def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_
         _html_leaflet_assets_block() if needs_leaflet else '',
         '</head><body>',
         _html_report_branding_header(header, "CASE/UCO Cyber-Investigation Report"),
-        f'<nav class="toc"><h2>Report Contents</h2><ol>{toc_items}</ol></nav>',
+        contents,
     ]
 
     parts.append(_html_case_info_block(header, len(events), anchor_id='sec-investigation-overview', title="Investigation Overview"))
+    parts.append(_html_blocks("Case at a Glance", _overview_content(
+        insights, events, hash_status_by_event, analysis_findings, header.get('key_events')), 'sec-overview'))
     parts.append(_html_narrative_block('Investigation Focus & Scope', header.get('objectives'), 'sec-focus-scope'))
     parts.append(_html_narrative_block('Executive Summary', header.get('executive_summary'), 'sec-exec-summary'))
     parts.append(_html_evidence_inventory_table(events, title="Observable Objects (Digital Evidence)", anchor_id='sec-observable-objects', hash_status_by_event=hash_status_by_event))
@@ -8079,8 +8257,9 @@ def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_
     parts.append(_html_acquisition_method(events, job_fields))
     parts.append(_html_case_notes_block(case_notes, anchor_id='sec-analysis-findings', title="Analysis & Analytic Results (Case Notes)", exhibit_numbers=exhibit_numbers))
     parts.append(_html_narrative_block('Relevant Findings', header.get('findings_summary'), 'sec-relevant-findings'))
+    parts.append(_html_blocks("Activity Analysis", activity_blocks(insights), 'sec-activity'))
     parts.append(_html_methodology_tools(events, anchor_id='sec-tools', title='Tools & Configured Tools'))
-    parts.append(_html_geolocation_block(geo_data or [], title="Geolocation / Location Evidence", anchor_id='sec-geolocation'))
+    parts.append(_html_geolocation_block(geo_data or [], title="Geolocation / Location Evidence", anchor_id='sec-geolocation', insights=insights))
     parts.append(_html_narrative_block('Conclusion', header.get('conclusion'), 'sec-conclusion'))
     parts.append(_html_narrative_block('Limitations & Data Handling Markings', header.get('limitations'), 'sec-limitations'))
     parts.append(_html_audit_trail_block(audit_entries, anchor_id='sec-provenance-coc', title="Provenance Record / Chain of Custody"))
@@ -8091,7 +8270,7 @@ def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_
 
     parts.append(_html_signoff(header['examiner'], anchor_id='sec-signoff'))
 
-    parts.append('</body></html>')
+    parts.append(_html_report_script_block() + '</body></html>')
     return ''.join(parts)
 
 # --- Previous exports (2026-10-03) ---
@@ -8264,6 +8443,20 @@ def download_report_export():
     if digest:
         resp.headers['X-Report-Sha256'] = digest
     return resp
+
+
+def _collect_report_insights(case_folder, events, attachment_files):
+    """core/report_insights.py with this module's own timeline categories,
+    warnings, place names and location clustering, so a report never counts
+    or names something differently from the screens."""
+    if not case_consolidated_path(case_folder):
+        return None
+    return build_report_insights(
+        case_folder, [str((e.get('case_metadata') or {}).get('evidence_id')) for e in events],
+        _collect_case_geo_activity(case_folder, attachment_files), _timeline_row_category, _timeline_flag,
+        [*CASE_TIMELINE_FLAG_REASONS, 'evtx_time_changed', 'evtx_service_installed', 'registry_service'],
+        _frequent_locations, _format_location_visits,
+        lambda kind: PARSED_ARTIFACT_TYPE_LABELS.get(kind, kind.replace('_', ' ')), time.time())
 
 
 @reporting_bp.route('/api/export_report', methods=['POST'])
@@ -8516,6 +8709,9 @@ def export_report():
             case_folder, case_data=data if case_consolidated_path(case_folder) == report_file else None)["items"]
     }
 
+    header["key_events"] = _key_event_rows(
+        data.get('timeline_key_events'), {str((e.get('case_metadata') or {}).get('evidence_id')) for e in events}, include_timeline_previews)
+
     # Geolocation section data (KML files + parsed placemarks) - walked/
     # parsed when the section is either always-on (the caseuco template,
     # which has no opt-out checkbox - Geolocation is a fixed part of its
@@ -8535,8 +8731,13 @@ def export_report():
     # and of the fixed templates DFIR always does (2026-11-21); Police and
     # CASE/UCO keep their own documented structures without it.
     analysis_findings = None
-    if template == 'dfir' or (resolved_sections is not None and any(e['key'] in ('analysis_results', 'key_findings') for e in resolved_sections)):
+    wanted = {e['key'] for e in resolved_sections} if resolved_sections is not None else {'overview', 'activity_analysis', 'analysis_results'}
+    if wanted & {'analysis_results', 'key_findings', 'overview'}:
         analysis_findings = collect_case_analysis_findings(case_folder)
+    # Metrics, charts and maps (2026-12-29), limited to the exported items.
+    insights = None
+    if wanted & {'overview', 'activity_analysis', 'analysis_results'}:
+        insights = _collect_report_insights(case_folder, events, attachments.get('files', []))
 
     # preview=True renders the exact same document a real export would
     # produce, but returns it inline (no Content-Disposition, so a browser
@@ -8553,6 +8754,7 @@ def export_report():
     except RedactionError as e:
         return jsonify({"error": str(e)}), 400
     if redactor:
+        insights = redactor.deep(insights)
         header, events, case_notes, audit_entries, captions, custody_log, analysis_findings = _redact_report_inputs(
             redactor, header, events, case_notes, audit_entries, captions, custody_log, analysis_findings)
     redactor_token = _ACTIVE_REDACTOR.set(redactor)
@@ -8565,39 +8767,39 @@ def export_report():
             if fmt == 'html':
                 html_content = _build_html_report_dfir(header, events, sel_urls, sel_files, audit_entries, case_notes, captions=captions,
                                                          tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers,
-                                                         hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings)
+                                                         hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings, insights=insights)
             else:
                 _build_pdf_report_dfir(pdf_buf, header, events, sel_urls, sel_files, audit_entries, case_notes, captions=captions,
                                         tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers,
-                                        hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings)
+                                        hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings, insights=insights)
         elif template == 'police':
             if fmt == 'html':
                 html_content = _build_html_report_police(header, events, sel_urls, sel_files, audit_entries, case_notes, captions=captions,
                                                            tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers,
-                                                           hash_status_by_event=hash_status_by_event, custody_log=custody_log)
+                                                           hash_status_by_event=hash_status_by_event, custody_log=custody_log, analysis_findings=analysis_findings, insights=insights)
             else:
                 _build_pdf_report_police(pdf_buf, header, events, sel_urls, sel_files, audit_entries, case_notes, captions=captions,
                                           tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers,
-                                          hash_status_by_event=hash_status_by_event, custody_log=custody_log)
+                                          hash_status_by_event=hash_status_by_event, custody_log=custody_log, analysis_findings=analysis_findings, insights=insights)
         elif template == 'caseuco':
             if fmt == 'html':
                 html_content = _build_html_report_caseuco(header, events, sel_urls, sel_files, audit_entries, case_notes, job_fields, captions=captions,
                                                             tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers, geo_data=geo_data,
-                                                            hash_status_by_event=hash_status_by_event)
+                                                            hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings, insights=insights)
             else:
                 _build_pdf_report_caseuco(pdf_buf, header, events, sel_urls, sel_files, audit_entries, case_notes, job_fields, captions=captions,
                                            tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers, geo_data=geo_data,
-                                           hash_status_by_event=hash_status_by_event)
+                                           hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings, insights=insights)
         elif fmt == 'html':
             html_content = _build_html_report_standard(header, events, sel_urls, sel_files, audit_entries, case_notes, resolved_sections, job_fields, captions=captions,
                                                          tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers, geo_data=geo_data, custody_log=custody_log,
                                                          case_folder=case_folder, include_timeline_previews=include_timeline_previews, attachment_files=attachments.get('files', []),
-                                                         hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings)
+                                                         hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings, insights=insights)
         else:
             _build_pdf_report_standard(pdf_buf, header, events, sel_urls, sel_files, audit_entries, case_notes, resolved_sections, job_fields, captions=captions,
                                         tags_by_path=tags_by_path, analysis_by_path=analysis_by_path, exhibit_numbers=exhibit_numbers, geo_data=geo_data, custody_log=custody_log,
                                         case_folder=case_folder, include_timeline_previews=include_timeline_previews, attachment_files=attachments.get('files', []),
-                                        hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings)
+                                        hash_status_by_event=hash_status_by_event, analysis_findings=analysis_findings, insights=insights)
 
         if fmt == 'html' and redactor:
             html_content = redactor.html_document(html_content).replace(

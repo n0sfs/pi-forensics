@@ -186,7 +186,7 @@ def _sum(*values):
 
 def _app_usage(row):
     face = row.get('FaceTime')  # 100 ns units
-    parts = [f"on screen {format_seconds(face / 1e7)}"] if face else []
+    parts = [f"active time {format_seconds(face / 1e7)}"] if face else []
     parts.append(f"read {_count(_sum(row.get('ForegroundBytesRead'), row.get('BackgroundBytesRead')))} bytes")
     parts.append(f"wrote {_count(_sum(row.get('ForegroundBytesWritten'), row.get('BackgroundBytesWritten')))} bytes")
     return ', '.join(parts), {

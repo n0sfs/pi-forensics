@@ -135,6 +135,7 @@ this list should too (see the pointer comments near the top of each file).
 | Bootstrap 5 (`v5.3.0`) | MIT | loaded from a jsdelivr CDN |
 | Bootstrap Icons (`v1.10.0`) | MIT | loaded from a jsdelivr CDN |
 | Chart.js | MIT | loaded from a jsdelivr CDN |
+| Natural Earth map data (1:50m countries and state lines, 1:10m populated places) | Public domain | simplified into `core/data/basemap.json.gz`, the outline map in exported reports; needs no internet access |
 | Leaflet (`v1.9.4`) | BSD-2-Clause | vendored locally under `static/vendor/leaflet/` so the map viewer still works on a station with no internet access |
 | vis-network (`v10.1.2`) | Apache-2.0 OR MIT (dual-licensed) | vendored locally under `static/vendor/vis-network/` so the Pattern of Life relationship graph still works on a station with no internet access; copyright Almende B.V. (2011-2017) and visjs contributors (2017-2019) |
 

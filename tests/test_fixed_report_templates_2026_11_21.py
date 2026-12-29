@@ -113,6 +113,10 @@ def test_resaving_the_same_status_is_not_logged(client, evidence_root, monkeypat
 
 def test_dfir_has_analysis_results_and_police_does_not(client, evidence_root):
     _, report = _case(evidence_root)
+    with open(report) as f:
+        case = json.load(f)
+    with open(report, "w") as f:  # a narrative left empty is left out of the report
+        json.dump({**case, "findings_summary": "Found.", "iocs": "One."}, f)
     dfir = _export(client, report, "dfir", "html").decode()
     police = _export(client, report, "police", "html").decode()
     assert 'id="sec-analysis-results"' in dfir and "No analysis index exists for this case" in dfir
@@ -125,7 +129,7 @@ def test_dfir_pdf_draws_analysis_results(client, evidence_root, monkeypatch):
     seen = []
     real = reporting._draw_pdf_analysis_findings
     monkeypatch.setattr(reporting, "_draw_pdf_analysis_findings",
-                        lambda c, y, findings, title="Analysis Results": (seen.append(findings), real(c, y, findings, title))[1])
+                        lambda c, y, findings, title="Analysis Results", **kw: (seen.append(findings), real(c, y, findings, title, **kw))[1])
     assert _export(client, report, "dfir", "pdf").startswith(b"%PDF")
     assert len(seen) == 1 and seen[0]["indexed"] is False
 

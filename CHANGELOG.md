@@ -72,7 +72,24 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   line.
 
 ### Added
-- **Auto Analyze works on folders, not only disk images.** A laptop's Logical Acquisition, an imported
+-- **Exported reports start with the answer.** A new "Case at a Glance" page shows key figures (evidence
+  items, hash checks, records, warnings, period covered, busiest day, people contacted, locations), a
+  short list of what stands out with its evidence item and time, the key events marked in the timeline, a chart of activity over time, and
+  what each evidence item holds. The list is picked out of the records by software and says so.
+- **Charts and maps in reports.** A new "Activity Analysis" section charts the busiest 30 days, the
+  kinds of record on each item, the hours the devices were used, the people contacted most, and the
+  top programs and websites. It lists searches, sign-ins, connected devices, downloads, opened files
+  and deleted files. Recorded locations are drawn on a map with towns, a scale bar and a table of the
+  places returned to. The map is built in, so it works with no internet and tells no outside server
+  where the evidence points. Both sections are in the PDF and the HTML of every built-in template.
+  They are on by default in the Export pane. For a saved custom template, add them in the Report
+  Template Builder. Records the system writes by the thousand are left out of the charts, and each
+  chart says how many.
+- **The contents list has page numbers, and its entries can be clicked.** It now shares the first page
+  with the case details.
+- **Long tables in the HTML report have a filter box and a "Save as CSV" button.** They need no server.
+
+ **Auto Analyze works on folders, not only disk images.** A laptop's Logical Acquisition, an imported
   collection or a full Android file-system extraction is recognised by the folders inside it and gets
   the matching steps in one job. Macs are recognised too, as an image or a folder.
 - **Windows images get five more steps by default:** SRUM, WebCache, Windows Search, Notifications &
@@ -244,6 +261,16 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   "Keep running".
 
 ### Fixed
+
+- **Every bookmark in an exported PDF opened page 1.** They now open their own section.
+- **Reports no longer print empty headings.** A text section the examiner did not write is left out and
+  named once under the contents list, instead of "(Not provided)" under each heading.
+- **The Acquisition Method section used one page per evidence item.** Items now share pages, and none is
+  split over two. Parsed artifacts are grouped by kind with their dates and evidence items, and a
+  repeated audit entry is printed once with its count.
+- **A PDF map with no internet was an empty box.** The built-in outline map is drawn instead.
+- **Windows usage records (SRUM) said "on screen" for background services.** Windows runs that timer for
+  services too, so the text now says "active time". Parse the evidence again to update saved records.
 
 **Re-run Parse Registry Hives, Event Logs, SRUM, Windows Search, IE/Edge WebCache and Browser
 Artifacts on every open Windows case.** See the next entries.

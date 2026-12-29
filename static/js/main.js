@@ -16259,6 +16259,9 @@ async function loadCaseReportingSettings() {
         // Pattern of Life (2026-09-20) - same absent-means-off handling, same reason.
         const polDefEl = document.getElementById('defSecPatternOfLife');
         if (polDefEl) polDefEl.checked = Object.prototype.hasOwnProperty.call(sections, 'pattern_of_life') ? !!sections.pattern_of_life : false;
+        // Summary and charts are on unless a saved default turned them off.
+        setChecked('defSecOverview', sections, 'overview');
+        setChecked('defSecActivity', sections, 'activity_analysis');
         const signoffDefEl = document.getElementById('defSecSignoff');
         if (signoffDefEl) signoffDefEl.checked = !!sections.signoff;
         const keyFindingsDefEl = document.getElementById('defSecKeyFindings');
@@ -16450,6 +16453,8 @@ async function saveCaseReportingSettings() {
     const template = document.getElementById("defReportTemplate")?.value || 'standard';
     const sections = {
         case_info: document.getElementById("defSecCaseInfo")?.checked ?? true,
+        overview: document.getElementById("defSecOverview")?.checked ?? true,
+        activity_analysis: document.getElementById("defSecActivity")?.checked ?? true,
         executive_summary: document.getElementById("defSecExecSummary")?.checked ?? true,
         evidence_inventory: document.getElementById("defSecEvidenceInventory")?.checked ?? true,
         forensic_analysis: document.getElementById("defSecForensicAnalysis")?.checked ?? true,
@@ -20844,6 +20849,8 @@ async function prepareExportPane() {
                 }
             };
             setIfKnown('expSecCaseInfo', sections, 'case_info');
+            setIfKnown('expSecOverview', sections, 'overview');
+            setIfKnown('expSecActivity', sections, 'activity_analysis');
             setIfKnown('expSecExecSummary', sections, 'executive_summary');
             setIfKnown('expSecEvidenceInventory', sections, 'evidence_inventory');
             setIfKnown('expSecForensicAnalysis', sections, 'forensic_analysis');
@@ -21365,6 +21372,8 @@ function gatherExportRequestBody() {
     if (template === 'standard') {
         sections = {
             case_info: !!document.getElementById("expSecCaseInfo")?.checked,
+            overview: !!document.getElementById("expSecOverview")?.checked,
+            activity_analysis: !!document.getElementById("expSecActivity")?.checked,
             executive_summary: !!document.getElementById("expSecExecSummary")?.checked,
             evidence_inventory: !!document.getElementById("expSecEvidenceInventory")?.checked,
             forensic_analysis: !!document.getElementById("expSecForensicAnalysis")?.checked,
