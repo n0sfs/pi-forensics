@@ -5148,7 +5148,8 @@ def _draw_pdf_geolocation_block(c, y, kml_data, title="Geolocation / GPS Evidenc
     its table, just with a disclosed note in place of the map image - the
     underlying coordinate data is never hidden behind a map that failed to
     render."""
-    if y < 150:
+    # The heading moves to the next page with its first map, never alone.
+    if y < (GEO_MAP_PX_HEIGHT + 178 if kml_data else 150):
         c.showPage()
         y = 730
     y -= 15
