@@ -72,6 +72,12 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   line.
 
 ### Added
+- **Recovered files have hashes.** PhotoRec, extundelete, foremost, scalpel and Recover Deleted Files list
+  every recovered file with its SHA-256. Verify All Evidence checks them and names the run if a file changed,
+  and the report prints the hash of the list. Recover Deleted Files is now recorded as a run in the case.
+- **Files whose type does not match their name** are found by Auto Analyze, flagged in the timeline and
+  listed under "What stands out" in the report.
+- **FAT file times are marked as having no time zone** in the timeline, its CSV and the report.
 - **E01 images can be browsed and analyzed directly.** File Explorer, Auto Analyze and Verify now read
   E01 images. This needs one new Python package, so re-run the installer once after updating.
 - **Every file copied from a phone gets its own SHA-256**, and Verify All Evidence re-hashes each one,
@@ -282,6 +288,8 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   "Keep running".
 
 ### Fixed
+- **Opening a deleted file from the timeline could show a recovered copy** instead of the file in the image,
+  and the times of recovered files were listed as if they came from the evidence.
 - **A second acquisition into the same case was refused** because its Evidence ID was already taken.
 - **USB drive model and serial number were missing** from the case record and report.
 - **Evidence was counted wrongly.** Four items with five recovery and extra runs read as nine, and tagged

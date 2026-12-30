@@ -293,6 +293,12 @@ control panel — pick a tool from the selector on the left, everything below ad
 | **Quick Triage Scan** | Scans a device, an acquired image, a single file, or a **folder** of acquired files for emails, URLs, IP addresses, card-like numbers, and phone numbers, using this app's own built-in pattern matcher — no external tool needed. Supports your own custom keyword/regex lists too (defined in Settings > Case & Reporting). Pointing it at a folder is how you scan a logical acquisition, a mobile pull or a Live Collection import; the job report records how many files it actually read. Hits are written into the case's analysis index, so they show up in File Views, on the case Overview, and in the report's Analysis Results section. |
 | **ddrescue Mapfile Inspector** | Not a recovery tool itself — reads a `ddrescue` mapfile (produced by the ddrescue *format*, on the Acquisition tab) and shows a clean summary: how much was rescued, how much wasn't attempted, how many bad sectors were found. |
 
+When PhotoRec, extundelete, foremost or scalpel finishes, or File Explorer recovers deleted files, every
+recovered file is listed with its size and SHA-256 in `<folder>_acquired_files_sha256.json` beside the
+output folder. The case records the hash of that list, the report prints it, and **Verify All Evidence**
+checks the list and every file in it. Runs made before this was added have no list and are still
+reported as not checkable.
+
 ### Recovering data from a damaged or failing drive
 
 This is the one workflow that spans two tabs:
@@ -448,7 +454,11 @@ on a memory image and on a phone backup:
 | Memory image | A curated subset of Volatility 3/`mquire` plugins (info, process list, network connections, and more) | The remaining plugins |
 | iPhone/iPad backup | Hands off to the MVT scan | — |
 
-A Hash Manifest is made first for every image and folder. A disk image also gets the YARA Rule Sweep
+A Hash Manifest is made first for every image and folder. Then the first bytes of each file are compared
+with its name, and a file that is something else (a ZIP called `holiday.jpg`, a program called
+`notes.txt`) is recorded as **Wrong File Type for Its Name** and flagged in the timeline and the report.
+Encrypted or unknown content is not flagged, nor are mix-ups that ordinary software makes, such as a PNG
+called `.jpg`. iPhone backups are left out because they name files by hash. A disk image also gets the YARA Rule Sweep
 and Keyword Scan, with Recover Deleted (Filesystem-Aware) as an extra; a folder has Geolocation Export
 as an extra.
 
@@ -854,7 +864,10 @@ changes still pending, so nothing gets lost silently.
   and the CSV; a Windows computer's own zone is offered once its registry has been parsed. Each day has a
   heading with its number of events and any quiet days next to it. **Flagged** shows records that say something is wrong (a cleared log, a clock moved by a
   minute or more, malware, PsExec), each with its reason. **Station copy times** are file times set
-  when this station copied or read the files; they start hidden and are left out of reports. For an Android pull specifically, the timeline uses
+  when this station copied or read the files; they start hidden and are left out of reports.
+  Times from a **FAT or exFAT** volume (most USB sticks and memory cards) are the clock of the device that
+  wrote the file, with no time zone, and FAT keeps only a date for last access. Each such event says so, and
+  so does the first page of the report. Read them in the station's own zone and do not convert them. For an Android pull specifically, the timeline uses
   each file's genuine on-device modification time (captured from the phone directly via `adb
   shell` right after the pull, since `adb pull` itself does not carry original timestamps across
   the transfer) — a pull made before this shipped, or one where the device disconnected before

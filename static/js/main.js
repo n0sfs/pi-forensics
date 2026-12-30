@@ -3062,6 +3062,7 @@ const FILE_VIEWS_WEB_ARTIFACT_LABELS = {
     linux_ld_preload: 'Linux: ld.so.preload Library',
     linux_package_change: 'Linux: Software Installed or Removed',
     browser_url_ioc_match: 'Browser: Known-Bad URL Match',
+    file_type_mismatch: 'Wrong File Type for Its Name',
     crypto_wallet_file: 'Cryptocurrency Wallet File',
     mobile_sms_message: 'Mobile: SMS/iMessage',
     mobile_contact: 'Mobile: Contacts',
@@ -17672,7 +17673,7 @@ function jobToolLabel(tool) {
     return (window.JOB_TOOL_LABELS || {})[tool] || String(tool || '--').replace(/_/g, ' ');
 }
 
-const RECOVERY_RUN_TOOLS = ['photorec', 'extundelete', 'foremost', 'scalpel', 'triage_scan'];
+const RECOVERY_RUN_TOOLS = ['photorec', 'extundelete', 'foremost', 'scalpel', 'recover_deleted', 'triage_scan'];
 
 // How many different things were acquired: two copies of one phone are one item.
 function countEvidenceItems(events) {
@@ -17901,7 +17902,11 @@ function renderVerifyAllEvidenceLastResult() {
     // either number would misrepresent the verification run.
     const unreadable = results.filter((r) => r.status === 'read_error').length;
     el.className = (mismatches > 0 || missing > 0) ? 'small mt-2 text-danger fw-bold' : 'small mt-2 text-subtle';
-    el.textContent = `Last verified ${lv.timestamp || '--'}: ${matches} match(es), ${mismatches} mismatch(es), `
+    // Which copy it is matters: altered recovered files are not altered evidence.
+    const events = new Map((currentLoadedReportData.events || []).map((e) => [e.event_id, e]));
+    const which = results.filter((r) => r.status === 'mismatch' || r.status === 'missing_file')
+        .map((r) => `${r.evidence_id}${events.has(r.event_id) ? ` (${jobToolLabel(events.get(r.event_id).tool)})` : ''}`);
+    el.textContent = `Last verified ${lv.timestamp || '--'}: ${matches} match(es), ${mismatches} mismatch(es)${which.length ? `: ${which.join(', ')}` : ''}, `
         + (missing ? `${missing} FILE MISSING, ` : '')
         + `${unverifiable} unverifiable, `
         + (unreadable ? `${unreadable} could not be read, ` : '')

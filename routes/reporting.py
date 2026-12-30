@@ -88,7 +88,7 @@ from core.windows_activity_utils import format_seconds
 from core import report_charts
 from core.report_blocks import overview_blocks, activity_blocks
 from core.report_insights import build_report_insights
-from core.report_events import (continued_passes, evidence_item_count, method_facts, run_line, source_facts, source_summary,
+from core.report_events import (RECOVERY_TOOLS, continued_passes, evidence_item_count, method_facts, run_line, source_facts, source_summary,
                                 split_events, tool_label)
 from core.windows_zones import WINDOWS_ZONES
 from core.redaction import Redactor, RedactionError, REDACTION_MARK
@@ -111,7 +111,7 @@ from core.case_index_db import (
 # adding a THIRD copy here. routes/case_index.py imports nothing from this
 # module (only mentions it in comments), so there is no cycle.
 from routes.case_index import PARSED_ARTIFACT_TYPE_LABELS
-from core.tsk_utils import (_tsk_walk, _tsk_resolve_filesystems, _tsk_open_fs,
+from core.tsk_utils import (FAT_ACCESS_TIME_IS, FAT_TIME_IS, fat_volume_type, _tsk_walk, _tsk_resolve_filesystems, _tsk_open_fs,
                             TSK_MAX_TIMELINE_ENTRIES, ImageUnreadable, walk_incomplete_notes)
 
 reporting_bp = Blueprint('reporting', __name__)
@@ -1281,6 +1281,8 @@ def _collect_case_timeline(events, case_folder=None):
     for event in events:
         if event.get('acquisition_status') != 'COMPLETED':
             continue
+        if event.get('tool') in RECOVERY_TOOLS:
+            continue  # recovered files carry the time of the recovery, not of the evidence
         raw_dest, kind = acquisition_output_location(event.get('acquisition_parameters'))
         if kind != 'directory':
             continue  # no output at all, or already an image candidate above
@@ -1441,6 +1443,13 @@ def _collect_case_timeline(events, case_folder=None):
             except Exception as e:
                 notes.append(f"{evidence_id} ({fs_info['label']}): could not open filesystem - {e}")
                 continue
+            fat = fat_volume_type(fs)
+            if fat:
+                notes.append(f"{evidence_id} ({fs_info['label']}): {fat} file times are the clock of the device that wrote "
+                             f"each file, with no time zone. Read them in this station's time zone, where they show that "
+                             f"clock unchanged. Any other zone gives the wrong hour.")
+            time_is = {'M': FAT_TIME_IS, 'C': FAT_TIME_IS, 'B': FAT_TIME_IS,
+                       'A': FAT_TIME_IS if fat == 'exFAT' else FAT_ACCESS_TIME_IS} if fat else {}
             count = 0
             # The walk has its OWN caps (directories visited, recursion depth)
             # separate from per_source_budget, and they used to stop it in
@@ -1456,6 +1465,7 @@ def _collect_case_timeline(events, case_folder=None):
                     if ts:
                         all_events.append({"timestamp": ts, "activity": label, "path": path,
                                             "evidence_id": evidence_id, "filesystem": fs_info['label'],
+                                            "time_is": time_is.get(label, ''),
                                             "deleted": bool(entry.get('deleted'))})
                         count += 1
                 if count >= per_source_budget:
@@ -1594,6 +1604,7 @@ CASE_TIMELINE_FLAG_REASONS = {
     'linux_ld_preload': 'A library is loaded into every program on this system',
     'live_collection_hash_list_match': 'The file matches a hash list',
     'evtx_defender': 'Windows Defender found malware, was turned off or lost its history',
+    'file_type_mismatch': 'The file is not what its name says it is',
     'browser_url_ioc_match': 'The address matches a watch list',
 }
 CASE_TIMELINE_COMMAND_TYPES = {'powershell_console_history', 'evtx_powershell_script', 'linux_shell_history'}
@@ -1684,6 +1695,7 @@ CASE_TIMELINE_DEFAULT_CATEGORY = "Device & System"
 CASE_TIMELINE_CATEGORIES = ["Communications", "Web Activity", "Social Media", "Programs", "Logons & Accounts",
                             "Files Opened", CASE_TIMELINE_DEFAULT_CATEGORY, "Filesystem"]
 CASE_TIMELINE_ACTIVITY_CATEGORY = {
+    "file_type_mismatch": "Filesystem",
     # Communications - native SMS/MMS/calls + email, distinct from an app's
     # own in-app messaging (which reads as "Social Media" below).
     "mobile_sms_message": "Communications", "mobile_call_log": "Communications", "mobile_contact": "Communications",
@@ -1867,6 +1879,7 @@ def _build_enriched_case_timeline(case_folder, events, max_total=None, categorie
             "activity": row["activity"], "detail": row["path"],
             "evidence_id": row["evidence_id"], "deleted": row.get("deleted", False),
             "suspicious": False, "category": "Filesystem", "station_time": station_time,
+            "time_is": row.get("time_is") or '',
             # 2026-08-29: row['filesystem'] (the exported PDF/HTML report's own
             # per-row source label, e.g. "android_pull (real device timestamp)"
             # vs "... (real filesystem)") was never carried into this JSON
@@ -2141,7 +2154,7 @@ def _timeline_event_source(case_folder, evidence_id, path):
     """Where a file time came from: {kind, target_path, inner_path} for the
     file itself, or None when it is no longer on this station."""
     for event in reversed(_read_case_file(case_consolidated_path(case_folder)).get('events', [])):
-        if (event.get('acquisition_status') != 'COMPLETED'
+        if (event.get('acquisition_status') != 'COMPLETED' or event.get('tool') in RECOVERY_TOOLS
                 or event.get('case_metadata', {}).get('evidence_id', 'N/A') != evidence_id):
             continue
         raw, kind = acquisition_output_location(event.get('acquisition_parameters'))
@@ -2292,7 +2305,7 @@ def _draw_pdf_facts(c, y, facts, size=10):
     return y
 
 
-def _draw_pdf_recovery_runs(c, y, runs):
+def _draw_pdf_recovery_runs(c, y, runs, hash_status_by_event=None):
     """Jobs that made no evidence of their own, one line each, under the inventory."""
     if not runs:
         return y
@@ -2306,7 +2319,11 @@ def _draw_pdf_recovery_runs(c, y, runs):
     y -= 12
     for event in runs:
         evidence_id = (event.get('case_metadata') or {}).get('evidence_id') or 'N/A'
-        y = _draw_pdf_wrapped_text(c, y, f"{evidence_id}: {run_line(event)}", x=60, size=8, leading=10) - 1
+        check = _hash_status_entry((hash_status_by_event or {}).get(event.get('event_id')))
+        if check[0] in ('mismatch', 'missing_file'):
+            c.setFillColorRGB(0.75, 0, 0.05)
+        y = _draw_pdf_wrapped_text(c, y, f"{evidence_id}: {run_line(event, *check)}", x=60, size=8, leading=10) - 1
+        c.setFillColorRGB(0, 0, 0)
     return y - 8
 
 
@@ -2383,6 +2400,31 @@ def _draw_pdf_acquisition_method(c, y, events, job_fields, title="Acquisition Me
         y = _draw_pdf_job_section(c, y, event, job_fields)
     return y
 
+def _report_clock_sentence(events):
+    """What the times in this report are. File times on a FAT stick or memory
+    card are the exception to "this station's local time": they are named,
+    because a reader who converts them gets the wrong hour (2026-12-30)."""
+    text = (f"All times in this report are this station's local time ({_report_timezone_label()}), "
+            f"not the device's and not the reader's.")
+    fat_items = []
+    for event in split_events(events)[0]:
+        raw_path, kind = acquisition_output_location(event.get('acquisition_parameters'))
+        path = safe_path(raw_path) if kind == 'image' and event.get('acquisition_status') == 'COMPLETED' else None
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            volumes = [fat_volume_type(_tsk_open_fs(path, v['offset'])) for v in _tsk_resolve_filesystems(path)]
+        except Exception:
+            continue  # the timeline section names an image it cannot read
+        evidence_id = str((event.get('case_metadata') or {}).get('evidence_id') or 'N/A')
+        if any(volumes) and evidence_id not in fat_items:
+            fat_items.append(evidence_id)
+    if fat_items:
+        text += (f" Exception: file times on the FAT volumes of {', '.join(fat_items)} are the clock of the device that "
+                 f"wrote each file. FAT stores no time zone, so do not convert them.")
+    return text
+
+
 def _report_timezone_label():
     """Names the timezone every timestamp in an exported report is rendered in.
 
@@ -2435,11 +2477,11 @@ def _draw_pdf_header(c, header, title="Case Information", y=745):
     # _report_timezone_label() for why the report has to name its own zone.
     c.setFont("Helvetica-Oblique", 8)
     c.setFillColorRGB(0.4, 0.4, 0.4)
-    c.drawString(50, y, f"All times in this report are this station's local time ({_report_timezone_label()}), "
-                        f"not the device's and not the reader's.")
+    y = _draw_pdf_wrapped_text(c, y, header.get('clock_note') or _report_clock_sentence([]),
+                               font="Helvetica-Oblique", size=8, leading=10)
     c.setFillColorRGB(0, 0, 0)
     c.setFont("Helvetica", 10)
-    y -= 18
+    y -= 8
     c.drawString(50, y, "Notes:")
     y -= 14
     # _draw_pdf_wrapped_text already splits lines and paginates; it also leaves
@@ -4015,6 +4057,8 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
             event_id = event.get('event_id')
             evidence_id = (event.get('case_metadata') or {}).get('evidence_id') or 'UNKNOWN'
             tool = event.get('tool', 'unknown')
+            # Altered carved files are not altered evidence: say which was checked.
+            name = f"{evidence_id}, {tool_label(event)}" if tool in RECOVERY_TOOLS else evidence_id
             recorded_hashes = event.get('computed_verification_hashes') or {}
             # Every acquisition kind that recorded a hash anchored it to some
             # ONE file - see acquisition_verification_target(). This used to
@@ -4037,11 +4081,11 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
             elif not recorded_hashes:
                 results.append({"event_id": event_id, "evidence_id": evidence_id, "status": "unverifiable",
                                  "current_hashes": {}})
-                append_log(f"[!] {evidence_id}: no hashes were ever recorded for this acquisition - cannot verify.")
+                append_log(f"[!] {name}: no hashes were ever recorded for this acquisition - cannot verify.")
             elif not os.path.exists(image_path):
                 results.append({"event_id": event_id, "evidence_id": evidence_id, "status": "missing_file",
                                  "current_hashes": {}})
-                append_log(f"[!] {evidence_id}: output file no longer exists at {image_path}.")
+                append_log(f"[!] {name}: output file no longer exists at {image_path}.")
             else:
                 algos = [a for a in recorded_hashes if a in ALLOWED_HASH_ALGOS]
                 if not algos:
@@ -4063,7 +4107,7 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
                     # was added to fix (2026-09-15).
                     results.append({"event_id": event_id, "evidence_id": evidence_id,
                                      "status": "unverifiable", "current_hashes": {}})
-                    append_log(f"[!] {evidence_id}: hashes were recorded, but only as "
+                    append_log(f"[!] {name}: hashes were recorded, but only as "
                                f"{', '.join(sorted(recorded_hashes))} - this station cannot recompute "
                                f"that, so the file can be neither confirmed nor called altered.")
                     update_job(transferred_bytes=i + 1,
@@ -4074,7 +4118,7 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
                     # Could not read it. NOT a mismatch - see
                     # _verify_recompute_hashes()'s own note.
                     status, current_hashes = "read_error", {}
-                    append_log(f"[!] {evidence_id}: could not READ {image_path} to verify it (permissions, bad sector, or the share dropped) - this is NOT a mismatch.")
+                    append_log(f"[!] {name}: could not READ {image_path} to verify it (permissions, bad sector, or the share dropped) - this is NOT a mismatch.")
                 else:
                     is_match = bool(current_hashes) and all(
                         current_hashes.get(a) == recorded_hashes.get(a) for a in algos)
@@ -4082,10 +4126,10 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
                 files = None
                 if status == "match" and verify_scope == 'manifest':
                     # The list is intact; now every file it lists.
-                    append_log(f"[*] {evidence_id}: the file list is unaltered, re-hashing the files it lists...")
+                    append_log(f"[*] {name}: the file list is unaltered, re-hashing the files it lists...")
                     files = verify_listed_files(
                         image_path, should_stop=lambda: snapshot_job()["status"] == "Stopped",
-                        progress=lambda n, total: update_job(status=f"Verifying {evidence_id}: {n:,} of {total:,} files"))
+                        progress=lambda n, total: update_job(status=f"Verifying {name}: {n:,} of {total:,} files"))
                     if files is None and snapshot_job()["status"] == "Stopped":
                         append_log("[-] Stopped by user - results below reflect only what finished before the stop.")
                         break
@@ -4093,7 +4137,7 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
                     verify_scope = 'files'
                     for word in ("altered", "missing", "unreadable"):
                         if files[word]:
-                            append_log(f"[!] {evidence_id}: {len(files[word]):,} file(s) {word}: "
+                            append_log(f"[!] {name}: {len(files[word]):,} file(s) {word}: "
                                        + ", ".join(files[word][:MAX_NAMED]) + (", ..." if len(files[word]) > MAX_NAMED else ""))
                     if files["altered"] or files["missing"]:
                         status = "mismatch"
@@ -4107,22 +4151,22 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
                                     if files else {})})
                 if status == "mismatch":
                     mismatch_count += 1
-                    append_log(f"[!!!] MISMATCH for {evidence_id} ({image_path}) - "
+                    append_log(f"[!!!] MISMATCH for {name} ({image_path}) - "
                                + ("files listed at acquisition were changed or are gone." if files
                                   else "recorded hashes no longer match computed hashes."))
                     log_chain_of_custody("evidence_verification_mismatch", {
-                        "case_folder": case_folder, "event_id": event_id, "evidence_id": evidence_id,
+                        "case_folder": case_folder, "event_id": event_id, "evidence_id": evidence_id, "tool": tool,
                         "image_path": image_path, "recorded_hashes": recorded_hashes, "current_hashes": current_hashes,
                         "verified_scope": verify_scope,
                         **({"altered": files["altered"][:MAX_NAMED], "missing": files["missing"][:MAX_NAMED]} if files else {}),
                     }, source_ip=requester_ip, user=requester_user)
                 elif status == "match" and verify_scope == 'manifest':
-                    append_log(f"[+] {evidence_id}: manifest hashes match - the acquisition record is unaltered. It lists "
+                    append_log(f"[+] {name}: manifest hashes match - the acquisition record is unaltered. It lists "
                                f"no files to re-read, so this does not by itself confirm every copied file.")
                 elif status == "match" and verify_scope == 'files':
-                    append_log(f"[+] {evidence_id}: the file list and all {files['checked']:,} file(s) in it match.")
+                    append_log(f"[+] {name}: the file list and all {files['checked']:,} file(s) in it match.")
                 elif status == "match":
-                    append_log(f"[+] {evidence_id}: hashes match.")
+                    append_log(f"[+] {name}: hashes match.")
 
             update_job(transferred_bytes=i + 1,
                        progress_percent=round(((i + 1) / len(candidates)) * 100, 1) if candidates else 100.0)
@@ -5059,7 +5103,7 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
             c.setFont("Helvetica", 7.5)
         y -= 4
     y -= 12
-    return _draw_pdf_recovery_runs(c, y, runs)
+    return _draw_pdf_recovery_runs(c, y, runs, hash_status_by_event)
 
 def _draw_pdf_case_notes(c, y, notes, title="Forensic Analysis / Steps Taken (Case Notes)", exhibit_numbers=None):
     exhibit_numbers = exhibit_numbers or {}
@@ -7666,7 +7710,10 @@ def _html_evidence_inventory_table(events, title="Evidence Inventory", anchor_id
     parts.append('</table>')
     if runs:
         parts.append(f'<h3>{esc(_RUNS_TITLE)}</h3><ul>')
-        parts.extend(f'<li>{esc(str((e.get("case_metadata") or {}).get("evidence_id") or "N/A"))}: {esc(run_line(e))}</li>' for e in runs)
+        for e in runs:
+            check = _hash_status_entry(hash_status_by_event.get(e.get('event_id')))
+            bad = ' class="hash-mismatch"' if check[0] in ('mismatch', 'missing_file') else ''
+            parts.append(f'<li{bad}>{esc(str((e.get("case_metadata") or {}).get("evidence_id") or "N/A"))}: {esc(run_line(e, *check))}</li>')
         parts.append('</ul>')
     return ''.join(parts)
 
@@ -7986,9 +8033,7 @@ def _html_report_branding_header(header, title):
     # One statement covering every timestamp in the document, in every HTML
     # template at once (this block is shared by all three) - see
     # _report_timezone_label() for why the report has to name its own zone.
-    parts.append('<p class="muted">All times in this report are this station&rsquo;s local time ('
-                 + esc(_report_timezone_label())
-                 + '), not the device&rsquo;s and not the reader&rsquo;s.</p>')
+    parts.append(f'<p class="muted">{esc(header.get("clock_note") or _report_clock_sentence([]))}</p>')
     return ''.join(parts)
 
 def _html_case_info_block(header, event_count, anchor_id=None, title="Case Information"):
@@ -8822,6 +8867,7 @@ def export_report():
             case_folder, case_data=data if case_consolidated_path(case_folder) == report_file else None)["items"]
     }
 
+    header["clock_note"] = _report_clock_sentence(events)
     header["key_events"] = _key_event_rows(
         data.get('timeline_key_events'), {str((e.get('case_metadata') or {}).get('evidence_id')) for e in events}, include_timeline_previews)
 

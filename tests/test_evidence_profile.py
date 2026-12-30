@@ -60,7 +60,7 @@ def test_a_laptop_folder_gets_no_phone_steps(tmp_path):
 
 def test_a_folder_of_unknown_origin_gets_only_what_suits_any(tmp_path):
     item = steps.steps_for_evidence(_tree(tmp_path, "a.jpg"), "mobile_or_folder", "logical_acquisition")
-    assert (item["profile"], item["default_steps"]) == ("unknown", ["hash_manifest"])
+    assert (item["profile"], item["default_steps"]) == ("unknown", ["hash_manifest", "file_types"])
 
 
 def test_an_iphone_backup_is_scanned_with_ileapp(tmp_path):

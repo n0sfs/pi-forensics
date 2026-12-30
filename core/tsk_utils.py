@@ -324,6 +324,22 @@ _FS_TYPE_LABELS = {
 }
 _FAT_FS_TYPES = {pytsk3.TSK_FS_TYPE_FAT12, pytsk3.TSK_FS_TYPE_FAT16, pytsk3.TSK_FS_TYPE_FAT32,
                  pytsk3.TSK_FS_TYPE_EXFAT}
+# What a file time on FAT means. It has no time zone: TSK reads it in this
+# station's, so shown that way it is the clock reading of whichever computer or
+# camera wrote the file (2026-12-30).
+FAT_TIME_IS = "clock of the device that wrote it, no time zone stored"
+FAT_ACCESS_TIME_IS = "last access date only, FAT keeps no time of day"
+
+
+def fat_volume_type(fs):
+    """"FAT32", "exFAT"... for a FAT volume, '' for any other."""
+    try:
+        ftype = fs.info.ftype
+    except Exception:
+        return ''
+    return _FS_TYPE_LABELS[ftype] if ftype in _FAT_FS_TYPES else ''
+
+
 _MACOS_FS_TYPES = {pytsk3.TSK_FS_TYPE_HFS, pytsk3.TSK_FS_TYPE_APFS}
 _LINUX_FS_TYPES = {pytsk3.TSK_FS_TYPE_EXT2, pytsk3.TSK_FS_TYPE_EXT3, pytsk3.TSK_FS_TYPE_EXT4}
 

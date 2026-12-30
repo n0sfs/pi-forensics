@@ -18,6 +18,7 @@ import multiprocessing
 import email.utils
 from flask import g
 
+from core.file_type_check import ARTIFACT_TYPE as FILE_TYPE_MISMATCH
 from core.paths import (safe_path, case_consolidated_path, classify_case_role, classify_case_role_at, is_bulk_tool_output_dir,
                         acquisition_output_location, path_is_within, CASE_STATUSES_READ_ONLY,
                         case_status_blocking_new_work)
@@ -1355,11 +1356,15 @@ def _record_parsed_artifacts(case_folder, identity, records):
         # /Windows/System32/config/SYSTEM), and deleting by path wiped one
         # image's parsed records whenever another image's were parsed
         # (2026-10-02).
+        # A wrong-type flag is about the file, the other records are what was
+        # read out of it: finding one must not drop the other.
+        own = "=" if records and all(r["artifact_type"] == FILE_TYPE_MISMATCH for r in records) else "<>"
+        only = f" AND artifact_type {own} '{FILE_TYPE_MISMATCH}'"
         if identity.get("source_type") == "image":
             conn.execute("DELETE FROM parsed_artifacts WHERE source_type='image' AND image_path=? AND fs_offset=? "
-                         "AND source_path=?", (identity.get("image_path"), identity.get("fs_offset"), source_path))
+                         "AND source_path=?" + only, (identity.get("image_path"), identity.get("fs_offset"), source_path))
         else:
-            conn.execute("DELETE FROM parsed_artifacts WHERE source_type=? AND source_path=?",
+            conn.execute("DELETE FROM parsed_artifacts WHERE source_type=? AND source_path=?" + only,
                          (identity.get("source_type"), source_path))
         rows = [
             (identity["source_type"], identity.get("image_path"), identity.get("fs_offset"), identity.get("inode"),
@@ -3568,6 +3573,7 @@ COC_ACTION_TO_STEP = {
     "hashdeep_manifest": "hash_manifest",
     "yara_sweep": "yara_sweep",
     "keyword_scan_auto_analyze": "keyword_scan",
+    "file_types_checked": "file_types",
     "recover_deleted_files": "recover_deleted",
     "geolocation_kml_export": "geolocation_export",
 }

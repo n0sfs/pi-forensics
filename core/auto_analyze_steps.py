@@ -12,6 +12,7 @@ from core.tsk_utils import classify_image_profile
 
 IMAGE_STEP_LABELS = {
     "hash_manifest": "Hash Manifest (SHA256)",
+    "file_types": "Files Whose Type Does Not Match Their Name",
     "registry": "Registry Hives (incl. Amcache)",
     "evtx": "Event Logs",
     "prefetch": "Prefetch Files",
@@ -42,12 +43,12 @@ _WINDOWS_EXTRA_PARSERS = ["firewall_log", "bits", "rdp_bitmap_cache"]
 # yara_sweep and keyword_scan suit every system. yara_sweep reports a plain
 # "no rulesets configured" on a station that has none.
 IMAGE_DEFAULT_STEPS = {
-    "windows": ["hash_manifest", *_WINDOWS_PARSERS, "yara_sweep", "keyword_scan"],
-    "linux": ["hash_manifest", "linux_artifacts", "browser_artifacts", "yara_sweep", "keyword_scan"],
-    "macos": ["hash_manifest", "macos_artifacts", "browser_artifacts", "yara_sweep", "keyword_scan"],
+    "windows": ["hash_manifest", "file_types", *_WINDOWS_PARSERS, "yara_sweep", "keyword_scan"],
+    "linux": ["hash_manifest", "file_types", "linux_artifacts", "browser_artifacts", "yara_sweep", "keyword_scan"],
+    "macos": ["hash_manifest", "file_types", "macos_artifacts", "browser_artifacts", "yara_sweep", "keyword_scan"],
     # A stick, card or external drive: no operating system to parse, and the
     # deleted files are usually the question.
-    "storage": ["hash_manifest", "recover_deleted", "recyclebin", "yara_sweep", "keyword_scan"],
+    "storage": ["hash_manifest", "file_types", "recover_deleted", "recyclebin", "yara_sweep", "keyword_scan"],
 }
 # Opt-in: recover_deleted writes files in bulk; android_artifacts cannot be
 # told from any other ext4 image; firewall_log and rdp_bitmap_cache find
@@ -78,13 +79,14 @@ FOLDER_STEPS = {
     # aleapp_scan is slow but is the main source of Android records, and photos
     # are the main source of locations. whatsapp_decrypt_parse searches the
     # whole tree for a key that may not be there.
-    "pull_folder": (["hash_manifest", "android_artifacts", "geolocation_export", "aleapp_scan", "mvt_scan"],
+    "pull_folder": (["hash_manifest", "file_types", "android_artifacts", "geolocation_export", "aleapp_scan", "mvt_scan"],
                     ["whatsapp_decrypt_parse"]),
     "backup_file": (["android_backup_extract", "android_backup_parse", "mvt_scan"], []),
     "bugreport_file": (["bugreport_parse"], []),
-    "windows_folder": (["hash_manifest", *_WINDOWS_PARSERS], [*_WINDOWS_EXTRA_PARSERS, "geolocation_export"]),
-    "linux_folder": (["hash_manifest", "linux_artifacts", "browser_artifacts"], ["geolocation_export"]),
-    "macos_folder": (["hash_manifest", "macos_artifacts", "browser_artifacts"], ["geolocation_export"]),
+    "windows_folder": (["hash_manifest", "file_types", *_WINDOWS_PARSERS], [*_WINDOWS_EXTRA_PARSERS, "geolocation_export"]),
+    "linux_folder": (["hash_manifest", "file_types", "linux_artifacts", "browser_artifacts"], ["geolocation_export"]),
+    "macos_folder": (["hash_manifest", "file_types", "macos_artifacts", "browser_artifacts"], ["geolocation_export"]),
+    # No file_types: an iPhone backup names its files by hash, without extensions.
     "ios_folder": (["hash_manifest", "android_artifacts", "mvt_scan"], ["geolocation_export"]),
     "unknown": ([], []),
 }
@@ -132,7 +134,7 @@ def steps_for_evidence(path, kind, tool=''):
         elif profile in IMAGE_DEFAULT_STEPS:
             default, optional = IMAGE_DEFAULT_STEPS[profile], IMAGE_EXTRA_STEPS[profile]
         else:
-            default = ["hash_manifest", "yara_sweep", "keyword_scan"]
+            default = ["hash_manifest", "file_types", "yara_sweep", "keyword_scan"]
             optional = [s for s in labels if s not in default]
     else:
         labels = FOLDER_STEP_LABELS
@@ -146,7 +148,7 @@ def steps_for_evidence(path, kind, tool=''):
         if profile or not os.path.isdir(path):
             default, optional = FOLDER_STEPS[folder_target_kind(path, profile)]
         else:
-            default, optional = ["hash_manifest"], ["geolocation_export"]
+            default, optional = ["hash_manifest", "file_types"], ["geolocation_export"]
         if profile == 'ios':
             labels = {**labels, "aleapp_scan": "iLEAPP Artifact Scan"}
             default = [*default, "aleapp_scan"]

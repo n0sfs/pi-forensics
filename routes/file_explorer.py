@@ -50,6 +50,7 @@ from core.registry_utils import find_registry_hive_files, parse_registry_hive_fi
 from core.leapp_tsv_utils import parse_leapp_tsv_exports, LEAPP_TSV_ALL_ARTIFACT_TYPES
 from core.takeout_utils import prepare_takeout_root, import_takeout_archive
 from core.apple_export_utils import import_apple_export
+from core.file_type_check import HEADER_BYTES, Tally, check_file, expected_type
 from core.crypto_artifacts import find_crypto_wallet_files, parse_crypto_wallet_file
 from core.android_artifacts import find_android_artifact_files, parse_android_artifact_file
 from core.mobile_artifacts import find_mobile_backup_manifest, parse_mobile_backup_manifest
@@ -94,7 +95,7 @@ from core.whatsapp_utils import (
 )
 from core.ipa_utils import analyze_ipa
 from core.bugreport_utils import parse_bugreport
-from core.jobs import (mark_job_slot_claimed, 
+from core.jobs import (job_stop_requested, mark_job_slot_claimed, 
     job_lock, current_job, update_job, snapshot_job, _stream_subprocess,
     begin_suppress_active_false, end_suppress_active_false, _SERVICE_ACCOUNT_NAME,
 )
@@ -3964,7 +3965,43 @@ def _auto_analyze_mobile_step_android_artifacts(path, dest_dir, source_ip=None, 
     return {**result, "search_gaps": gaps}
 
 
+def _auto_analyze_mobile_step_file_types(path, dest_dir, source_ip=None, user=None):
+    """The folder form of the image step of the same name."""
+    if not os.path.isdir(path):
+        return {"success": True, "status": "not_applicable", "detail": "Not a folder."}
+    tally, gaps, failed = Tally(), [], []
+    for folder, _dirs, names in walk_evidence(path, onerror=failed.append):
+        if job_stop_requested() or tally.limit:
+            break
+        for name in sorted(names):
+            if not expected_type(name):
+                continue
+            if tally.full():
+                gaps.append(f"{tally.limit}, so later files were not checked.")
+                break
+            full = os.path.join(folder, name)
+            try:
+                with open(full, 'rb') as f:
+                    header, st = f.read(HEADER_BYTES), os.fstat(f.fileno())
+            except OSError:
+                tally.unreadable += 1
+                continue
+            tally.checked += 1
+            record = check_file(name, header, st.st_size, st.st_mtime)
+            if record:
+                tally.found += 1
+                _record_parsed_artifacts(dest_dir, {"source_type": "real_fs", "path": full}, [record])
+    if failed:
+        gaps.append(f"{len(failed)} folder(s) could not be read.")
+    result = {**tally.result(), "truncated": bool(gaps), "search_gaps": gaps}
+    log_chain_of_custody("file_types_checked", {"directory": path, "files_checked": tally.checked,
+        "files_unreadable": tally.unreadable, "counts": result["counts"], "truncated": bool(gaps)},
+        source_ip=source_ip, user=user)
+    return result
+
+
 _AUTO_ANALYZE_MOBILE_STEP_FUNCTIONS = {
+    "file_types": _auto_analyze_mobile_step_file_types,
     "registry": _auto_analyze_folder_step(
         find_registry_hive_files, lambda p: parse_registry_hive_file(p, os.path.basename(p)), "registry_hives_parsed"),
     "evtx": _auto_analyze_folder_step(find_evtx_files, parse_evtx_file, "evtx_files_parsed"),

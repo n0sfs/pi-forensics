@@ -10,6 +10,7 @@ import re
 import urllib.parse
 
 from core import report_charts as charts
+from core.file_type_check import ARTIFACT_TYPE as FILE_TYPE_MISMATCH
 from core.case_index_db import (_build_evidence_id_resolvers, _case_index_open_readonly, _resolve_row_evidence_id,
                                 correlate_contacts)
 from core.paths import format_epoch
@@ -252,7 +253,7 @@ def _flags(case, flag, flag_types):
         reason = flag(r["type"], r["title"], r["value"], r["extra"])
         if reason:
             slot = groups.setdefault(re.sub(r" by [\d.,]+ .*?(?=,|$)", "", reason), {"n": 0, "last": None, "ev": set(), "one": reason,
-                                         "example": r["title"][:80] if reason.startswith("A typed command") else ""})
+                                         "example": r["title"][:80] if reason.startswith("A typed command") or r["type"] == FILE_TYPE_MISMATCH else ""})
             slot["n"] += 1
             slot["ev"].add(r["ev"])
             if r["ts"] and (slot["last"] is None or r["ts"] > slot["last"]):

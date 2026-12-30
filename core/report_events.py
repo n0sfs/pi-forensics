@@ -14,6 +14,7 @@ RECOVERY_TOOLS = {
     "extundelete": "extundelete file recovery",
     "foremost": "Foremost file recovery",
     "scalpel": "Scalpel file recovery",
+    "recover_deleted": "Deleted file recovery (from the file system)",
     "triage_scan": "Triage scan (emails, links, numbers)",
 }
 TOOL_LABELS = {
@@ -192,8 +193,15 @@ def method_facts(event):
     return [(k, v) for k, v in facts if v]
 
 
-def run_line(event):
-    """One line for a recovery or scan run."""
+# What re-checking a run's recovered files found, in the words of the run line.
+RUN_CHECK_TEXT = {"match": "files unchanged when checked", "match_manifest": "file list unchanged when checked",
+                  "mismatch": "RECOVERED FILES CHANGED OR MISSING when checked", "missing_file": "FILE LIST MISSING when checked",
+                  "read_error": "files could not be read when checked"}
+
+
+def run_line(event, check=None, checked_at=None):
+    """One line for a recovery or scan run. `check` is the result of Verify
+    All Evidence for it, if there is one."""
     params = event.get("acquisition_parameters") or {}
     source = os.path.basename(str(params.get("source") or ""))
     parts = [str(event.get("timestamp_start") or "no date"), tool_label(event)]
@@ -205,6 +213,8 @@ def run_line(event):
     size = event.get("output_size_bytes")
     if isinstance(size, int) and size:
         parts.append(f"{size:,} bytes written")
+    if isinstance(params.get("file_count"), int):
+        parts.append(f"{params['file_count']:,} file{'s' if params['file_count'] != 1 else ''}")
     summary = event.get("triage_summary")
     if isinstance(summary, dict):
         found = [f"{n:,} {name.replace('_', ' ').removesuffix('s') if n == 1 else name.replace('_', ' ')}" for name, n in summary.items() if n]
@@ -212,4 +222,9 @@ def run_line(event):
     folder = os.path.basename(output_path(event).rstrip("/"))
     if folder:
         parts.append(f"in {folder}")
+    list_hash = (event.get("computed_verification_hashes") or {}).get("sha256")
+    if params.get("manifest_path") and list_hash:
+        parts.append(f"every file hashed in {os.path.basename(str(params['manifest_path']))} (SHA-256 {list_hash})")
+    if check in RUN_CHECK_TEXT:
+        parts.append(RUN_CHECK_TEXT[check] + (f" {checked_at}" if checked_at else ""))
     return ", ".join(parts)

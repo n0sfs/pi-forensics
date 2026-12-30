@@ -297,6 +297,7 @@ PARSED_ARTIFACT_TYPE_LABELS = {
     # Crypto wallet-file detection (2026-08-26, gap-closing round) - a
     # filename/path classifier only (core/crypto_artifacts.py), not internal
     # wallet-content parsing - see that module's docstring for why.
+    "file_type_mismatch": "Wrong File Type for Its Name",
     "crypto_wallet_file": "Cryptocurrency Wallet File",
     # Mobile chat/app artifact parsing (2026-08-26, gap-closing round) - an
     # already-pulled, unencrypted iOS backup's SMS/iMessage/Contacts/Call

@@ -29,11 +29,14 @@ import sqlite3
 import tempfile
 import subprocess
 import threading
+import uuid
 
 import pytsk3
 from flask import Blueprint, jsonify, request, g
 
 from core.auth import requires_auth, requires_permission, _effective_client_ip
+from core.file_type_check import HEADER_BYTES, Tally, check_file, expected_type
+from core.folder_manifest import write_folder_manifest
 from core.image_io import open_tsk_image, pyewf
 from core.paths import (closed_case_refusal, 
     safe_path, log_chain_of_custody, case_consolidated_path, classify_extension,
@@ -43,16 +46,17 @@ from core.config import EVIDENCE_ROOT, ALLOWED_HASH_ALGOS, load_hash_list_sets, 
 import yara
 from core.jobs import (mark_job_slot_claimed, 
     job_lock, current_job, update_job, snapshot_job, _SERVICE_ACCOUNT_NAME,
-    begin_suppress_active_false, end_suppress_active_false, job_stop_requested,
+    begin_suppress_active_false, end_suppress_active_false, job_stop_requested, _case_upsert_event,
 )
-from core.tsk_utils import (
+from core.report_events import RECOVERY_TOOLS
+from core.tsk_utils import (FAT_TIME_IS, fat_volume_type,
     _tsk_walk, _tsk_resolve_filesystems, _tsk_entry_dict, _FAT_FS_TYPES,
     _tsk_open_fs, _tsk_list_dir, _tsk_stream_file, _tsk_parse_inode,
     TSK_MAX_TIMELINE_ENTRIES, ImageUnreadable, TskShortRead, walk_incomplete_notes,
 )
 from core.geo_utils import GEO_IMAGE_EXTENSIONS, EXIF_GEO_TAGS, _geo_points_from_exiftool_entries, _build_geo_kml
 from core.decrypted_sources import get_decrypted_source_kind
-from core.case_file import refuses_closed_case_work
+from core.case_file import _read_case_file, refuses_closed_case_work
 from core.strings_utils import strings_first_lines, format_strings_output, run_capped
 from core.case_index_db import (
     build_scan_patterns, resolve_scan_category_label, scan_match_is_reportable,
@@ -1376,10 +1380,18 @@ def _summarize_yara_sweep(r, ruleset_count):
     return lines
 
 
+def _recovered_list_fields(r):
+    return {k: r[k] for k in ("manifest_path", "manifest_sha256", "record_problem") if r.get(k)}
+
+
 def _summarize_recover_deleted(r):
     if r["files_recovered"]:
         lines = [f"[+] Recovered {r['files_recovered']} file(s), {r['total_bytes'] / (1024 * 1024):.1f} MiB, "
                  f"under {r['output_dir']}"]
+        if r.get("manifest_path"):
+            lines.append(f"[+] Every file is hashed in {os.path.basename(r['manifest_path'])} (SHA-256 of the list: {r['manifest_sha256']})")
+        if r.get("record_problem"):
+            lines.append(f"[!] The recovery was not fully recorded in the case: {r['record_problem']}")
     else:
         lines = ["[+] No recoverable deleted files (with an intact directory entry) were found"
                  + (" in the part of the image that was searched." if r["truncated"] else ".")]
@@ -4776,8 +4788,38 @@ def _create_new_file(dest_file, inode):
     raise FileExistsError(f"no free name for {dest_file}")
 
 
+def _record_recovered_files(image_path, dest_dir, output_root, started, total_bytes, user):
+    """Lists every recovered file with its SHA-256 and records the run in the
+    case (2026-12-30), as a carving run is: Verify All Evidence can then tell a
+    recovered file that was altered afterwards. Returns what the job log and
+    the custody entry say. Raises nothing: the files are already saved."""
+    case_file = case_consolidated_path(dest_dir)
+    done = {}
+    try:
+        events = _read_case_file(case_file).get('events') or [] if case_file else []
+        source = next((e for e in reversed(events) if e.get('tool') not in RECOVERY_TOOLS
+                       and (e.get('acquisition_parameters') or {}).get('output_image_path') == image_path), {})
+        meta = {k: v for k, v in (source.get('case_metadata') or {}).items() if k in ('case_number', 'evidence_id')}
+        meta["examiner"] = user or (source.get('case_metadata') or {}).get('examiner')
+        made = write_folder_manifest(output_root, meta)
+        done.update(manifest_path=made["manifest_path"], manifest_sha256=made["manifest_sha256"])
+        if case_file:
+            _case_upsert_event(case_file, uuid.uuid4().hex, {
+                "tool": "recover_deleted", "case_metadata": meta, "acquisition_status": "COMPLETED",
+                "acquisition_parameters": {
+                    "method": "deleted files read through the file system's own records", "source": image_path,
+                    "output_destination": output_root, "manifest_path": made["manifest_path"], "file_count": made["file_count"],
+                    **({"files_not_hashed": made["unreadable"]} if made["unreadable"] else {})},
+                "timestamp_start": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
+                "execution_time_seconds": round(time.time() - started, 2), "output_size_bytes": total_bytes,
+                "computed_verification_hashes": {"sha256": made["manifest_sha256"]}})
+    except Exception as e:
+        done["record_problem"] = str(e)
+    return done
+
+
 def _run_recover_deleted_body(image_path, dest_dir, progress=None, should_stop=None, max_seconds=IMAGE_RECOVER_MAX_SECONDS,
-                              max_files=IMAGE_RECOVER_MAX_FILES):
+                              max_files=IMAGE_RECOVER_MAX_FILES, user=None):
     """The actual walk-and-recover work, extracted verbatim out of
     image_recover_deleted() (Phase 2 of Linux Artifacts + Auto Analyze,
     2026-08-25) so Auto Analyze can call it directly as one sequenced step
@@ -4894,9 +4936,10 @@ def _run_recover_deleted_body(image_path, dest_dir, progress=None, should_stop=N
         if truncated:
             break
     truncated = truncated or coverage.incomplete
+    recorded = _record_recovered_files(image_path, dest_dir, output_root, start_time, total_bytes, user) if files_recovered else {}
 
     return {
-        "success": True, "output_dir": output_root if files_recovered else None,
+        "success": True, "output_dir": output_root if files_recovered else None, **recorded,
         "files_recovered": files_recovered, "total_bytes": total_bytes,
         "files_skipped_too_large": files_skipped_too_large, "files_skipped_empty": files_skipped_empty,
         "files_errored": files_errored, "files_incomplete": files_incomplete,
@@ -4918,17 +4961,18 @@ def image_recover_deleted():
     if not dest_dir or not os.path.isdir(dest_dir):
         return jsonify({"success": False, "error": "Destination directory not found or outside the permitted evidence directory."}), 400
 
+    user = getattr(g, 'forensic_user', None)
     return _start_image_tool_job(
         "image_recover_deleted", "Recover Deleted Files",
         lambda progress, should_stop: _run_recover_deleted_body(image_path, dest_dir, progress=progress,
                                                                 should_stop=should_stop, max_seconds=None,
-                                                                max_files=IMAGE_RECOVER_JOB_MAX_FILES),
+                                                                max_files=IMAGE_RECOVER_JOB_MAX_FILES, user=user),
         _summarize_recover_deleted,
         "recover_deleted_files_image",
         lambda r: {"image_path": image_path, "output_dir": r["output_dir"], "files_recovered": r["files_recovered"],
                    "total_bytes": r["total_bytes"], "files_skipped_too_large": r["files_skipped_too_large"],
                    "files_skipped_empty": r["files_skipped_empty"], "files_errored": r["files_errored"],
-                   "files_incomplete": r["files_incomplete"], "truncated": r["truncated"],
+                   "files_incomplete": r["files_incomplete"], "truncated": r["truncated"], **_recovered_list_fields(r),
                    "search_gaps": r["search_gaps"], "partitions_skipped": r["partitions_skipped"]},
         {"image_path": image_path, "destination": dest_dir})
 
@@ -5183,6 +5227,52 @@ def _auto_analyze_step_android_artifacts(image_path, case_folder, source_ip=None
         source_ip=source_ip, user=user)
 
 
+def _auto_analyze_step_file_types(image_path, case_folder, source_ip=None, user=None):
+    """Reads the first bytes of every file whose extension names a known type
+    and records the ones that hold something else (core/file_type_check.py)."""
+    coverage = _SearchCoverage()
+    filesystems = coverage.resolve(image_path)
+    if not filesystems:
+        return {"success": False, "error": "No recognized filesystem found in this image."}
+    tally = Tally()
+    for fsinfo in filesystems:
+        try:
+            fs = _tsk_open_fs(image_path, fsinfo['offset'])
+        except Exception as e:
+            coverage.note_open_failure(fsinfo, e)
+            continue
+        time_is = f"file modified time, {FAT_TIME_IS}" if fat_volume_type(fs) else "file modified time"
+        walk_stats = {}
+        for entry, path in _tsk_walk(fs, stats=walk_stats):
+            if entry['is_dir'] or entry['deleted'] or entry['is_virtual'] or not entry['size'] or not expected_type(entry['name']):
+                continue
+            if job_stop_requested():
+                coverage.note(IMAGE_TOOL_STOPPED_NOTE)
+                break
+            if tally.full():
+                coverage.note(f"{tally.limit}, so later files were not checked.")
+                break
+            try:
+                header = fs.open_meta(inode=_tsk_parse_inode(entry['inode'])).read_random(0, min(HEADER_BYTES, entry['size']))
+            except Exception:
+                tally.unreadable += 1
+                continue
+            tally.checked += 1
+            record = check_file(entry['name'], header, entry['size'], entry.get('mtime') or None, time_is)
+            if record:
+                tally.found += 1
+                _record_parsed_artifacts(case_folder, {"source_type": "image", "image_path": image_path, "path": path,
+                                                       "fs_offset": fsinfo['offset'], "inode": entry['inode']}, [record])
+        coverage.note_walk(walk_stats, fsinfo)
+        if coverage.incomplete and (tally.limit or job_stop_requested()):
+            break
+    result = {**tally.result(), "truncated": coverage.incomplete, **coverage.as_dict()}
+    log_chain_of_custody("file_types_checked_image", {"image_path": image_path, "files_checked": tally.checked,
+        "files_unreadable": tally.unreadable, "counts": result["counts"], "truncated": result["truncated"]},
+        source_ip=source_ip, user=user)
+    return result
+
+
 def _auto_analyze_step_yara_sweep(image_path, case_folder, source_ip=None, user=None):
     # Auto Analyze has no per-run ruleset-selection UI (matching hash_
     # manifest's own identical precedent) - auto-selects every ruleset
@@ -5220,19 +5310,20 @@ def _auto_analyze_step_keyword_scan(image_path, case_folder, source_ip=None, use
 
 
 def _auto_analyze_step_recover_deleted(image_path, case_folder, source_ip=None, user=None):
-    result = _run_recover_deleted_body(image_path, case_folder)
+    result = _run_recover_deleted_body(image_path, case_folder, user=user)
     if result["success"]:
         log_chain_of_custody("recover_deleted_files_image", {
             "image_path": image_path, "output_dir": result["output_dir"], "files_recovered": result["files_recovered"],
             "total_bytes": result["total_bytes"], "files_skipped_too_large": result["files_skipped_too_large"],
             "files_skipped_empty": result["files_skipped_empty"], "files_errored": result["files_errored"],
-            "truncated": result["truncated"],
+            "truncated": result["truncated"], **_recovered_list_fields(result),
         }, source_ip=source_ip, user=user)
     return result
 
 
 _AUTO_ANALYZE_STEP_FUNCTIONS = {
     "hash_manifest": _auto_analyze_step_hash_manifest,
+    "file_types": _auto_analyze_step_file_types,
     "registry": _auto_analyze_step_registry,
     "evtx": _auto_analyze_step_evtx,
     "prefetch": _auto_analyze_step_prefetch,

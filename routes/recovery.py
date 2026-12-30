@@ -20,6 +20,7 @@ from flask import Blueprint, jsonify, request
 
 from core.image_io import is_ewf, media_size, open_media
 from core.evidence_ids import resolve_evidence_id
+from core.output_hashes import record_output_hashes
 from core.write_block import source_write_block_problem
 from core.priv import priv_argv
 from core.auth import requires_auth, requires_permission
@@ -90,6 +91,17 @@ def _confirm_recovery_output_or_fail(dest_dir, tool_label, append_log):
     return False
 
 
+def _hash_recovered_files(report_data, dest_dir, append_log):
+    """Lists every recovered file with its SHA-256 (2026-12-30), so a file
+    altered after the recovery can be told from one that was not. The tools
+    write as root, so ownership comes back first. A folder is not hashed after
+    Stop, and an empty one has nothing to list."""
+    if snapshot_job()["status"] == "Stopped" or not os.path.isdir(dest_dir):
+        return
+    reclaim_ownership(dest_dir)
+    record_output_hashes(report_data, dest_dir, append_log)
+
+
 def execution_worker_photorec(source, dest_dir, report_file_path, report_data):
     """
     PhotoRec file-carving recovery. Only ever reads from `source` and writes
@@ -158,6 +170,7 @@ def execution_worker_photorec(source, dest_dir, report_file_path, report_data):
         )
 
         if proc.returncode == 0 and not write_confirm_failed:
+            _hash_recovered_files(report_data, dest_dir, append_log)
             update_job(status="Completed Successfully", progress_percent=100.0, transferred_bytes=final_size)
             append_log(f"[+] PhotoRec recovery completed. Recovered data size: {final_size} bytes")
             report_data["acquisition_status"] = "COMPLETED"
@@ -235,6 +248,7 @@ def execution_worker_extundelete(source, dest_dir, report_file_path, report_data
         )
 
         if proc.returncode == 0 and not write_confirm_failed:
+            _hash_recovered_files(report_data, dest_dir, append_log)
             update_job(status="Completed Successfully", progress_percent=100.0, transferred_bytes=final_size)
             append_log(f"[+] extundelete completed. Recovered data in {dest_dir}/RECOVERED_FILES/")
             report_data["acquisition_status"] = "COMPLETED"
@@ -327,6 +341,7 @@ def execution_worker_foremost(source, dest_dir, report_file_path, report_data):
         )
 
         if proc.returncode == 0 and not write_confirm_failed:
+            _hash_recovered_files(report_data, dest_dir, append_log)
             update_job(status="Completed Successfully", progress_percent=100.0, transferred_bytes=final_size)
             append_log(f"[+] foremost completed. Recovered data size: {final_size} bytes")
             report_data["acquisition_status"] = "COMPLETED"
@@ -394,6 +409,7 @@ def execution_worker_scalpel(source, dest_dir, report_file_path, report_data):
         )
 
         if proc.returncode == 0 and not write_confirm_failed:
+            _hash_recovered_files(report_data, dest_dir, append_log)
             update_job(status="Completed Successfully", progress_percent=100.0, transferred_bytes=final_size)
             append_log(f"[+] scalpel completed. Recovered data size: {final_size} bytes")
             report_data["acquisition_status"] = "COMPLETED"

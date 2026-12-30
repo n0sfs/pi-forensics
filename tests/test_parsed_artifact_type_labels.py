@@ -43,7 +43,7 @@ _LINUX_ARTIFACT_TYPES = {
     "linux_systemd_unit", "linux_ssh_authorized_key", "linux_ssh_known_host", "linux_ld_preload", "linux_package_change",
 }
 _URL_IOC_ARTIFACT_TYPES = {"browser_url_ioc_match"}
-_CRYPTO_ARTIFACT_TYPES = {"crypto_wallet_file"}
+_CRYPTO_ARTIFACT_TYPES = {"crypto_wallet_file", "file_type_mismatch"}
 _MOBILE_ARTIFACT_TYPES = {"mobile_sms_message", "mobile_contact", "mobile_call_log"}
 _NTFS_JOURNAL_ARTIFACT_TYPES = {"mft_file_record", "usnjrnl_change_record"}
 _REGISTRY_ARTIFACT_TYPES = _REGISTRY_ARTIFACT_TYPES | {
