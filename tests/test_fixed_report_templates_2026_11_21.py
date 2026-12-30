@@ -67,7 +67,7 @@ def _export(client, report, template, fmt):
 def test_every_fixed_template_lists_each_item_and_its_full_hash(client, evidence_root, template):
     _, report = _case(evidence_root)
     html_out = _export(client, report, template, "html").decode()
-    for needle in ("ITEM-02", "ITEM-03", SHA, "Folders (logical)"):
+    for needle in ("ITEM-02", "ITEM-03", SHA, "Folder copy (logical)"):
         assert needle in html_out, (template, needle)
     assert _export(client, report, template, "pdf").startswith(b"%PDF")
 

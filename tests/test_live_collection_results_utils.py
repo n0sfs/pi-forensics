@@ -203,7 +203,7 @@ def test_truncated_json_file_is_skipped_not_raised(tmp_path):
 def test_unexpected_top_level_shape_is_skipped_not_raised(tmp_path):
     run_dir = str(tmp_path / "run")
     os.makedirs(run_dir)
-    _write_json(run_dir, "processes.json", {"this": "should have been an array"})
+    _write_json(run_dir, "processes.json", "should have been an array")
     records = lcru.parse_windows_collector_run(run_dir, run_timestamp=1.0)
     assert records == []
 

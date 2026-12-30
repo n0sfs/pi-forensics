@@ -177,7 +177,7 @@ def test_html_export_shows_the_linked_exhibit_number(client, evidence_root):
     })
 
     html_out = _export_preview(client, report_path)
-    assert "Linked Exhibit(s)" in html_out
+    assert "<th>Items</th>" in html_out
     assert "Exhibit 1 - drive_image.dd" in html_out
 
 
@@ -200,7 +200,7 @@ def test_html_export_with_no_linked_files_renders_a_clean_empty_cell_not_a_crash
         "report_path": report_path, "from_custodian": "A", "to_custodian": "B",
     })
     html_out = _export_preview(client, report_path)
-    assert "Linked Exhibit(s)" in html_out
+    assert "<th>Items</th>" in html_out
 
 
 def test_pdf_export_also_renders_with_a_linked_exhibit(client, evidence_root):
@@ -213,3 +213,34 @@ def test_pdf_export_also_renders_with_a_linked_exhibit(client, evidence_root):
     pdf_bytes = _export_preview(client, report_path, fmt="pdf")
     assert pdf_bytes[:4] == b"%PDF"
     assert len(pdf_bytes) > 500
+
+
+def test_an_evidence_item_can_change_hands_at_an_earlier_time(client, evidence_root):
+    """The seized drive itself is what moves, and it is often logged later.
+    Only this case's own Evidence IDs are accepted."""
+    _folder, report_path = _make_real_case(evidence_root)
+    with open(report_path) as f:
+        data = json.load(f)
+    data["events"] = [{"event_id": "e1", "tool": "dd", "acquisition_status": "COMPLETED",
+                       "case_metadata": {"evidence_id": "ITEM-01"}}]
+    with open(report_path, "w") as f:
+        json.dump(data, f)
+    entry = client.post("/api/cases/custody/add", json={
+        "report_path": report_path, "from_custodian": "A", "to_custodian": "B",
+        "evidence_ids": ["ITEM-01", "ITEM-99", 5], "occurred_at": "2026-01-02T16:40"}).get_json()["entry"]
+    assert entry["evidence_ids"] == ["ITEM-01"]
+    assert entry["occurred_at"] == "2026-01-02 16:40"
+    assert entry["timestamp"] > entry["occurred_at"]
+    html_out = _export_preview(client, report_path)
+    assert "<td>2026-01-02 16:40</td><td>A</td><td>B</td><td>ITEM-01</td>" in html_out
+    assert _export_preview(client, report_path, fmt="pdf")[:4] == b"%PDF"
+
+
+@pytest.mark.parametrize("when", ["tomorrow", "2026-13-40T10:00", "2999-01-01T10:00"])
+def test_a_wrong_or_future_handover_time_is_refused(client, evidence_root, when):
+    _folder, report_path = _make_real_case(evidence_root)
+    res = client.post("/api/cases/custody/add", json={
+        "report_path": report_path, "from_custodian": "A", "to_custodian": "B", "occurred_at": when})
+    assert res.status_code == 400
+    with open(report_path) as f:
+        assert json.load(f)["custody_log"] == []

@@ -118,6 +118,10 @@ def update_job(**kwargs):
         # Lost-case-record warnings stay pinned to the top of the log for the
         # rest of the job: every worker rebuilds 'log' wholesale from its own
         # buffer, which would otherwise erase them on the next line.
+        if getattr(_worker_generation, 'gen', None) is not None:
+            # Which job these fields describe. A page polls every 2 s, so a job
+            # that starts and ends between two polls is only noticed by this.
+            current_job['job_seq'] = _worker_generation.gen
         warnings = current_job.get('_case_record_warnings')
         if warnings and 'log' in kwargs:
             kwargs['log'] = "\n".join(warnings) + "\n" + (kwargs['log'] or '')

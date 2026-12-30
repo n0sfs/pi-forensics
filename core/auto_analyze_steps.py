@@ -45,6 +45,9 @@ IMAGE_DEFAULT_STEPS = {
     "windows": ["hash_manifest", *_WINDOWS_PARSERS, "yara_sweep", "keyword_scan"],
     "linux": ["hash_manifest", "linux_artifacts", "browser_artifacts", "yara_sweep", "keyword_scan"],
     "macos": ["hash_manifest", "macos_artifacts", "browser_artifacts", "yara_sweep", "keyword_scan"],
+    # A stick, card or external drive: no operating system to parse, and the
+    # deleted files are usually the question.
+    "storage": ["hash_manifest", "recover_deleted", "recyclebin", "yara_sweep", "keyword_scan"],
 }
 # Opt-in: recover_deleted writes files in bulk; android_artifacts cannot be
 # told from any other ext4 image; firewall_log and rdp_bitmap_cache find
@@ -53,6 +56,7 @@ IMAGE_EXTRA_STEPS = {
     "windows": ["recover_deleted", *_WINDOWS_EXTRA_PARSERS],
     "linux": ["recover_deleted", "android_artifacts"],
     "macos": ["recover_deleted"],
+    "storage": ["evtx", "browser_artifacts", "powershell_history"],
 }
 
 FOLDER_STEP_LABELS = {
@@ -71,11 +75,11 @@ FOLDER_STEP_LABELS = {
 
 # target kind -> (steps that run by default, optional steps)
 FOLDER_STEPS = {
-    # aleapp_scan is slow but is the main source of Android records. The two
-    # optional steps search the whole tree: for a WhatsApp key that may not be
-    # there, and for photos.
-    "pull_folder": (["hash_manifest", "android_artifacts", "aleapp_scan", "mvt_scan"],
-                    ["whatsapp_decrypt_parse", "geolocation_export"]),
+    # aleapp_scan is slow but is the main source of Android records, and photos
+    # are the main source of locations. whatsapp_decrypt_parse searches the
+    # whole tree for a key that may not be there.
+    "pull_folder": (["hash_manifest", "android_artifacts", "geolocation_export", "aleapp_scan", "mvt_scan"],
+                    ["whatsapp_decrypt_parse"]),
     "backup_file": (["android_backup_extract", "android_backup_parse", "mvt_scan"], []),
     "bugreport_file": (["bugreport_parse"], []),
     "windows_folder": (["hash_manifest", *_WINDOWS_PARSERS], [*_WINDOWS_EXTRA_PARSERS, "geolocation_export"]),
@@ -123,8 +127,7 @@ def steps_for_evidence(path, kind, tool=''):
         profile = _image_profile(path)
         labels = IMAGE_STEP_LABELS
         if profile == 'mixed':
-            default = list(dict.fromkeys(s for steps in IMAGE_DEFAULT_STEPS.values() for s in steps
-                                         if s != 'macos_artifacts'))
+            default = list(dict.fromkeys(s for system in ('windows', 'linux') for s in IMAGE_DEFAULT_STEPS[system]))
             optional = [s for s in labels if s not in default]
         elif profile in IMAGE_DEFAULT_STEPS:
             default, optional = IMAGE_DEFAULT_STEPS[profile], IMAGE_EXTRA_STEPS[profile]
@@ -149,3 +152,60 @@ def steps_for_evidence(path, kind, tool=''):
             default = [*default, "aleapp_scan"]
     return {"profile": profile or "unknown", "step_labels": labels,
             "default_steps": list(default), "optional_steps": list(optional)}
+
+
+# what a step counted -> (one, several)
+_COUNTED = {
+    "records": ("record", "records"),
+    "hashed": ("file hashed", "files hashed"),
+    "hits": ("search hit", "search hits"),
+    "recovered": ("deleted file recovered", "deleted files recovered"),
+    "located": ("photo or video with a location", "photos or videos with a location"),
+}
+
+
+def _step_numbers(result):
+    counts = result.get("counts")
+    return {"records": sum(v for v in counts.values() if isinstance(v, int)) if isinstance(counts, dict) else 0,
+            "hashed": result.get("files_hashed") or result.get("file_count") or 0,
+            "hits": result.get("total_hits") or 0,
+            "recovered": result.get("files_recovered") or 0,
+            "located": result.get("points_found") or 0}
+
+
+def _phrases(numbers):
+    return ", ".join(f"{n:,} {_COUNTED[k][n != 1]}" for k, n in numbers.items() if n)
+
+
+def describe_step_result(result):
+    """' 1,204 records.' for one finished step's log line; a parser that ran and
+    found nothing says so, since "complete" alone reads as if it found something."""
+    found = _phrases(_step_numbers(result))
+    if found:
+        return f" {found}."
+    known = ("counts", "files_hashed", "file_count", "total_hits", "files_recovered", "points_found")
+    return " Nothing found." if any(k in result for k in known) else ""
+
+
+def summarize_run(step_results):
+    """One line for the finish message: what the whole run produced."""
+    totals = dict.fromkeys(_COUNTED, 0)
+    for r in step_results:
+        if r["status"] == "ok" and isinstance(r.get("detail"), dict):
+            for k, v in _step_numbers(r["detail"]).items():
+                totals[k] += v
+    found = _phrases(totals)
+    failed = [r["step"].replace("_", " ") for r in step_results if r["status"] == "error"]
+    line = f"{sum(1 for r in step_results if r['status'] == 'ok')} of {len(step_results)} steps ran"
+    line += f": {found}." if found else "; nothing was found."
+    return line + (f" Did not run: {', '.join(failed)} (see the log)." if failed else "")
+
+
+def finished_status(step_results):
+    """The job status for a run that reached its last step."""
+    failed = sum(1 for r in step_results if r["status"] == "error")
+    if failed:
+        return f"Completed with warnings - {failed} step{'s' if failed != 1 else ''} did not run (see the log)"
+    if any(r.get("incomplete") for r in step_results):
+        return "Completed - not everything was searched (see the log)"
+    return "Completed Successfully"

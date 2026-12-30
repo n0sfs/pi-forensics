@@ -20,8 +20,10 @@ from flask import Blueprint, jsonify, request, g
 from core.auth import requires_auth, requires_permission
 from core.paths import safe_path, log_chain_of_custody, classify_extension, case_consolidated_path, FILE_VIEW_EXTENSION_CATEGORIES
 from core.case_file import refuses_read_only_case
+from core.report_events import RECOVERY_TOOLS
 from core.auto_analyze_steps import steps_for_evidence
 from core.case_index_db import (
+    NOT_AN_EXTRACTED_COPY,
     case_index_db_path, _case_index_connect,
     _case_index_open_readonly, _case_index_open_write,
     _tags_for_paths, _analysis_results_for_paths, TRIAGE_PATTERNS,
@@ -182,10 +184,14 @@ def case_index_summary():
                 parsed_artifact_counts[row[0]] = row[1]
             for row in conn.execute(
                     "SELECT t.id, t.name, t.color, t.notable, t.is_default, t.severity, "
-                    "(SELECT COUNT(*) FROM tagged_items WHERE tag_id=t.id) "
+                    "(SELECT COUNT(*) FROM tagged_items WHERE tag_id=t.id), "
+                    f"(SELECT COUNT(*) FROM tagged_items ti WHERE ti.tag_id=t.id AND {NOT_AN_EXTRACTED_COPY}) "
                     "FROM tags t ORDER BY t.is_default DESC, t.name"):
                 tags.append({"id": row[0], "name": row[1], "color": row[2], "notable": bool(row[3]),
                              "is_default": bool(row[4]), "severity": row[5], "count": row[6],
+                             # `count` matches the rows File Views lists; this one counts an
+                             # in-image file and its extracted copy as the one file they are.
+                             "file_count": row[7],
                              # Self-applied to this app's own files (the case JSON and index
                              # are 'report' role), so a brand-new empty case is never
                              # "1 Tagged Item" on the Overview.
@@ -773,6 +779,8 @@ def case_index_analysis_coverage():
     if not case_folder or not os.path.isdir(case_folder):
         return jsonify({"success": False, "error": "Case folder not found."}), 400
     result = compute_case_analysis_coverage(case_folder)
+    # A carving or triage run is work done on an item listed here already.
+    result['items'] = [item for item in result['items'] if item['tool'] not in RECOVERY_TOOLS]
     for item in result['items']:
         item.update(steps_for_evidence(item['target_path'], item['kind'], item['tool']))
     return jsonify({"success": True, **result})

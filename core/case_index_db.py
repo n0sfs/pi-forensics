@@ -22,7 +22,9 @@ from core.paths import (safe_path, case_consolidated_path, classify_case_role, c
                         acquisition_output_location, path_is_within, CASE_STATUSES_READ_ONLY,
                         case_status_blocking_new_work)
 from core.config import get_keyword_lists, get_privacy_tool_apps
+from core.card_numbers import CARD_RE_BYTES, is_card_number
 from core.case_file import case_write_lock, _read_case_file, _write_case_file
+from core.report_events import evidence_item_count
 import core.config as config
 
 # --- Quick Triage Scan: pattern definitions ---
@@ -47,7 +49,7 @@ TRIAGE_PATTERNS = {
     "emails": re.compile(rb'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}'),
     "urls": re.compile(rb'https?://[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+'),
     "ip_addresses": re.compile(rb'\b(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\b'),
-    "credit_card_numbers": re.compile(rb'\b(?:\d[ -]?){13,19}\b'),
+    "credit_card_numbers": CARD_RE_BYTES,
     # Two branches, because the old single pattern (rb'\b\d{3}[-.]?\d{3}[-.]?
     # \d{4}\b') matched only a bare NANP number and missed every form a phone
     # extraction actually produces - measured against the real compiled
@@ -414,6 +416,8 @@ def scan_match_is_reportable(category, value):
     """
     if category.startswith(KEYWORD_CATEGORY_PREFIX):
         return True
+    if category == "credit_card_numbers":
+        return is_card_number(value)
     return len(value) > 4
 
 def resolve_scan_category_label(category):
@@ -1439,13 +1443,13 @@ def collect_case_analysis_findings(case_folder,
 
         flagged_total = conn.execute(
             f"SELECT COUNT(*) FROM tagged_items ti JOIN tags t ON t.id = ti.tag_id "
-            f"WHERE t.name NOT IN ({placeholders})", tuple(system_tags)).fetchone()[0]
+            f"WHERE t.name NOT IN ({placeholders}) AND {NOT_AN_EXTRACTED_COPY}", tuple(system_tags)).fetchone()[0]
         flagged = []
         for row in conn.execute(
                 f"SELECT t.name, t.notable, t.severity, ti.name, ti.path, ti.comment, "
                 f"ti.tagged_by, ti.tagged_at "
                 f"FROM tagged_items ti JOIN tags t ON t.id = ti.tag_id "
-                f"WHERE t.name NOT IN ({placeholders}) "
+                f"WHERE t.name NOT IN ({placeholders}) AND {NOT_AN_EXTRACTED_COPY} "
                 # Notable first, then the rest newest-first: if this list is
                 # capped, what survives must be what matters most.
                 f"ORDER BY t.notable DESC, ti.tagged_at DESC LIMIT ?",
@@ -1526,6 +1530,13 @@ def has_case_analysis_activity(analysis_results_count, total_files, keyword_hit_
 
 # One default tag per classify_case_role() outcome - see the schema seed
 # comment above for why this exists as four tags instead of one lump one.
+# Extracting a tagged file from an image tags the copy too, with the same tag,
+# name and comment. Counting both reported two flagged files as four. For a
+# query over tagged_items aliased `ti`.
+NOT_AN_EXTRACTED_COPY = (
+    "NOT (ti.source_type = 'real_fs' AND EXISTS (SELECT 1 FROM tagged_items o WHERE o.source_type = 'image' "
+    "AND o.tag_id = ti.tag_id AND o.name = ti.name AND coalesce(o.comment, '') = coalesce(ti.comment, '')))")
+
 CASE_ROLE_TAG_NAMES = {
     'report': 'Report Export',
     'analysis_log': 'Analysis Log / Hash',
@@ -1533,6 +1544,19 @@ CASE_ROLE_TAG_NAMES = {
     'backup': 'Backup Snapshot',
     'case_bundle': 'Case Bundle Export',
 }
+
+# The case's own working files. They are listed with the reports in File
+# Explorer, but tagging them "Report Export" made every new case count as
+# already exported.
+_CASE_RECORD_RE = re.compile(r'((?:^|/)case_info\.json|_case\.json|_case_index\.db|_case_tags\.json)(\.sha256)?$', re.IGNORECASE)
+
+
+def _role_tag_name(name):
+    """The default tag for a file this station wrote, or None."""
+    if _CASE_RECORD_RE.search(name or ''):
+        return None
+    return CASE_ROLE_TAG_NAMES.get(classify_case_role(name))
+
 
 def _auto_tag_case_artifact(case_folder, file_path):
     """Applies the role-specific default tag (CASE_ROLE_TAG_NAMES, keyed by
@@ -1555,7 +1579,7 @@ def _auto_tag_case_artifact(case_folder, file_path):
     not once per re-export."""
     if not case_folder or not case_consolidated_path(case_folder):
         return
-    tag_name = CASE_ROLE_TAG_NAMES.get(classify_case_role(os.path.basename(file_path)))
+    tag_name = _role_tag_name(os.path.basename(file_path))
     if not tag_name:
         return
     db_path = case_index_db_path(case_folder)
@@ -1657,7 +1681,7 @@ def _migrate_legacy_case_artifact_tag(conn):
     old_id = old[0]
     for row_id, path, name in conn.execute(
             "SELECT id, path, name FROM tagged_items WHERE tag_id=?", (old_id,)).fetchall():
-        new_name = CASE_ROLE_TAG_NAMES.get(classify_case_role(name or (os.path.basename(path) if path else '')))
+        new_name = _role_tag_name(name or (os.path.basename(path) if path else ''))
         new_tag = conn.execute("SELECT id FROM tags WHERE name=?", (new_name,)).fetchone() if new_name else None
         if not new_tag:
             conn.execute("DELETE FROM tagged_items WHERE id=?", (row_id,))
@@ -1692,7 +1716,8 @@ _artifact_backfill_last_run = {}  # case_folder -> epoch seconds of last complet
 
 def _untag_misfiled_evidence(conn, case_folder):
     """Removes the station-output tags earlier versions of this sweep put on
-    evidence (an extraction's own auth.log filed under "Analysis Log / Hash").
+    evidence (an extraction's own auth.log filed under "Analysis Log / Hash")
+    and on the case's own record files.
     Only rows the station itself added are considered - never an examiner's."""
     placeholders = ','.join('?' * len(CASE_ROLE_TAG_NAMES))
     rows = conn.execute(
@@ -1700,7 +1725,8 @@ def _untag_misfiled_evidence(conn, case_folder):
         f"WHERE i.source_type='real_fs' AND i.tagged_by='system' AND t.name IN ({placeholders})",
         list(CASE_ROLE_TAG_NAMES.values())).fetchall()
     stale = [(row_id,) for row_id, path in rows
-             if path and classify_case_role(os.path.basename(path)) and not classify_case_role_at(path, case_folder)]
+             if path and (_CASE_RECORD_RE.search(path)
+                          or (classify_case_role(os.path.basename(path)) and not classify_case_role_at(path, case_folder)))]
     if stale:
         conn.executemany("DELETE FROM tagged_items WHERE id=?", stale)
         conn.commit()
@@ -1713,10 +1739,8 @@ def _backfill_case_artifact_tags(case_folder):
     they always reflect everything this app has ever generated for the
     case, not just what's been tagged since each individual write site
     started calling _auto_tag_case_artifact(). Also runs the one-time
-    legacy-tag migration first (see _migrate_legacy_case_artifact_tag),
-    but only if the case's index DB already exists - never eagerly creates
-    one just to check, so a case with no artifacts yet and no prior index
-    still gets no DB file, matching this module's existing laziness.
+    legacy-tag migration first (see _migrate_legacy_case_artifact_tag).
+    A case with no index yet gets one here, with its default tags.
 
     Called from case_index_summary() on every fetch - THROTTLED to once per
     _ARTIFACT_BACKFILL_INTERVAL_SECONDS per case_folder (added 2026-09-01,
@@ -1752,6 +1776,8 @@ def _backfill_case_artifact_tags(case_folder):
                 _untag_misfiled_evidence(conn, case_folder)
             finally:
                 conn.close()
+        elif db_path:
+            _case_index_connect(db_path).close()  # a new case needs its default tags to choose from
         scanned = 0
         for root, dirs, files in os.walk(case_folder):
             dirs[:] = [d for d in dirs if d not in _ARTIFACT_SCAN_SKIP_DIR_NAMES
@@ -1968,6 +1994,7 @@ def list_case_folders(unreadable_out=None):
                     "case_status": data.get('case_status') or 'Open',
                     "status_before_archive": data.get('status_before_archive'),
                     "event_count": len(data.get('events', [])),
+                    "evidence_item_count": evidence_item_count(data.get('events')),
                     "schema": "consolidated",
                 })
             except (json.JSONDecodeError, OSError) as e:

@@ -43,7 +43,13 @@ function Write-ArtifactJson {
     param([string]$Name, $Data)
     $path = Join-Path $RunDir "$Name.json"
     try {
-        $Data | ConvertTo-Json -Depth 6 -ErrorAction Stop | Out-File -FilePath $path -Encoding utf8
+        $json = $Data | ConvertTo-Json -Depth 6 -ErrorAction Stop | Out-String
+        # PowerShell writes a list of one as a bare object. Every artifact
+        # except these two is a list, so put the brackets back.
+        if ($Name -notin @('system_info', 'clipboard') -and $json.TrimStart().StartsWith('{')) {
+            $json = "[$json]"
+        }
+        $json | Out-File -FilePath $path -Encoding utf8
         return $true
     } catch {
         Write-CollectionLog -Category $Name -Status 'failed' -Detail $_.Exception.Message
@@ -275,10 +281,12 @@ try {
 
 # --- 4. Logged-on users / sessions ---
 try {
-    $sessions = quser 2>$null | Select-Object -Skip 1 | ForEach-Object {
+    # @() because Windows PowerShell 5.1 gives a single object no Count, and
+    # one logged-on user is the usual case.
+    $sessions = @(quser 2>$null | Select-Object -Skip 1 | ForEach-Object {
         $line = $_ -replace '^\s+', ''
         [PSCustomObject]@{ raw_line = $line }
-    }
+    })
     if ($sessions -and $sessions.Count -gt 0) {
         if (Write-ArtifactJson -Name 'logged_on_users' -Data $sessions) {
             Write-CollectionLog -Category 'logged_on_users' -Status 'ok' -Detail "$($sessions.Count) session(s)"

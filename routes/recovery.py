@@ -18,6 +18,8 @@ import threading
 
 from flask import Blueprint, jsonify, request
 
+from core.image_io import is_ewf, media_size, open_media
+from core.evidence_ids import resolve_evidence_id
 from core.write_block import source_write_block_problem
 from core.priv import priv_argv
 from core.auth import requires_auth, requires_permission
@@ -613,7 +615,7 @@ def execution_worker_triage_scan(source, dest_dir, report_file_path, report_data
                 append_log(f"[!] Stopped after {TRIAGE_FOLDER_MAX_FILES} files - this folder holds more "
                            f"than this scan will read, so the result is NOT a complete view of it.")
         else:
-            with open(source, 'rb') as source_stream:
+            with open_media(source) as source_stream:
                 if not _scan_stream(source_stream):
                     append_log("[!] Scan stopped by user.")
 
@@ -701,6 +703,12 @@ def execution_worker_triage_scan(source, dest_dir, report_file_path, report_data
         clear_active_proc()
 
 
+# The carvers read a file's raw bytes, so an E01 would be searched compressed and
+# "recover" next to nothing - reported as a clean result.
+E01_NOT_CARVABLE = ("This tool cannot read inside an E01 image. In File Explorer, right-click the image and choose "
+                    "Convert Image Format to make a raw (.dd) copy, then recover from that copy.")
+
+
 def _recovery_destination_problem(dest_path, source):
     """Why a recovery destination must be refused, or None (2026-10-09).
     Acquisition already refuses both; recovery did not, so the default `/mnt`
@@ -757,6 +765,9 @@ def start_photorec():
         if not source or not os.path.isfile(source):
             update_job(active=False)
             return jsonify({"error": f"Source '{source_raw}' is not a recognized device or a valid image file in the permitted evidence directory."}), 400
+        if is_ewf(source):
+            update_job(active=False)
+            return jsonify({"error": E01_NOT_CARVABLE}), 400
 
     if not dest_path:
         update_job(active=False)
@@ -771,7 +782,7 @@ def start_photorec():
     # (a review pass found this exact unguarded pattern at 9 call sites
     # across both files, all fixed the same way).
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, source=source)
     base_name = f"{case_num}_{evidence_id}_photorec"
     job_dest_dir = os.path.join(dest_path, base_name)
     # Never run into an earlier run's output (2026-10-02) - including the
@@ -854,6 +865,9 @@ def start_extundelete():
         if not source or not os.path.isfile(source):
             update_job(active=False)
             return jsonify({"error": f"Source '{source_raw}' is not a recognized device or a valid image file in the permitted evidence directory."}), 400
+        if is_ewf(source):
+            update_job(active=False)
+            return jsonify({"error": E01_NOT_CARVABLE}), 400
 
     if not dest_path:
         update_job(active=False)
@@ -864,7 +878,7 @@ def start_extundelete():
         return jsonify({"error": _dest_problem}), 400
 
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, source=source)
     base_name = f"{case_num}_{evidence_id}_extundelete"
     job_dest_dir = os.path.join(dest_path, base_name)
     # extundelete writes RECOVERED_FILES/ inside it, merging into (and
@@ -949,6 +963,9 @@ def start_foremost():
         if not source or not os.path.isfile(source):
             update_job(active=False)
             return jsonify({"error": f"Source '{source_raw}' is not a recognized device or a valid image file in the permitted evidence directory."}), 400
+        if is_ewf(source):
+            update_job(active=False)
+            return jsonify({"error": E01_NOT_CARVABLE}), 400
 
     if not dest_path:
         update_job(active=False)
@@ -959,7 +976,7 @@ def start_foremost():
         return jsonify({"error": _dest_problem}), 400
 
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, source=source)
     base_name = f"{case_num}_{evidence_id}_foremost"
     job_dest_dir = os.path.join(dest_path, base_name)
     # Deliberately NOT pre-created - foremost refuses to run if its output
@@ -1043,6 +1060,9 @@ def start_scalpel():
         if not source or not os.path.isfile(source):
             update_job(active=False)
             return jsonify({"error": f"Source '{source_raw}' is not a recognized device or a valid image file in the permitted evidence directory."}), 400
+        if is_ewf(source):
+            update_job(active=False)
+            return jsonify({"error": E01_NOT_CARVABLE}), 400
 
     if not dest_path:
         update_job(active=False)
@@ -1053,7 +1073,7 @@ def start_scalpel():
         return jsonify({"error": _dest_problem}), 400
 
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, source=source)
     base_name = f"{case_num}_{evidence_id}_scalpel"
     job_dest_dir = os.path.join(dest_path, base_name)
     # Deliberately NOT pre-created - same reason as foremost above.
@@ -1152,7 +1172,7 @@ def start_triage_scan():
         return jsonify({"error": _dest_problem}), 400
 
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, source=source)
     base_name = f"{case_num}_{evidence_id}_triagescan"
     job_dest_dir = os.path.join(dest_path, base_name)
     # A second scan with the same IDs rewrote emails.txt etc. over the first
@@ -1187,7 +1207,7 @@ def start_triage_scan():
                 if seen >= TRIAGE_FOLDER_MAX_FILES:
                     break
         else:
-            total_bytes = os.path.getsize(source)
+            total_bytes = media_size(source)
     except Exception:
         pass
 

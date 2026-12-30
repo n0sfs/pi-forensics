@@ -66,6 +66,8 @@ from flask import Blueprint, jsonify, request, g, send_file, Response
 from core.errors import friendly_error
 from core.geo_utils import _exif_datetime_to_iso
 from core.auth import requires_auth, requires_permission, get_current_user_permissions, _effective_client_ip
+from core.folder_manifest import MAX_NAMED, verify_listed_files
+from core.image_io import open_media_to_hash
 from core.paths import (
     safe_path, log_chain_of_custody, case_consolidated_path,
     classify_extension, classify_case_role, classify_case_role_at, sanitize_case_slug, format_epoch,
@@ -86,9 +88,12 @@ from core.windows_activity_utils import format_seconds
 from core import report_charts
 from core.report_blocks import overview_blocks, activity_blocks
 from core.report_insights import build_report_insights
+from core.report_events import (continued_passes, evidence_item_count, method_facts, run_line, source_facts, source_summary,
+                                split_events, tool_label)
 from core.windows_zones import WINDOWS_ZONES
 from core.redaction import Redactor, RedactionError, REDACTION_MARK
 from core.case_index_db import (
+    NOT_AN_EXTRACTED_COPY,
     _tags_for_paths, _analysis_results_for_paths, _auto_tag_case_artifact,
     _case_index_open_readonly, list_case_folders, correlate_contacts,
     CONTACT_CORRELATION_COMM_TYPES, CONTACT_CORRELATION_EMAIL_COMM_TYPES,
@@ -243,7 +248,7 @@ REPORTING_STAT_DEFINITIONS = [
     {"key": "active_cases", "label": "Active Cases",
      "description": "Cases not yet marked Closed or Archived - work still open."},
     {"key": "evidence_items", "label": "Evidence Items",
-     "description": "Total acquisition events recorded across every consolidated-format case."},
+     "description": "Different evidence items acquired, across every case. Two copies of one phone count once, and recovery runs are not counted."},
     {"key": "reports_exported", "label": "Reports Exported",
      "description": "PDF/HTML report exports logged station-wide. Only counts exports made after this stat "
                      "shipped (2026-09-03) - report exports weren't logged to the audit trail before then, "
@@ -336,8 +341,8 @@ def _count_notable_tagged_items_station_wide(cases):
             continue
         try:
             row = conn.execute(
-                "SELECT COUNT(*) FROM tagged_items JOIN tags ON tagged_items.tag_id = tags.id "
-                "WHERE tags.notable = 1"
+                "SELECT COUNT(*) FROM tagged_items ti JOIN tags ON ti.tag_id = tags.id "
+                f"WHERE tags.notable = 1 AND {NOT_AN_EXTRACTED_COPY}"
             ).fetchone()
             total += (row[0] if row else 0)
         except sqlite3.DatabaseError:
@@ -391,7 +396,7 @@ def _compute_reporting_stats(enabled_keys):
         elif key == "active_cases":
             entry["value"] = sum(1 for c in cases if (c.get("case_status") or "Open") not in ("Closed", "Archived"))
         elif key == "evidence_items":
-            entry["value"] = sum((c.get("event_count") or 0) for c in cases)
+            entry["value"] = sum((c.get("evidence_item_count") or 0) for c in cases)
         elif key == "reports_exported":
             coc_entries = _read_coc_entries(limit=None)
             entry["value"] = sum(1 for e in coc_entries if e.get("action") == "report_exported")
@@ -1488,6 +1493,8 @@ def _collect_case_timeline(events, case_folder=None):
         manifest_json = (event.get('acquisition_parameters') or {}).get('manifest_path')
         if isinstance(manifest_json, str) and os.path.dirname(os.path.realpath(manifest_json)) == os.path.realpath(dest_path):
             own_files = {"manifest.json", "manifest.txt"}
+            if event.get('tool') == 'live_collection_import':
+                own_files |= {"summary.json", "SUMMARY.txt"}
         excluded_own = 0
         for fpath, st in _walk_files_with_stat(dest_path):
             rel_path_no_slash = os.path.relpath(fpath, dest_path).replace(os.sep, "/")
@@ -1544,7 +1551,7 @@ def _collect_case_timeline(events, case_folder=None):
             truncated = True
         if excluded_own:
             notes.append(f"{evidence_id}: left out this station's own container manifest "
-                         f"(manifest.json/manifest.txt) - written at acquisition, not evidence.")
+                         f"({'/'.join(sorted(own_files, key=str.lower))}) - written at acquisition, not evidence.")
         if manifest_files is not None and manifest_fallback_count:
             notes.append(f"{evidence_id}: {manifest_fallback_count} file(s) have no captured on-device "
                          f"timestamp (added to the device after the timestamp capture ran, most likely) and "
@@ -1589,8 +1596,19 @@ CASE_TIMELINE_FLAG_REASONS = {
     'evtx_defender': 'Windows Defender found malware, was turned off or lost its history',
     'browser_url_ioc_match': 'The address matches a watch list',
 }
+CASE_TIMELINE_COMMAND_TYPES = {'powershell_console_history', 'evtx_powershell_script', 'linux_shell_history'}
 # Every type _timeline_flag() can flag.
-CASE_TIMELINE_FLAGGABLE_TYPES = {*CASE_TIMELINE_FLAG_REASONS, 'evtx_time_changed', 'evtx_service_installed', 'registry_service'}
+CASE_TIMELINE_FLAGGABLE_TYPES = {*CASE_TIMELINE_FLAG_REASONS, *CASE_TIMELINE_COMMAND_TYPES,
+                                 'evtx_time_changed', 'evtx_service_installed', 'registry_service'}
+# Typed commands whose only purpose is to remove a record of what happened.
+_TRACE_WIPING_COMMANDS = [(re.compile(pattern, re.IGNORECASE), what) for pattern, what in (
+    (r'\bwevtutil(\.exe)?\s+(cl|clear-log)\b|\bclear-eventlog\b|\bremove-eventlog\b', 'erases a Windows event log'),
+    (r'\bvssadmin(\.exe)?\s+delete\s+shadows\b|\bwmic\b.*\bshadowcopy\s+delete\b', 'deletes the restore copies of this disk'),
+    (r'\bfsutil(\.exe)?\s+usn\s+deletejournal\b', 'deletes the record of file changes'),
+    (r'\b(sdelete(64)?(\.exe)?|shred|cipher(\.exe)?\s+/w)\b', 'overwrites deleted files so they can not be recovered'),
+    (r'\bhistory\s+-c\b|\bclear-history\b|\b(rm|del|remove-item|erase)\b.*(consolehost_history|\.bash_history|\.zsh_history)',
+     'erases the list of typed commands'),
+)]
 CASE_TIMELINE_MAX_EXTRA_FLAGGED = 1000
 # Windows corrects its clock by a fraction of a second all day long.
 CASE_TIMELINE_CLOCK_CHANGE_SECONDS = 60
@@ -1611,6 +1629,10 @@ def _timeline_flag(artifact_type, title, value, extra):
             return None
         return (f"The clock was moved {'forward' if moved > 0 else 'back'} by {format_seconds(abs(moved))}, "
                 f"so times around it may be wrong")
+    if artifact_type in CASE_TIMELINE_COMMAND_TYPES:
+        for pattern, what in _TRACE_WIPING_COMMANDS:
+            if pattern.search(f"{title} {value}"):
+                return f'A typed command {what}'
     if artifact_type in ('evtx_service_installed', 'registry_service') and 'psexesvc' in f"{title} {value}".lower():
         return 'PsExec ran a command here from another computer'
     return None
@@ -2247,6 +2269,50 @@ def set_timeline_key_event():
 
 
 # --- Forensic Audit Report Exporter (PDF / HTML, configurable sections) ---
+def _draw_pdf_facts(c, y, facts, size=10):
+    """"Label: value" pairs, two to a row where both fit their half of the
+    page and across the full width where they do not."""
+    lines = [f"{label}: {value}" for label, value in facts]
+    i = 0
+    while i < len(lines):
+        if y < 60:
+            c.showPage()
+            y = 750
+        c.setFont("Helvetica", size)
+        pair = lines[i:i + 2]
+        if _pdf_text_width(pair[0], "Helvetica", size) <= 240 and (
+                len(pair) < 2 or _pdf_text_width(pair[1], "Helvetica", size) <= PDF_RIGHT_MARGIN - 300):
+            for x, line in zip((50, 300), pair):
+                c.drawString(x, y, line)
+            y -= 15
+            i += 2
+        else:
+            y = _draw_pdf_wrapped_text(c, y, lines[i], size=size, leading=13) - 2
+            i += 1
+    return y
+
+
+def _draw_pdf_recovery_runs(c, y, runs):
+    """Jobs that made no evidence of their own, one line each, under the inventory."""
+    if not runs:
+        return y
+    y -= 4
+    c.setFont("Helvetica-Bold", 9)
+    if y < 80:
+        c.showPage()
+        y = 750
+        c.setFont("Helvetica-Bold", 9)
+    c.drawString(50, y, _RUNS_TITLE)
+    y -= 12
+    for event in runs:
+        evidence_id = (event.get('case_metadata') or {}).get('evidence_id') or 'N/A'
+        y = _draw_pdf_wrapped_text(c, y, f"{evidence_id}: {run_line(event)}", x=60, size=8, leading=10) - 1
+    return y - 8
+
+
+_RUNS_TITLE = "Earlier passes, recovery and scan runs (not separate evidence items)"
+
+
 def _draw_pdf_job_section(c, y, event, job_fields=None):
     """Draws one job/event's telemetry + acquisition params + hashes block,
     each independently toggleable via job_fields - shared between the
@@ -2256,45 +2322,18 @@ def _draw_pdf_job_section(c, y, event, job_fields=None):
 
     if job_fields.get('telemetry', True):
         c.setFont("Helvetica-Bold", 12)
-        c.drawString(50, y, "Source Media Telemetry")
+        c.drawString(50, y, "Source")
         y -= 15
-        c.setFont("Helvetica", 10)
-        drive = event.get('source_drive_telemetry', {})
-        if not drive:
-            # Mobile/logical acquisitions never write source_drive_telemetry at
-            # all (only routes/acquisition.py does). Rendering the block anyway
-            # produced "Device: None (None GB)", "Serial: None" and - worst -
-            # "SMART Status: FAILING", an affirmative hardware-failure claim
-            # about something that was never a block device and was never
-            # queried. Say what is actually true instead (2026-09-15).
-            c.drawString(50, y, "No source media telemetry was recorded for this acquisition.")
-            y -= 15
-            c.setFont("Helvetica-Oblique", 8)
-            c.setFillColorRGB(0.4, 0.4, 0.4)
-            c.drawString(50, y, "Logical and mobile acquisitions do not query the source device for SMART or hardware identifiers.")
-            c.setFillColorRGB(0, 0, 0)
-            y -= 25
-        else:
-            c.drawString(50, y, f"Device: {drive.get('device_path')} ({_format_capacity(drive.get('capacity_gb'))})")
-            c.drawString(300, y, f"Model: {drive.get('vendor_model')}")
-            y -= 15
-            c.drawString(50, y, f"Serial: {drive.get('serial_number')}")
-            c.drawString(300, y, f"SMART Status: {_format_smart_status(drive.get('smart_healthy'))}")
-            y -= 30
+        # A drive's health is only stated for a drive: a phone or a folder has
+        # none, and "SMART Status: FAILING" was once printed for one.
+        facts = source_facts(event, _format_smart_status)
+        y = _draw_pdf_facts(c, y, facts or [("Source", "Nothing about the source was recorded for this job.")]) - 10
 
     if job_fields.get('params', True):
         c.setFont("Helvetica-Bold", 12)
-        c.drawString(50, y, "Acquisition Parameters")
+        c.drawString(50, y, "How It Was Copied")
         y -= 15
-        c.setFont("Helvetica", 10)
-        params = event.get('acquisition_parameters', {})
-        c.drawString(50, y, f"Format: {params.get('output_format', event.get('tool', 'N/A')).upper()}")
-        c.drawString(300, y, f"Status: {event.get('acquisition_status')}")
-        y -= 15
-        if params.get('bitlocker_key'):
-            c.drawString(50, y, f"BitLocker Recovery Key/Password: {params['bitlocker_key']}")
-            y -= 15
-        y -= 10
+        y = _draw_pdf_facts(c, y, method_facts(event)) - 10
 
     if job_fields.get('hashes', True):
         c.setFont("Helvetica-Bold", 12)
@@ -2322,10 +2361,11 @@ def _draw_pdf_acquisition_method(c, y, events, job_fields, title="Acquisition Me
     "Evidence Item: ..." heading, matching this block's existing behavior.
     Each item is kept whole: it moves to the next page only when it does not
     fit on this one (2026-12-29; every item used to take a page of its own)."""
-    for i, event in enumerate(events):
-        # Heading, date and the three blocks at their usual height.
-        needed = 60 + 15 * len(event.get('computed_verification_hashes') or [1])
-        needed += (75 if job_fields.get('telemetry', True) else 0) + (55 if job_fields.get('params', True) else 0)
+    for i, event in enumerate(split_events(events)[0]):
+        # Heading and the three blocks at their usual height.
+        needed = 45 + 15 * len(event.get('computed_verification_hashes') or [1])
+        needed += 25 + 8 * len(source_facts(event, _format_smart_status)) if job_fields.get('telemetry', True) else 0
+        needed += 50 + 8 * len(method_facts(event)) if job_fields.get('params', True) else 0
         if y - needed < 50:
             c.showPage()
             y = 750
@@ -2338,10 +2378,7 @@ def _draw_pdf_acquisition_method(c, y, events, job_fields, title="Acquisition Me
             y -= 8
         meta = event.get('case_metadata', {})
         c.setFont("Helvetica-Bold", 13)
-        c.drawString(50, y, f"Evidence Item: {meta.get('evidence_id', 'N/A')} ({event.get('tool', 'N/A')})")
-        y -= 16
-        c.setFont("Helvetica", 10)
-        c.drawString(50, y, f"Date: {event.get('timestamp_start', 'N/A')}")
+        c.drawString(50, y, f"Evidence Item {meta.get('evidence_id', 'N/A')}: {tool_label(event)}")
         y -= 20
         y = _draw_pdf_job_section(c, y, event, job_fields)
     return y
@@ -2700,13 +2737,15 @@ def _key_event_rows(key_events, evidence_ids, include_previews):
 
 
 def _overview_content(insights, events, hash_status_by_event, findings, key_events=None):
+    items = evidence_item_count(events)
+    events = split_events(events)[0]
     states = {"hash-ok": "good", "hash-mismatch": "bad", "hash-warn": "warn"}
     statuses = []
     for event in events or []:
         meta = _HASH_STATUS_META.get(_hash_status_entry((hash_status_by_event or {}).get(event.get('event_id')))[0], _HASH_STATUS_UNKNOWN)
         statuses.append((meta["html_label"], states.get(meta["html_class"])))
     incomplete = sum(1 for e in events or [] if str(e.get('acquisition_status') or 'UNKNOWN').upper() != 'COMPLETED')
-    return overview_blocks(insights, len(events or []), incomplete, statuses, findings, key_events)
+    return overview_blocks(insights, len(events), incomplete, statuses, findings, key_events, item_count=items)
 
 
 def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results", insights=None):
@@ -2801,6 +2840,13 @@ def _draw_pdf_analysis_findings(c, y, findings, title="Analysis Results", insigh
 
     return y
 
+def _custody_items(entry, exhibit_numbers):
+    """What changed hands: evidence items first, then linked files."""
+    return "; ".join([str(i) for i in entry.get('evidence_ids') or []] + [
+        f"Exhibit {exhibit_numbers[p]} - {os.path.basename(p)}" if p in exhibit_numbers
+        else f"{os.path.basename(p)} (tagged, not an exhibit)" for p in entry.get('linked_files') or []])
+
+
 def _draw_pdf_custody_log_block(c, y, custody_log, title="Physical Evidence Custody Log", exhibit_numbers=None):
     """Renders the append-only physical-evidence custody_log[] (from-person
     -> to-person handoffs, distinct from the software Audit Trail above) -
@@ -2834,7 +2880,7 @@ def _draw_pdf_custody_log_block(c, y, custody_log, title="Physical Evidence Cust
             c.showPage()
             y = 750
         y = _draw_pdf_wrapped_text(
-            c, y, f"{entry.get('timestamp', '')}  {entry.get('from_custodian', '')} -> {entry.get('to_custodian', '')}",
+            c, y, f"{entry.get('occurred_at') or entry.get('timestamp', '')}  {entry.get('from_custodian', '')} -> {entry.get('to_custodian', '')}",
             x=50, font="Helvetica-Bold", size=8, leading=11)
         y = _draw_pdf_wrapped_text(c, y, f"Reason: {entry.get('reason', '')}   Method: {entry.get('method', '')}",
                                    x=60, size=8, leading=11)
@@ -2842,20 +2888,15 @@ def _draw_pdf_custody_log_block(c, y, custody_log, title="Physical Evidence Cust
             c.setFillColorRGB(0.4, 0.4, 0.4)
             y = _draw_pdf_wrapped_text(c, y, f"Notes: {entry.get('notes', '')}", x=60, size=8, leading=11)
             c.setFillColorRGB(0, 0, 0)
-        logged_by = entry.get('logged_by')
-        if logged_by:
+        items = _custody_items(entry, exhibit_numbers)
+        if items:
+            y = _draw_pdf_wrapped_text(c, y, f"Items: {items}", x=60, size=8, leading=11)
+        logged = " ".join(filter(None, [f"by {entry['logged_by']}" if entry.get('logged_by') else "",
+                                        f"at {entry.get('timestamp', '')}" if entry.get('occurred_at') else ""]))
+        if logged:
             c.setFillColorRGB(0.4, 0.4, 0.4)
-            y = _draw_pdf_wrapped_text(c, y, f"Logged by: {logged_by}", x=60, size=8, leading=11)
+            y = _draw_pdf_wrapped_text(c, y, f"Logged {logged}", x=60, size=8, leading=11)
             c.setFillColorRGB(0, 0, 0)
-        linked = entry.get('linked_files') or []
-        if linked:
-            link_line = "Linked Exhibit(s): " + "; ".join(
-                f"Exhibit {exhibit_numbers[p]} - {os.path.basename(p)}" if p in exhibit_numbers
-                else f"{os.path.basename(p)} (tagged, not an exhibit)" for p in linked)
-            c.setFillColorRGB(0.4, 0.4, 0.4)
-            c.drawString(60, y, link_line)
-            c.setFillColorRGB(0, 0, 0)
-            y -= 11
         y -= 4
     return y
 
@@ -3838,10 +3879,27 @@ def add_custody_entry():
     linkable_paths = attached_files | tagged_real_fs_paths_for_case(os.path.dirname(report_file))
     linked_files = [p for p in requested_links if isinstance(p, str) and p in linkable_paths]
 
+    # The thing handed over is usually the seized drive or phone itself, so an
+    # Evidence ID of this case can be named as well as a file.
+    known_ids = {str((e.get('case_metadata') or {}).get('evidence_id') or '') for e in data.get('events') or []} - {''}
+    requested_ids = req.get('evidence_ids')
+    evidence_ids = [i for i in requested_ids if isinstance(i, str) and i in known_ids] if isinstance(requested_ids, list) else []
+
     now = time.strftime("%Y-%m-%d %H:%M:%S")
+    # Handoffs are often logged later; `timestamp` stays the time of logging.
+    occurred_at = str(req.get('occurred_at') or '').strip().replace('T', ' ')
+    if occurred_at:
+        try:
+            occurred_at = time.strftime("%Y-%m-%d %H:%M", time.strptime(occurred_at[:16], "%Y-%m-%d %H:%M"))
+        except ValueError:
+            return jsonify({"success": False, "error": "The handover time is not a valid date and time."}), 400
+        if occurred_at > now:
+            return jsonify({"success": False, "error": "The handover time is in the future."}), 400
     entry = {
         "entry_id": uuid.uuid4().hex,
         "timestamp": now,
+        "occurred_at": occurred_at,
+        "evidence_ids": evidence_ids,
         "from_custodian": from_custodian,
         "to_custodian": to_custodian,
         "reason": (req.get('reason') or '').strip(),
@@ -3889,7 +3947,7 @@ def _verify_recompute_hashes(file_path, algos, chunk_size=8 * 1024 * 1024):
     if not os.path.exists(file_path):
         return None
     try:
-        with open(file_path, 'rb') as f:
+        with open_media_to_hash(file_path) as f:  # the media inside an E01 or AFF, not its container
             while True:
                 chunk = f.read(chunk_size)
                 if not chunk:
@@ -3943,6 +4001,7 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
         data = _read_case_file(case_file)
         events = data.get('events', [])
         candidates = [e for e in events if e.get('acquisition_status') == 'COMPLETED']
+        continued = {id(e) for e in continued_passes(events)}
 
         update_job(format="verify_all_evidence", status="Verifying evidence...", progress_percent=0.0,
                    transferred_bytes=0, total_bytes=len(candidates))
@@ -3966,7 +4025,11 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
             image_path, verify_scope = acquisition_verification_target(
                 event.get('acquisition_parameters'))
 
-            if not image_path:
+            if id(event) in continued:
+                skipped.append({"event_id": event_id, "evidence_id": evidence_id, "tool": tool,
+                                 "reason": "a later pass continued this image, so only the last pass is checked"})
+                append_log(f"[i] {evidence_id} ({tool}): a later pass continued this image, so only the last pass is checked.")
+            elif not image_path:
                 skipped.append({"event_id": event_id, "evidence_id": evidence_id, "tool": tool,
                                  "reason": "no single output file was recorded to re-hash"})
                 append_log(f"[i] {evidence_id} ({tool}): this acquisition wrote into a folder and recorded no "
@@ -4016,28 +4079,49 @@ def execution_worker_verify_all_evidence(case_folder, case_file, requester_ip=No
                     is_match = bool(current_hashes) and all(
                         current_hashes.get(a) == recorded_hashes.get(a) for a in algos)
                     status = "match" if is_match else "mismatch"
+                files = None
+                if status == "match" and verify_scope == 'manifest':
+                    # The list is intact; now every file it lists.
+                    append_log(f"[*] {evidence_id}: the file list is unaltered, re-hashing the files it lists...")
+                    files = verify_listed_files(
+                        image_path, should_stop=lambda: snapshot_job()["status"] == "Stopped",
+                        progress=lambda n, total: update_job(status=f"Verifying {evidence_id}: {n:,} of {total:,} files"))
+                    if files is None and snapshot_job()["status"] == "Stopped":
+                        append_log("[-] Stopped by user - results below reflect only what finished before the stop.")
+                        break
+                if files:
+                    verify_scope = 'files'
+                    for word in ("altered", "missing", "unreadable"):
+                        if files[word]:
+                            append_log(f"[!] {evidence_id}: {len(files[word]):,} file(s) {word}: "
+                                       + ", ".join(files[word][:MAX_NAMED]) + (", ..." if len(files[word]) > MAX_NAMED else ""))
+                    if files["altered"] or files["missing"]:
+                        status = "mismatch"
+                    elif files["unreadable"]:
+                        status = "read_error"
                 results.append({"event_id": event_id, "evidence_id": evidence_id, "status": status,
-                                 "current_hashes": current_hashes, "scope": verify_scope})
+                                 "current_hashes": current_hashes, "scope": verify_scope,
+                                 **({"files_checked": files["checked"],
+                                     **{f"files_{w}": len(files[w]) for w in ("altered", "missing", "unreadable")},
+                                     "named_files": (files["altered"] + files["missing"] + files["unreadable"])[:MAX_NAMED]}
+                                    if files else {})})
                 if status == "mismatch":
                     mismatch_count += 1
-                    append_log(f"[!!!] MISMATCH for {evidence_id} ({image_path}) - recorded hashes no longer match computed hashes.")
+                    append_log(f"[!!!] MISMATCH for {evidence_id} ({image_path}) - "
+                               + ("files listed at acquisition were changed or are gone." if files
+                                  else "recorded hashes no longer match computed hashes."))
                     log_chain_of_custody("evidence_verification_mismatch", {
                         "case_folder": case_folder, "event_id": event_id, "evidence_id": evidence_id,
                         "image_path": image_path, "recorded_hashes": recorded_hashes, "current_hashes": current_hashes,
                         "verified_scope": verify_scope,
+                        **({"altered": files["altered"][:MAX_NAMED], "missing": files["missing"][:MAX_NAMED]} if files else {}),
                     }, source_ip=requester_ip, user=requester_user)
-                elif verify_scope == 'manifest':
-                    # Say what a match here does and does not cover. The
-                    # recorded hash for a logical acquisition / Live
-                    # Collection import is taken over its own manifest.json,
-                    # not over the copied files - so this confirms the record
-                    # is unaltered, and the per-file hashes INSIDE that
-                    # manifest were not re-read. Reporting that plainly as
-                    # "hashes match" would claim more than was checked.
-                    append_log(f"[+] {evidence_id}: manifest hashes match - the acquisition record is unaltered. "
-                               f"The per-file hashes recorded inside it were not re-read, so this does not by "
-                               f"itself confirm every copied file.")
-                else:
+                elif status == "match" and verify_scope == 'manifest':
+                    append_log(f"[+] {evidence_id}: manifest hashes match - the acquisition record is unaltered. It lists "
+                               f"no files to re-read, so this does not by itself confirm every copied file.")
+                elif status == "match" and verify_scope == 'files':
+                    append_log(f"[+] {evidence_id}: the file list and all {files['checked']:,} file(s) in it match.")
+                elif status == "match":
                     append_log(f"[+] {evidence_id}: hashes match.")
 
             update_job(transferred_bytes=i + 1,
@@ -4759,16 +4843,6 @@ def _hash_status_entry(entry):
         return entry[0], (entry[1] if len(entry) > 1 else None)
     return entry, None
 
-def _format_capacity(capacity_gb):
-    """Capacity as a report cell. Four render sites each appended " GB" to
-    whatever was recorded, so a logical or mobile acquisition - which never
-    queries a source device for its size - printed the literal "N/A GB"
-    (2026-09-16, seen on real exported PDFs and HTML). "N/A" is the answer; the
-    unit is not part of it."""
-    if capacity_gb in (None, '', 'N/A'):
-        return 'N/A'
-    return f"{capacity_gb} GiB"
-
 def _pick_display_hash(hashes):
     """Evidence Inventory's summary table shows one hash per item - picking
     silently via next(iter(hashes.values())) (the old behavior) shows a bare,
@@ -4862,6 +4936,7 @@ def _hash_summary(events, hash_status_by_event):
     printed above the inventory table (2026-10-03) so integrity is readable
     at a glance instead of row by row. Counts use the same labels the rows
     do, in _HASH_STATUS_META order; the latest check date is stated."""
+    events = split_events(events)[0]
     if not events:
         return "No evidence items recorded.", False
     counts, latest = {}, None
@@ -4873,24 +4948,13 @@ def _hash_summary(events, hash_status_by_event):
             latest = str(verified_at)
     order = [m["html_label"] for m in _HASH_STATUS_META.values()] + [_HASH_STATUS_UNKNOWN["html_label"]]
     parts = [f"{counts[label]} {label}" for label in dict.fromkeys(order) if counts.get(label)]
-    line = f"{len(events)} item(s): " + ", ".join(parts)
+    items = evidence_item_count(events)
+    copies = f" in {len(events)} copies" if len(events) != items else ""
+    line = f"{items} item(s){copies}: " + ", ".join(parts)
     if latest:
         line += f". Most recent verification: {latest}."
     problem = any(counts.get(_HASH_STATUS_META[k]["html_label"]) for k in ("mismatch", "missing_file"))
     return line, problem
-
-
-_INVENTORY_SOURCE_LABELS = {
-    'logical_acquisition': 'Folders (logical)',
-    'image_conversion': 'Image file',
-    'live_collection_import': 'Live collection',
-}
-
-
-def _inventory_source_label(event):
-    """Device cell for an event with no source-drive telemetry: say what was
-    acquired instead of N/A."""
-    return _INVENTORY_SOURCE_LABELS.get(event.get('tool'), 'N/A')
 
 
 def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_status_by_event=None):
@@ -4911,11 +4975,11 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
                                font="Helvetica-Bold" if problem else "Helvetica", size=8.5, leading=11)
     c.setFillColorRGB(0, 0, 0)
     y -= 6
-    headers = ["Evidence ID", "Device", "Model", "Serial", "Capacity", "Acquisition Hash", "Verified"]
+    headers = ["Evidence ID", "Source", "Model or computer", "Serial", "Capacity", "Verified"]
     # Cells are fitted to their column by measured width (2026-11-21): the old
     # per-column character counts let a hash run straight into "NOT
     # RE-VERIFIED" and a serial into the capacity. Full hashes print below.
-    xpos = [50, 112, 172, 262, 333, 374, 467]
+    xpos = [50, 130, 210, 315, 420, 467]
     col_right = xpos[1:] + [550]
     c.setFont("Helvetica-Bold", 8)
     for label, x in zip(headers, xpos):
@@ -4924,7 +4988,8 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
     c.line(50, y, 550, y)
     y -= 12
     c.setFont("Helvetica", 7.5)
-    for event in events:
+    acquisitions, runs = split_events(events)
+    for event in acquisitions:
         hashes = event.get('computed_verification_hashes', {}) or {}
         # Reserve room for the full-hash continuation lines too, so a row is
         # never split from the hashes that belong to it across a page break.
@@ -4933,17 +4998,8 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
             y = 750
             c.setFont("Helvetica", 7.5)
         meta = event.get('case_metadata', {})
-        drive = event.get('source_drive_telemetry', {})
-        hash_display = _pick_display_hash(hashes)
-        row = [
-            meta.get('evidence_id', 'N/A'),
-            drive.get('device_path') or _inventory_source_label(event),
-            drive.get('vendor_model', 'N/A'),
-            drive.get('serial_number', 'N/A'),
-            _format_capacity(drive.get('capacity_gb', 'N/A')),
-            hash_display,
-        ]
-        for val, x, right in zip(row, xpos[:6], col_right[:6]):
+        row = [meta.get('evidence_id') or 'N/A', *(value or 'N/A' for value in source_summary(event))]
+        for val, x, right in zip(row, xpos[:5], col_right[:5]):
             c.drawString(x, y, _pdf_fit(val, right - x - 6, "Helvetica", 7.5))
         # Verified column - colored so a MISMATCH/File-Missing status can
         # never be mistaken for a routine value at a glance, matching this
@@ -4953,7 +5009,7 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
         status, verified_at = _hash_status_entry(hash_status_by_event.get(event.get('event_id')))
         status_meta = _HASH_STATUS_META.get(status, _HASH_STATUS_UNKNOWN)
         c.setFillColorRGB(*status_meta["pdf_color"])
-        c.drawString(xpos[6], y, status_meta["pdf_label"])
+        c.drawString(xpos[5], y, status_meta["pdf_label"])
         c.setFillColorRGB(0, 0, 0)
         y -= 11
         # ACQUISITION status, stated for every row (2026-09-15). The inventory
@@ -4967,19 +5023,21 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
         failed = acq_status.upper() not in ('COMPLETED',)
         c.setFont("Helvetica-Bold" if failed else "Helvetica", 7)
         c.setFillColorRGB(0.75, 0.0, 0.05) if failed else c.setFillColorRGB(0.35, 0.35, 0.35)
-        c.drawString(60, y, f"Acquisition: {acq_status}"
+        c.drawString(60, y, f"{tool_label(event)}: {acq_status}"
                      + ("  - this image is INCOMPLETE and must not be treated as a full copy of the source."
                         if failed else ""))
         c.setFillColorRGB(0, 0, 0)
         c.setFont("Helvetica", 7.5)
         y -= 9
         if verified_at:
+            # Beside the method line; a failed row's warning needs that width.
             c.setFont("Helvetica", 6.5)
             c.setFillColorRGB(0.35, 0.35, 0.35)
-            c.drawString(xpos[6], y, f"on {verified_at}")
+            c.drawString(xpos[5], y if failed else y + 9, f"on {verified_at}")
             c.setFillColorRGB(0, 0, 0)
             c.setFont("Helvetica", 7.5)
-            y -= 9
+            if failed:
+                y -= 9
         # The full, untruncated digest on its own line beneath the row
         # (2026-09-15). The Acquisition Hash column is 100pt wide and a
         # SHA-256 digest is 64 hex characters, so the cell could only ever
@@ -4999,9 +5057,9 @@ def _draw_pdf_evidence_inventory(c, y, events, title="Evidence Inventory", hash_
                 y -= 9
             c.setFillColorRGB(0, 0, 0)
             c.setFont("Helvetica", 7.5)
-            y -= 2
+        y -= 4
     y -= 12
-    return y
+    return _draw_pdf_recovery_runs(c, y, runs)
 
 def _draw_pdf_case_notes(c, y, notes, title="Forensic Analysis / Steps Taken (Case Notes)", exhibit_numbers=None):
     exhibit_numbers = exhibit_numbers or {}
@@ -5531,7 +5589,7 @@ def _draw_pdf_methodology_tools(c, y, events, title="Forensic Methodology & Tool
         y -= 6
     y -= 10
 
-    tools = sorted({str(e.get('tool')).upper() for e in events if e.get('tool')})
+    tools = sorted({tool_label(e) for e in events if e.get('tool')})
     if y < 90:
         c.showPage()
         y = 750
@@ -6524,7 +6582,9 @@ def _key_findings_rows(events, hash_status_by_event, findings, exhibit_count):
     findings = findings or {}
     incomplete = sum(1 for e in events
                      if str(e.get('acquisition_status') or 'UNKNOWN').upper() != 'COMPLETED')
-    items = f"{len(events)} item(s) acquired"
+    count = evidence_item_count(events)
+    events = split_events(events)[0]
+    items = f"{count} item(s) acquired" + (f" in {len(events)} copies" if len(events) != count else "")
     if incomplete:
         items += f", {incomplete} incomplete"
     integrity, integrity_problem = _hash_summary(events, hash_status_by_event)
@@ -6954,11 +7014,12 @@ def _build_pdf_report_standard(pdf_path, header, events, urls, files, audit_entr
             # Matches _build_html_toc()/the HTML draw loop: both formats must
             # agree about which sections exist.
             continue
-        plural = "s" if len(events) != 1 else ""
+        copies = len(split_events(events)[0])
+        plural = "y" if copies == 1 else "ies"
         sections.append(_section(
             key, title, functools.partial(lambda k, t, f, y: dispatch[k](y, t, f), key, title, field),
             page_break=_REPORT_SECTION_BLOCK_MAP[key]["force_page_break"], written=_is_written(entry, header),
-            contents=f"{title} ({len(events)} evidence item{plural})" if key == "acquisition_method" and events else None))
+            contents=f"{title} ({copies} cop{plural})" if key == "acquisition_method" and copies else None))
     _finish_pdf_report(c, top, sections)
 
 def _build_pdf_report_dfir(pdf_path, header, events, urls, files, audit_entries, case_notes, captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None, hash_status_by_event=None, analysis_findings=None, insights=None):
@@ -7507,7 +7568,7 @@ def _html_pattern_of_life_block(case_folder, title="Pattern of Life: Contact Cor
 def _html_methodology_tools(events, anchor_id=None, title="Forensic Methodology & Tools"):
     esc = html.escape
     id_attr = f' id="{esc(anchor_id)}"' if anchor_id else ''
-    tools = sorted({str(e.get('tool')).upper() for e in events if e.get('tool')})
+    tools = sorted({tool_label(e) for e in events if e.get('tool')})
     tools_str = ', '.join(tools) if tools else 'No acquisition/recovery tool recorded.'
     return (
         f'<h2{id_attr}>{esc(title)}</h2>'
@@ -7574,10 +7635,11 @@ def _html_evidence_inventory_table(events, title="Evidence Inventory", anchor_id
     parts = [f'<h2{id_attr}>{esc(title)}</h2>',
              f'<p class="{"hash-mismatch" if problem else "muted"}"><strong>Integrity summary:</strong> {esc(summary)}</p>',
              '<table>']
-    parts.append('<tr><th>Evidence ID</th><th>Device</th><th>Model</th><th>Serial</th><th>Capacity</th><th>Acquisition Hash</th><th>Verification Status</th></tr>')
-    for event in events:
+    parts.append('<tr><th>Evidence ID</th><th>Source</th><th>Model or computer</th><th>Serial</th><th>Capacity</th><th>Acquisition Hash</th><th>Verification Status</th></tr>')
+    acquisitions, runs = split_events(events)
+    for event in acquisitions:
         meta = event.get('case_metadata', {})
-        drive = event.get('source_drive_telemetry', {})
+        source, model, serial, capacity = (value or 'N/A' for value in source_summary(event))
         hash_display = _pick_display_hash(event.get('computed_verification_hashes', {}))
         status, verified_at = _hash_status_entry(hash_status_by_event.get(event.get('event_id')))
         status_meta = _HASH_STATUS_META.get(status, _HASH_STATUS_UNKNOWN)
@@ -7588,20 +7650,24 @@ def _html_evidence_inventory_table(events, title="Evidence Inventory", anchor_id
         # Acquisition status on every row - see the PDF renderer's own note.
         acq_status = str(event.get('acquisition_status') or 'UNKNOWN')
         acq_failed = acq_status.upper() not in ('COMPLETED',)
-        acq_html = (f'<div class="hash-mismatch"><strong>Acquisition: {esc(acq_status)}</strong> - this image is '
+        acq_html = (f'<div class="hash-mismatch"><strong>{esc(tool_label(event))}: {esc(acq_status)}</strong> - this image is '
                     f'INCOMPLETE and must not be treated as a full copy of the source.</div>'
                     if acq_failed else
-                    f'<div class="muted">Acquisition: {esc(acq_status)}</div>')
+                    f'<div class="muted">{esc(tool_label(event))}: {esc(acq_status)}</div>')
         parts.append(
             f'<tr><td class="id">{esc(str(meta.get("evidence_id", "N/A")))}{acq_html}</td>'
-            f'<td class="short">{esc(str(drive.get("device_path") or _inventory_source_label(event)))}</td>'
-            f'<td>{esc(str(drive.get("vendor_model", "N/A")))}</td>'
-            f'<td class="short">{esc(str(drive.get("serial_number", "N/A")))}</td>'
-            f'<td class="short">{esc(_format_capacity(drive.get("capacity_gb", "N/A")))}</td>'
+            f'<td class="short">{esc(source)}</td>'
+            f'<td>{esc(model)}</td>'
+            f'<td class="short">{esc(serial)}</td>'
+            f'<td class="short">{esc(capacity)}</td>'
             f'<td class="mono">{esc(str(hash_display))}</td>'
             f'<td><span class="{esc(status_meta["html_class"])}">{esc(status_meta["html_label"])}</span>{when_html}</td></tr>'
         )
     parts.append('</table>')
+    if runs:
+        parts.append(f'<h3>{esc(_RUNS_TITLE)}</h3><ul>')
+        parts.extend(f'<li>{esc(str((e.get("case_metadata") or {}).get("evidence_id") or "N/A"))}: {esc(run_line(e))}</li>' for e in runs)
+        parts.append('</ul>')
     return ''.join(parts)
 
 def _html_exhibits_block(urls, files, anchor_id=None, title="Exhibits", captions=None, tags_by_path=None, analysis_by_path=None, exhibit_numbers=None):
@@ -7772,22 +7838,17 @@ def _html_custody_log_block(custody_log, anchor_id=None, title="Physical Evidenc
     id_attr = f' id="{esc(anchor_id)}"' if anchor_id else ''
     parts = [f'<h2{id_attr}>{esc(title)}</h2>']
     if custody_log:
-        parts.append('<table><tr><th>Timestamp</th><th>From</th><th>To</th><th>Reason</th><th>Method</th><th>Notes</th><th>Logged By</th><th>Linked Exhibit(s)</th></tr>')
+        parts.append('<table><tr><th>Handed Over</th><th>From</th><th>To</th><th>Items</th><th>Reason</th><th>Method</th><th>Notes</th><th>Logged</th></tr>')
         for entry in custody_log:
-            linked = entry.get('linked_files') or []
-            linked_display = "; ".join(
-                f"Exhibit {exhibit_numbers[p]} - {os.path.basename(p)}" if p in exhibit_numbers
-                else f"{os.path.basename(p)} (tagged, not an exhibit)" for p in linked
-            ) if linked else ""
             parts.append(
-                '<tr><td>' + esc(str(entry.get('timestamp', ''))) + '</td>'
+                '<tr><td>' + esc(str(entry.get('occurred_at') or entry.get('timestamp', ''))) + '</td>'
                 '<td>' + esc(str(entry.get('from_custodian', ''))) + '</td>'
                 '<td>' + esc(str(entry.get('to_custodian', ''))) + '</td>'
+                '<td>' + esc(_custody_items(entry, exhibit_numbers)) + '</td>'
                 '<td>' + esc(str(entry.get('reason', ''))) + '</td>'
                 '<td>' + esc(str(entry.get('method', ''))) + '</td>'
                 '<td>' + esc(str(entry.get('notes', ''))) + '</td>'
-                '<td>' + esc(str(entry.get('logged_by', ''))) + '</td>'
-                '<td>' + esc(linked_display) + '</td></tr>'
+                '<td>' + esc(" ".join(filter(None, [str(entry.get('logged_by') or ''), str(entry.get('timestamp', ''))]))) + '</td></tr>'
             )
         parts.append('</table>')
     else:
@@ -7943,6 +8004,11 @@ def _html_case_info_block(header, event_count, anchor_id=None, title="Case Infor
     parts.append('</table>')
     return ''.join(parts)
 
+def _html_facts(facts):
+    rows = ''.join(f'<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>' for label, value in facts)
+    return f'<table>{rows}</table>'
+
+
 def _html_acquisition_method(events, job_fields, anchor_id=None):
     """HTML counterpart to _draw_pdf_acquisition_method - no title param,
     since (matching the PDF side) there's no single on-page heading for
@@ -7950,37 +8016,20 @@ def _html_acquisition_method(events, job_fields, anchor_id=None):
     event's div."""
     esc = html.escape
     parts = []
-    for i, event in enumerate(events):
+    for i, event in enumerate(split_events(events)[0]):
         meta = event.get('case_metadata', {})
         anchor_attr = f' id="{esc(anchor_id)}"' if (i == 0 and anchor_id) else ''
         parts.append(f'<div class="job"{anchor_attr}>')
-        parts.append(f'<h2>Evidence Item: {esc(str(meta.get("evidence_id", "N/A")))} ({esc(str(event.get("tool", "N/A")))})</h2>')
-        parts.append(f'<div class="muted">Date: {esc(str(event.get("timestamp_start", "N/A")))} &middot; Status: {esc(str(event.get("acquisition_status", "N/A")))}</div>')
+        parts.append(f'<h2>Evidence Item {esc(str(meta.get("evidence_id", "N/A")))}: {esc(tool_label(event))}</h2>')
 
         if job_fields.get('telemetry', True):
-            drive = event.get('source_drive_telemetry', {})
-            parts.append('<h3>Source Media Telemetry</h3>')
-            if not drive:
-                # Mirrors the PDF branch - see its comment. A mobile/logical
-                # event has no telemetry at all, and the old table asserted
-                # "SMART Status: FAILING" for it.
-                parts.append('<p class="muted">No source media telemetry was recorded for this acquisition. '
-                             'Logical and mobile acquisitions do not query the source device for SMART or '
-                             'hardware identifiers.</p>')
-            else:
-                parts.append('<table>')
-                parts.append(f'<tr><th>Device</th><td>{esc(str(drive.get("device_path")))}</td><th>Capacity</th><td>{esc(_format_capacity(drive.get("capacity_gb")))}</td></tr>')
-                parts.append(f'<tr><th>Model</th><td>{esc(str(drive.get("vendor_model")))}</td><th>Serial</th><td>{esc(str(drive.get("serial_number")))}</td></tr>')
-                parts.append(f'<tr><th>SMART Status</th><td colspan="3">{esc(_format_smart_status(drive.get("smart_healthy")))}</td></tr>')
-                parts.append('</table>')
+            facts = source_facts(event, _format_smart_status)
+            parts.append('<h3>Source</h3>')
+            parts.append(_html_facts(facts) if facts else
+                         '<p class="muted">Nothing about the source was recorded for this job.</p>')
 
         if job_fields.get('params', True):
-            params = event.get('acquisition_parameters', {})
-            parts.append('<h3>Acquisition Parameters</h3><table>')
-            parts.append(f'<tr><th>Format</th><td>{esc(str(params.get("output_format", event.get("tool", "N/A"))).upper())}</td><th>Status</th><td>{esc(str(event.get("acquisition_status")))}</td></tr>')
-            if params.get('bitlocker_key'):
-                parts.append(f'<tr><th>BitLocker Recovery Key/Password</th><td class="mono" colspan="3">{esc(str(params["bitlocker_key"]))}</td></tr>')
-            parts.append('</table>')
+            parts.append('<h3>How It Was Copied</h3>' + _html_facts(method_facts(event)))
 
         if job_fields.get('hashes', True):
             hashes = event.get('computed_verification_hashes', {})
@@ -8079,7 +8128,7 @@ def _build_html_report_standard(header, events, urls, files, audit_entries, case
     # See the PDF builder's own dispatch dict for why every lambda takes a
     # uniform (anchor, title, field) signature even when it ignores `field`.
     dispatch = {
-        "case_info": lambda anchor, title, field: _html_case_info_block(header, len(events), anchor_id=anchor, title=title),
+        "case_info": lambda anchor, title, field: _html_case_info_block(header, evidence_item_count(events), anchor_id=anchor, title=title),
         "overview": lambda anchor, title, field: _html_blocks(title, _overview_content(
             insights, events, hash_status_by_event, analysis_findings, header.get('key_events')), anchor),
         "activity_analysis": lambda anchor, title, field: _html_blocks(title, activity_blocks(insights), anchor),
@@ -8309,7 +8358,7 @@ def _build_html_report_caseuco(header, events, urls, files, audit_entries, case_
         contents,
     ]
 
-    parts.append(_html_case_info_block(header, len(events), anchor_id='sec-investigation-overview', title="Investigation Overview"))
+    parts.append(_html_case_info_block(header, evidence_item_count(events), anchor_id='sec-investigation-overview', title="Investigation Overview"))
     parts.append(_html_blocks("Case at a Glance", _overview_content(
         insights, events, hash_status_by_event, analysis_findings, header.get('key_events')), 'sec-overview'))
     parts.append(_html_narrative_block('Investigation Focus & Scope', header.get('objectives'), 'sec-focus-scope'))
@@ -8516,9 +8565,11 @@ def _collect_report_insights(case_folder, events, attachment_files):
     return build_report_insights(
         case_folder, [str((e.get('case_metadata') or {}).get('evidence_id')) for e in events],
         _collect_case_geo_activity(case_folder, attachment_files), _timeline_row_category, _timeline_flag,
-        [*CASE_TIMELINE_FLAG_REASONS, 'evtx_time_changed', 'evtx_service_installed', 'registry_service'],
+        sorted(CASE_TIMELINE_FLAGGABLE_TYPES),
         _frequent_locations, _format_location_visits,
-        lambda kind: PARSED_ARTIFACT_TYPE_LABELS.get(kind, kind.replace('_', ' ')), time.time())
+        lambda kind: PARSED_ARTIFACT_TYPE_LABELS.get(kind, kind.replace('_', ' ')), time.time(),
+        [((e.get('case_metadata') or {}).get('evidence_id'), (e.get('source_drive_telemetry') or {}).get('serial_number'))
+         for e in split_events(events)[0]])
 
 
 @reporting_bp.route('/api/export_report', methods=['POST'])

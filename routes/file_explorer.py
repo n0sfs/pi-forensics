@@ -32,6 +32,7 @@ from core.errors import friendly_error
 from core.auth import requires_auth, requires_permission, _effective_client_ip
 from core.case_file import refuses_closed_case_work
 from core.strings_utils import strings_first_lines, format_strings_output, run_capped
+from core.image_io import is_ewf, open_media_to_hash
 from core.paths import closed_case_refusal, safe_path, log_chain_of_custody, case_consolidated_path, classify_case_role, format_epoch, acquisition_output_location, path_is_within
 from core.config import EVIDENCE_ROOT, ALLOWED_HASH_ALGOS, MVT_IOS_BIN, MVT_ANDROID_BIN, VOL3_BIN, MQUIRE_BIN, INSTALL_DIR, load_hash_list_sets, load_yara_ruleset_sources, get_url_lists, load_url_list_sets, ALEAPP_DIR, ALEAPP_VENV_PYTHON, ILEAPP_DIR, ILEAPP_VENV_PYTHON
 import yara
@@ -57,7 +58,8 @@ from core.jumplist_utils import find_jumplist_files, parse_jumplist_file
 from core.thumbcache_utils import find_thumbcache_files, extract_thumbcache_entries, parse_thumbcache_container_header
 from core.stickynotes_utils import find_sticky_notes_files, parse_sticky_notes_directory
 from core.windows_activity_utils import find_windows_activity_files, parse_windows_activity_file
-from core.auto_analyze_steps import FOLDER_STEP_LABELS, FOLDER_STEPS, folder_target_kind
+from core.auto_analyze_steps import (FOLDER_STEP_LABELS, FOLDER_STEPS, describe_step_result, finished_status,
+                                     folder_target_kind, summarize_run)
 from core.srum_utils import find_srum_files, parse_srum_file
 from core.powershell_history_utils import find_powershell_history_files, parse_powershell_history_file
 from core.firewall_log_utils import find_firewall_log_files, parse_firewall_log_file
@@ -520,13 +522,16 @@ def verify_file_hash():
 
     try:
         hasher = getattr(hashlib, algo)()
-        with open(file_path, 'rb') as f:
-            while chunk := f.read(65536):
+        # An E01's recorded hash covers the imaged media, so that is what is
+        # hashed: the container file's own hash can never match it.
+        with open_media_to_hash(file_path) as f:
+            while chunk := f.read(1024 * 1024):
                 hasher.update(chunk)
         computed = hasher.hexdigest()
 
         return jsonify({
             "success": True,
+            "hashed_media": is_ewf(file_path),
             "file_name": os.path.basename(file_path),
             "algorithm": algo.upper(),
             "hash": computed
@@ -4032,7 +4037,7 @@ def execution_worker_auto_analyze_mobile(path, dest_dir, steps, source_ip=None, 
     begin_suppress_active_false()
     try:
         update_job(format="auto_analyze_mobile", status="Starting Auto Analyze...", progress_percent=0.0,
-                    transferred_bytes=0, total_bytes=total)
+                    transferred_bytes=0, total_bytes=total, summary="")
         append_log(f"[*] Auto Analyze starting against {path} - {total} step(s): "
                    + ", ".join(FOLDER_STEP_LABELS.get(s, s) for s in steps))
 
@@ -4053,8 +4058,7 @@ def execution_worker_auto_analyze_mobile(path, dest_dir, steps, source_ip=None, 
                     gaps = result.get("search_gaps") or []
                     incomplete = bool(gaps or result.get("truncated"))
                     step_results.append({"step": step_key, "status": "ok", "incomplete": incomplete, "detail": result})
-                    found = f" {sum(result['counts'].values()):,} record(s)." if result.get("counts") else ""
-                    append_log(f"[+] Step {i + 1}/{total} complete.{found}"
+                    append_log(f"[+] Step {i + 1}/{total} complete.{describe_step_result(result)}"
                                + (" NOT everything was searched." if incomplete else ""))
                     for gap in gaps:
                         append_log(f"[!]   {gap}")
@@ -4080,7 +4084,9 @@ def execution_worker_auto_analyze_mobile(path, dest_dir, steps, source_ip=None, 
         if snapshot_job()["status"] == "Stopped":
             append_log(f"[!] Auto Analyze stopped by user - {steps_ok} of {total} step(s) completed before stopping.")
         else:
-            update_job(status="Completed Successfully", progress_percent=100.0)
+            # A step with its own worker (ALEAPP) leaves its own format behind.
+            update_job(status=finished_status(step_results), progress_percent=100.0, format="auto_analyze_mobile",
+                       summary=summarize_run(step_results))
             append_log(f"[+] Auto Analyze complete - {steps_ok} ok, {steps_failed} failed, "
                        f"{steps_na} not applicable, {steps_skipped} skipped, of {total} step(s).")
 

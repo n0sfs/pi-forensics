@@ -1691,6 +1691,7 @@ TOOL_VERSION_COMMANDS = [
     {"tool": "py-tlsh", "cmd": [VOL3_PIP_BIN, "show", "py-tlsh"], "package": None},
     {"tool": "libvshadow-python", "cmd": [VOL3_PIP_BIN, "show", "libvshadow-python"], "package": None},
     # SRUM (SRUDB.dat) parsing, 2026-09-01 - core/srum_utils.py.
+    {"tool": "libewf-python", "cmd": [VOL3_PIP_BIN, "show", "libewf-python"], "package": None},
     {"tool": "libesedb-python", "cmd": [VOL3_PIP_BIN, "show", "libesedb-python"], "package": None},
     # OCR / video keyframe extraction, 2026-09-01 - both real apt-installed
     # CLI tools invoked directly via subprocess (no pip wrapper needed).

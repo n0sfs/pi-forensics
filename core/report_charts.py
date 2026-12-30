@@ -405,7 +405,7 @@ def status_bar(width, parts):
 
 
 # --- offline map ---------------------------------------------------------
-_BASEMAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "basemap.json.gz")
+BASEMAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "basemap.json.gz")
 _basemap = None
 
 
@@ -414,7 +414,7 @@ def basemap():
     global _basemap
     if _basemap is None:
         try:
-            with gzip.open(_BASEMAP_PATH, "rt", encoding="utf-8") as f:
+            with gzip.open(BASEMAP_PATH, "rt", encoding="utf-8") as f:
                 raw = json.load(f)
         except (OSError, ValueError):
             raw = {"scale": 100, "land": [], "admin1": [], "places": []}

@@ -17,8 +17,8 @@
                                         <div class="col-lg-9">
                                             <div class="mb-2">
                                                 <div class="d-flex justify-content-between align-items-center mb-1">
-                                                    <span class="telemetry-grid-label">Listing</span>
-                                                    <span id="explorerPath" class="font-monospace small text-info fw-bold text-truncate" style="max-width: 70%;">{{ evidence_root or '/mnt' }}</span>
+                                                    <span class="text-truncate"><span class="telemetry-grid-label d-inline">Listing</span> <span id="explorerZoneNote" class="small text-subtle ms-2"></span></span>
+                                                    <span id="explorerPath" class="font-monospace small text-info fw-bold text-truncate ms-2" style="max-width: 60%;">{{ evidence_root or '/mnt' }}</span>
                                                 </div>
                                                 <!-- No d-flex class (found 2026-09-11 during a sweep for this exact
                                                      bug class after finding it in Reporting's header) - Bootstrap's
@@ -146,7 +146,7 @@
                                  section now, the same treatment btnAutoAnalyze above already gets (section:
                                  null in CTX_MENU_REAL_FS_ITEMS, main.js) - always visible/reachable with zero
                                  clicks spent re-expanding anything. -->
-                            <button id="btnCopyFile" class="dropdown-item" onclick="promptCopySelected()" disabled><i class="bi bi-copy me-2"></i>Copy to...</button>
+                            <button id="btnCopyFile" class="dropdown-item" onclick="promptCopySelected()" disabled><i class="bi bi-files me-2"></i>Copy to...</button>
                             <button id="btnDeleteFile" class="dropdown-item text-danger" onclick="deleteSelectedFile()" disabled><i class="bi bi-trash-fill me-2"></i>Delete</button>
                             <div class="dropdown-divider"></div>
                             <button type="button" class="ctx-menu-section-toggle" data-ctx-section="ctxSecImageCase" onclick="toggleCtxMenuSection('ctxSecImageCase')"><span>Image &amp; Case</span><i class="bi bi-chevron-down"></i></button>
@@ -476,6 +476,7 @@
                             <option value="windows">Windows</option>
                             <option value="linux">Linux</option>
                             <option value="macos">macOS</option>
+                            <option value="storage">USB Stick / Card / External Drive</option>
                             <option value="memory">Memory Image</option>
                             <option value="mobile_ios">iPhone/iPad Backup</option>
                             <option value="mobile_android">Android</option>
@@ -679,7 +680,7 @@
                         <div id="tagItemCaptionHint" class="text-subtle small mt-1"></div>
                     </div>
                     <div class="mb-2">
-                        <label for="tagItemComment" class="telemetry-grid-label d-block mb-1">Comment (optional, applied when you tag with a new tag below):</label>
+                        <label for="tagItemComment" class="telemetry-grid-label d-block mb-1">Comment (optional, saved with the tag you apply):</label>
                         <textarea id="tagItemComment" class="form-control form-control-sm" rows="2" placeholder="e.g. why this file matters to the case..."></textarea>
                     </div>
                     <div id="tagItemExistingList" class="list-group list-group-flush mb-2" style="max-height: 220px; overflow-y: auto;">

@@ -347,7 +347,7 @@ req_file = os.path.join(INSTALL_DIR, "requirements.txt")
 if os.path.exists(req_file):
     subprocess.run([pip_bin, "install", "-r", req_file], check=True)
 else:
-    subprocess.run([pip_bin, "install", "flask", "gunicorn", "psutil", "reportlab", "mvt", "pytsk3"], check=True)
+    subprocess.run([pip_bin, "install", "flask", "gunicorn", "psutil", "reportlab", "mvt", "pytsk3", "libewf-python"], check=True)
 
 # 2b. Seed the initial admin account into runtime_config.json (the same
 # store app.py's multi-user login manages at runtime - see check_auth() in

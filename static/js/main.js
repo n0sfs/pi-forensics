@@ -674,7 +674,45 @@ function scheduleAcqPrecheck() {
     acqPrecheckTimer = setTimeout(runAcqPrecheck, 400);
 }
 
+// "Don't write straight into the evidence root" is only worth saying while the destination really is it.
+function refreshRootWarnings() {
+    const trim = (p) => (p || '').trim().replace(/\/+$/, '');
+    [['destRootWarning', 'destPath'], ['recoveryRootWarning', 'recoveryDest']].forEach(([warningId, inputId]) => {
+        const warning = document.getElementById(warningId);
+        if (warning) warning.style.display = trim(document.getElementById(inputId)?.value) === trim(EVIDENCE_ROOT_PATH) ? '' : 'none';
+    });
+}
+
+// The images this case already holds, offered under File Recovery's image path field.
+async function refreshRecoveryCaseImages() {
+    const list = document.getElementById('recoveryCaseImages');
+    if (!list) return;
+    list.innerHTML = '';
+    const events = await fetchActiveCaseEvents();
+    guidedWorkflowEvidenceCandidates(events).filter(c => isImageFile(c.path)).forEach(c => {
+        const opt = document.createElement('option');
+        opt.value = c.path;
+        opt.label = c.label;
+        list.appendChild(opt);
+    });
+}
+
+async function fetchActiveCaseEvents() {
+    const caseFolder = activeCase && activeCase.case_folder;
+    if (!caseFolder) return [];
+    try {
+        const slug = caseFolder.split('/').filter(Boolean).pop();
+        const res = await fetch('/api/report/load', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ report_path: `${caseFolder}/${slug}_case.json` }),
+        });
+        const data = await res.json();
+        return data.success && activeCase && activeCase.case_folder === caseFolder ? (data.report.events || []) : [];
+    } catch (err) { return []; }
+}
+
 async function runAcqPrecheck() {
+    refreshRootWarnings();
     const box = document.getElementById('acqPrecheck');
     const evEl = document.getElementById('evidenceId');
     if (!box || !evEl) return;
@@ -727,12 +765,26 @@ async function runAcqPrecheck() {
     box.style.display = box.children.length ? '' : 'none';
 }
 
+// After an image finishes, the next step is on the same page instead of behind a tab, a folder and a
+// right-click menu. The path comes from the case record, so it is the file the station really wrote.
+async function offerAcquisitionNextStep() {
+    const box = document.getElementById('acqNextStep');
+    if (!box || document.getElementById('chainAutoAnalyzeCheck')?.checked) return;
+    const last = guidedWorkflowEvidenceCandidates(await fetchActiveCaseEvents()).pop();
+    if (!last) return;
+    document.getElementById('acqNextStepName').textContent = last.path.split('/').pop();
+    document.getElementById('acqNextStepBtn').onclick = () => openAutoAnalyzeModal(last.path);
+    box.style.display = '';
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     ['destPath', 'caseNum', 'evidenceId'].forEach(id => {
         const el = document.getElementById(id);
         if (el) { el.addEventListener('input', scheduleAcqPrecheck); el.addEventListener('change', scheduleAcqPrecheck); }
     });
     document.getElementById('acquisition-tab')?.addEventListener('shown.bs.tab', scheduleAcqPrecheck);
+    ['input', 'change'].forEach(type => document.getElementById('recoveryDest')?.addEventListener(type, refreshRootWarnings));
+    document.getElementById('ddrescue-tab')?.addEventListener('shown.bs.tab', () => { refreshRootWarnings(); refreshRecoveryCaseImages(); });
 });
 
 function toggleSidebarCompact() {
@@ -1993,7 +2045,7 @@ async function openBatchTagModal() {
             body: JSON.stringify({ case_folder: activeCase.case_folder })
         });
         const data = await res.json();
-        const tags = data.tags || [];
+        const tags = (data.tags || []).filter(t => !AUTO_APPLIED_TAG_NAMES.has(t.name));
         selectEl.innerHTML = '';
         if (tags.length === 0) {
             selectEl.innerHTML = '<option value="">-- no tags yet, create one below --</option>';
@@ -3419,7 +3471,7 @@ function buildParsedArtifactsTable(rows) {
         tsTd.className = 'text-subtle font-monospace small parsed-artifacts-time';
         // Null means the record holds no time; zero would be a real one.
         tsTd.textContent = row.timestamp === null || row.timestamp === undefined
-            ? '--' : new Date(row.timestamp * 1000).toLocaleString();
+            ? '--' : formatStationTime(row.timestamp);
         const meaning = timestampMeaning(row.extra);
         if (meaning && row.timestamp !== null && row.timestamp !== undefined) {
             const note = document.createElement('div');
@@ -3742,7 +3794,7 @@ function updateTagModalCaptionSectionState() {
         input.value = '';
         hint.textContent = item.source_type === 'real_fs'
             ? 'Attach this file as an exhibit above to caption it.'
-            : 'Extract & attach this file to the case (above), then reopen Tag... on the extracted file to caption it.';
+            : 'Extract & attach this file to the case (button below), then reopen Tag... on the extracted file to caption it.';
     }
 }
 
@@ -3900,11 +3952,12 @@ function renderTagItemModalList(allTags, appliedIds, appliedTags) {
         listEl.innerHTML = '<div class="text-subtle small p-2">No tags defined yet - create one below.</div>';
         return;
     }
-    // Notable first, then the rest of the examiner-facing tags, then the
-    // station's own auto-applied ones. Sorted on a copy - allTags is the
-    // shared cache several other views read.
+    // Notable first, then the rest of the examiner-facing tags. The station's own output tags are listed
+    // only on a file that has one: they are not a judgement an examiner makes about evidence. Sorted on a
+    // copy - allTags is the shared cache several other views read.
     const orderRank = (t) => (AUTO_APPLIED_TAG_NAMES.has(t.name) ? 2 : (t.notable ? 0 : 1));
-    allTags = [...allTags].sort((a, b) => orderRank(a) - orderRank(b));
+    allTags = allTags.filter(t => !AUTO_APPLIED_TAG_NAMES.has(t.name) || appliedIds.has(t.id))
+        .sort((a, b) => orderRank(a) - orderRank(b));
     allTags.forEach(tag => {
         const isApplied = appliedIds.has(tag.id);
         const row = document.createElement('div');
@@ -5702,26 +5755,20 @@ function escapeHtmlForPopup(str) {
 // plain fitBounds() to compute an extremely low zoom level to fit it
 // alongside the real, tightly-clustered data. OSM's own tile server
 // specifically flags/blocks exactly that near-world-view zoom-level
-// request pattern (see tasks.md's documented 0/0/0-tile finding) even
-// though every other real tile request at a normal zoom succeeds - so one
-// bad point was silently costing the whole map its map imagery. Used in
-// place of a bare map.fitBounds() call anywhere real (not synthetic/
-// hand-built-fixture) coordinate data is being fit, so a single outlier
-// can no longer drag the whole map's own tile requests into the pattern
-// OSM blocks - it simply sits off-screen until the user manually zooms/
-// pans out to it, same as it always could.
-const GEO_MAP_MIN_ZOOM_AFTER_FIT = 5;
+// request pattern (see tasks.md's documented 0/0/0-tile finding), so one bad
+// point was silently costing the whole map its imagery. A first fix never
+// zoomed out past 5, which put a phone used in Chicago and Sydney on a map of
+// Africa with no point in sight. Now the map always shows every point; below
+// zoom 5 no tiles are requested and the built-in outline map is what shows.
+const GEO_TILE_MIN_ZOOM = 5;
 
-function fitBoundsWithMinZoom(map, bounds, options) {
-    map.fitBounds(bounds, options);
-    if (map.getZoom() < GEO_MAP_MIN_ZOOM_AFTER_FIT) {
-        map.setZoom(GEO_MAP_MIN_ZOOM_AFTER_FIT);
-    }
+function fitGeoBounds(map, bounds, options) {
+    map.fitBounds(bounds, { maxZoom: 16, ...options });
 }
 
 // --- Likely-GPS-outlier detection (2026-09-14) ---
 //
-// The companion fix to GEO_MAP_MIN_ZOOM_AFTER_FIT above. That one stops a wild
+// The companion fix to GEO_TILE_MIN_ZOOM above. That one stops a wild
 // point from wrecking the map's zoom; this one tells the examiner the point is
 // there and why it looks wrong, which the zoom clamp alone never did - the real
 // DJI drone track in a real test case drew a line from its own launch point
@@ -6157,7 +6204,7 @@ function _createGeoTileLayer() {
     const offlineInfo = (typeof window.OFFLINE_TILES !== 'undefined') ? window.OFFLINE_TILES : null;
 
     if (!offlineInfo || !offlineInfo.max_zoom) {
-        return L.tileLayer(onlineUrl, { attribution, maxZoom: 19, referrerPolicy });
+        return L.tileLayer(onlineUrl, { attribution, minZoom: GEO_TILE_MIN_ZOOM, maxZoom: 19, referrerPolicy });
     }
 
     const offlineMaxZoom = offlineInfo.max_zoom;
@@ -6186,7 +6233,7 @@ function _createGeoTileLayer() {
             return tile;
         }
     });
-    return new OfflineFallbackTileLayer(onlineUrl, { attribution, maxZoom: 19, referrerPolicy });
+    return new OfflineFallbackTileLayer(onlineUrl, { attribution, minZoom: GEO_TILE_MIN_ZOOM, maxZoom: 19, referrerPolicy });
 }
 
 // USGS National Map basemaps (2026-09-14) - offered alongside OpenStreetMap
@@ -6222,7 +6269,69 @@ const USGS_BASEMAP_LAYERS = [
     { key: 'USGSImageryTopo', label: 'USGS Imagery + Topo (US only)' },
 ];
 
+// The outline map the PDF report prints (core/data/basemap.json.gz: coastlines,
+// borders and towns, public domain), drawn under the tiles so that a station
+// with no internet still shows where a point is instead of an empty grey box.
+let _geoOutlinePromise = null;
+function _loadGeoOutline() {
+    if (!_geoOutlinePromise) {
+        _geoOutlinePromise = fetch('/api/map_outline').then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
+            .then((raw) => {
+                const decode = (flat) => {
+                    const points = [];
+                    let x = 0;
+                    let y = 0;
+                    for (let i = 0; i < flat.length; i += 2) {
+                        x += flat[i];
+                        y += flat[i + 1];
+                        points.push([y / raw.scale, x / raw.scale]);
+                    }
+                    return points;
+                };
+                return { land: raw.land.map(decode), borders: raw.admin1.map(decode), places: raw.places };
+            });
+        _geoOutlinePromise.catch(() => { _geoOutlinePromise = null; });
+    }
+    return _geoOutlinePromise;
+}
+
+function _addGeoOutline(map) {
+    const pane = map.createPane('outline');
+    pane.style.zIndex = 150; // Leaflet's own tiles are at 200
+    pane.style.pointerEvents = 'none';
+    map.getContainer().classList.add('geo-outline-map');
+    _loadGeoOutline().then((outline) => {
+        if (!map.getPane('outline')) return; // closed while this was loading
+        const renderer = L.canvas({ pane: 'outline', padding: 0.3 });
+        const base = { renderer, pane: 'outline', interactive: false };
+        L.polygon(outline.land.map((ring) => [ring]), { ...base, color: '#a9b4bd', weight: 1, fillColor: '#fbfaf6', fillOpacity: 1 }).addTo(map);
+        L.polyline(outline.borders, { ...base, color: '#ccd3d8', weight: 1 }).addTo(map);
+        // Towns in view, largest first, as many as fit without touching.
+        const labels = L.layerGroup().addTo(map);
+        const drawLabels = () => {
+            labels.clearLayers();
+            const size = map.getSize();
+            const taken = [];
+            for (const [name, , , lat, lon] of outline.places) {
+                if (taken.length >= 40) break;
+                const p = map.latLngToContainerPoint([lat, lon]);
+                if (p.x < 0 || p.y < 0 || p.x > size.x || p.y > size.y) continue;
+                if (taken.some((t) => Math.abs(t.x - p.x) < 95 && Math.abs(t.y - p.y) < 24)) continue;
+                taken.push(p);
+                const el = document.createElement('span');
+                el.textContent = name;
+                L.marker([lat, lon], { pane: 'outline', interactive: false, keyboard: false,
+                    icon: L.divIcon({ className: 'geo-outline-town', html: el, iconSize: [90, 16], iconAnchor: [3, 8] }) }).addTo(labels);
+            }
+        };
+        map.on('moveend', drawLabels);
+        if (map._loaded) drawLabels();
+    }).catch(() => { /* the tiles, or the plain background, still show */ });
+}
+
 function _addGeoBaseLayers(map) {
+    map.options.minZoom = 0; // the outline map covers the zooms the tiles do not
+    _addGeoOutline(map);
     const osmLayer = _createGeoTileLayer();
     osmLayer.addTo(map);  // OpenStreetMap stays the default - worldwide, and what every existing case was reviewed against
 
@@ -6232,6 +6341,7 @@ function _addGeoBaseLayers(map) {
             `https://basemap.nationalmap.gov/arcgis/rest/services/${spec.key}/MapServer/tile/{z}/{y}/{x}`,
             {
                 attribution: USGS_BASEMAP_ATTRIBUTION,
+                minZoom: GEO_TILE_MIN_ZOOM,
                 maxNativeZoom: 16,
                 maxZoom: 19,
                 referrerPolicy: 'strict-origin-when-cross-origin',
@@ -6364,7 +6474,7 @@ function renderPointMap(container, placemarks, mapHeightCss, emptyMessage) {
                 const useBounds = excluded ? boundsExcludingOutliers : allBounds;
                 if (!useBounds.length) return;
                 if (useBounds.length === 1) mapRef.setView(useBounds[0], 14);
-                else fitBoundsWithMinZoom(mapRef, useBounds, { padding: [20, 20] });
+                else fitGeoBounds(mapRef, useBounds, { padding: [20, 20] });
             }, !!speeds));
         }
         container.appendChild(mapDiv);
@@ -6401,7 +6511,7 @@ function renderPointMap(container, placemarks, mapHeightCss, emptyMessage) {
             if (bounds.length === 1) {
                 map.setView(bounds[0], 14);
             } else {
-                fitBoundsWithMinZoom(map, bounds, { padding: [20, 20] });
+                fitGeoBounds(map, bounds, { padding: [20, 20] });
             }
             // A map created while its container is still mid-transition (e.g.
             // inside a Bootstrap modal that's still fading in) can compute the
@@ -6723,7 +6833,14 @@ function resetCtxMenuSections(rootId) {
     const root = document.getElementById(rootId);
     if (!root) return;
     root.querySelectorAll('.ctx-menu-section').forEach(section => { section.style.display = 'none'; });
-    root.querySelectorAll('.ctx-menu-section-toggle').forEach(toggle => { toggle.classList.remove('expanded'); });
+    const toggles = [...root.querySelectorAll('.ctx-menu-section-toggle')];
+    toggles.forEach(toggle => { toggle.classList.remove('expanded'); });
+    // A single section is the whole menu - open it instead of asking for one more click.
+    const shown = toggles.filter(toggle => toggle.style.display !== 'none');
+    if (shown.length === 1) {
+        document.getElementById(shown[0].dataset.ctxSection).style.display = '';
+        shown[0].classList.add('expanded');
+    }
 }
 
 // Re-measures the context menu's real rendered box and nudges left/top (in
@@ -6817,6 +6934,7 @@ const CTX_MENU_IMAGE_ITEMS = [
 
 function showExplorerImageContextMenu(ev, entry) {
     explorerImageSelected = entry;
+    if (!CTX_MENU_IMAGE_ITEMS.some(item => item.visible(entry))) { hideFileContextMenu(); return; } // a folder has none
     setContextMenuTargetLabel(entry.name);
     const realActions = document.getElementById('ctxMenuRealActions');
     const imageActions = document.getElementById('ctxMenuImageActions');
@@ -10038,14 +10156,15 @@ const IMAGE_JOB_COMPLETION_MESSAGES = {
     leapp_scan: (status) => `ALEAPP/iLEAPP mobile artifact scan finished: ${status}\n\nOpen the new *_aleapp_output or *_ileapp_output folder next to the extraction in File Explorer, then click the HTML report inside it.`,
     verify_all_evidence: (status) => `Case-wide evidence verification finished: ${status}\n\nSee the Overview tab in Reporting for the full result.`,
     case_bundle_export: (status) => `Case bundle export finished: ${status}\n\nCheck the case folder for the generated *_case_bundle_<timestamp>.zip file.`,
-    auto_analyze_image: (status) => `Auto Analyze finished: ${status}\n\nSee the Station Audit Log (Settings > Security) for the full per-step results, or File Views > Parsed Artifacts for the individual tools' output.`,
+    auto_analyze_image: (status, data) => autoAnalyzeFinishedMessage(status, data),
+    auto_analyze_mobile: (status, data) => autoAnalyzeFinishedMessage(status, data),
     vss_materialize: (status) => `Shadow copy materialization finished: ${status}\n\nCheck the case folder for the generated *_shadowcopyN.dd file - browse it via File Explorer's normal "Browse as Image" action, same as any other acquired image.`,
     live_collection_build: (status) => `Live Collection USB build finished: ${status}` + (
         status === 'Completed Successfully'
             ? '\n\nThe drive is ready - plug it into a live target machine and follow the README on the drive.'
             : '\n\nThe full log is in the Output console on the Forensic Acquisition tab - read what went wrong before using this drive.'
     ),
-    live_collection_import: (status) => `Live collection import finished: ${status}\n\nCheck the case folder for the new live_collection_import_<timestamp> folder and its hash manifest.`,
+    live_collection_import: (status) => `Live collection import finished: ${status}\n\nThe files, their hash manifest and SUMMARY.txt are in the case folder. The records are on the Evidence Timeline.`,
     takeout_import: (status) => `Google Takeout import finished: ${status}\n\nSee File Views > Parsed Artifacts for Search/YouTube History and other imported data, and Reporting > Geolocation for any location data found.`,
     apple_export_import: (status) => `Apple Data & Privacy export import finished: ${status}\n\nSee File Views > Parsed Artifacts for Contacts/Calendars/Reminders and other imported data, and Reporting > Geolocation for any GPS-tagged photos found.`,
 };
@@ -10059,6 +10178,12 @@ function imageToolJobFinishedMessage(label, status, data, outputHint) {
         return `${label} stopped. Whatever it finished before Stop is in the case folder (${outputHint}), marked as incomplete.`;
     }
     return `${label} finished: ${status}` + (summary ? `\n\n${summary}` : `\n\nSee the case folder for the ${outputHint}.`);
+}
+
+function autoAnalyzeFinishedMessage(status, data) {
+    const summary = (data && data.summary) || '';
+    return `Auto Analyze finished: ${status}` + (summary ? `\n\n${summary}` : '')
+        + '\n\nResults: File Views in File Explorer, and Reporting > Evidence Timeline.';
 }
 
 // What a job's final status means for the examiner (2026-10-09): every finish toast used to be
@@ -10161,14 +10286,35 @@ function imgFormatBytes(n) {
     return `${val.toFixed(1)} ${units[i]}`;
 }
 
-function imgFormatTimestamp(epochSeconds) {
-    if (!epochSeconds) return '--';
-    try {
-        return new Date(epochSeconds * 1000).toLocaleString();
-    } catch (err) {
-        return '--';
-    }
+// File Explorer shows one clock everywhere: the station's, written the way the case-folder listing and
+// the exported report write it. It used to switch to the browser's zone and format inside an image, so the
+// same evidence read as two different times on one page. The zone is named beside the "Listing" heading.
+const STATION_TIME_ZONE = (() => {
+    const zone = (typeof window !== 'undefined' && window.STATION_TIME_ZONE) || '';
+    try { new Intl.DateTimeFormat('en-US', { timeZone: zone || undefined }); return zone; } catch (err) { return ''; }
+})();
+const stationTimeFormat = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: STATION_TIME_ZONE || undefined, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+
+function formatStationTime(epochSeconds) {
+    try { return stationTimeFormat.format(new Date(epochSeconds * 1000)); } catch (err) { return '--'; }
 }
+
+function imgFormatTimestamp(epochSeconds) {
+    return epochSeconds ? formatStationTime(epochSeconds) : '--';
+}
+
+function setExplorerZoneNote(isFat) {
+    const note = document.getElementById('explorerZoneNote');
+    if (!note) return;
+    note.textContent = isFat ? 'Times: as the FAT disk recorded them (no time zone stored)'
+        : `Times: ${STATION_TIME_ZONE || _browserTimeZoneLabel()}`;
+    note.title = isFat ? "FAT and exFAT record the clock of the computer or camera that wrote the file, with no time zone, and keep only the date of last access. The timeline and reports read them as this station's time zone."
+        : 'Every time in File Explorer is in this time zone, the same one exported reports use.';
+}
+document.addEventListener('DOMContentLoaded', () => setExplorerZoneNote(false));
 
 function isImageFile(name) {
     const IMAGE_EXTENSIONS = ['.dd', '.raw', '.img', '.e01', '.aff'];
@@ -10546,6 +10692,7 @@ async function unmountF2fsMount(mountId) {
 // filesystem directory the image lives in, with no separate state needed.
 function exitExplorerImage() {
     explorerImageMode = false;
+    setExplorerZoneNote(false);
     explorerDetailsIsImage = false;
     const toolbar = document.getElementById("explorerImageToolbar");
     if (toolbar) toolbar.style.display = 'none';
@@ -10617,11 +10764,20 @@ async function loadExplorerImagePartitions() {
                 const opt = document.createElement('option');
                 opt.value = p.start_sector;
                 opt.textContent = `Slot ${p.slot}: ${p.description} (offset ${p.start_sector})`;
+                // The partition table itself and unallocated gaps hold no file system to list.
+                opt.disabled = !p.is_allocated;
                 select.appendChild(opt);
             });
+            // Open on the largest real partition, not on slot 0 (the partition table).
+            const real = data.partitions.filter(p => p.is_allocated);
+            if (real.length) {
+                const main = real.reduce((a, b) => (b.length_sectors > a.length_sectors ? b : a));
+                select.selectedIndex = data.partitions.indexOf(main);
+            }
         }
 
         explorerImagePathStack = [];
+        explorerImageOffset = parseInt(select.value, 10) || 0; // the tree reads it before the listing sets it
         await initExplorerImageTree();
         await loadExplorerImageDir('');
     } catch (err) {
@@ -10631,6 +10787,7 @@ async function loadExplorerImagePartitions() {
 
 function explorerImageChangePartition() {
     explorerImagePathStack = [];
+    explorerImageOffset = parseInt(document.getElementById('explorerImagePartitionSelect')?.value, 10) || 0;
     initExplorerImageTree(); // inode numbering is partition-specific, rebuild from scratch
     loadExplorerImageDir('');
 }
@@ -10693,6 +10850,7 @@ async function loadExplorerImageDir(inode) {
             container.appendChild(upDiv);
         };
 
+        setExplorerZoneNote(!!data.fat_times);
         explorerActiveRows = data.entries.map(entry => ({
             name: entry.name, size: entry.size, modified: entry.mtime,
             accessed: entry.atime, changed: entry.ctime, created: entry.crtime, raw: entry
@@ -14273,7 +14431,7 @@ function _recomputeAndRenderGeoActivity() {
                     const useBounds = excluded ? geoRender.boundsExcludingOutliers : geoRender.allBounds;
                     if (!useBounds.length || !patternOfLifeGeoMapInstance) return;
                     if (useBounds.length === 1) patternOfLifeGeoMapInstance.setView(useBounds[0], 14);
-                    else fitBoundsWithMinZoom(patternOfLifeGeoMapInstance, useBounds, { padding: [20, 20] });
+                    else fitGeoBounds(patternOfLifeGeoMapInstance, useBounds, { padding: [20, 20] });
                 }, !!geoRender.speeds));
         }
     }
@@ -14612,7 +14770,7 @@ function renderGeoActivityMap(container, points, frequentLocations, homeWorkByKe
         if (bounds.length === 1) {
             map.setView(bounds[0], 14);
         } else if (bounds.length > 1) {
-            fitBoundsWithMinZoom(map, bounds, { padding: [20, 20] });
+            fitGeoBounds(map, bounds, { padding: [20, 20] });
         }
         // Same mid-transition-container fix renderKmlViewer() already uses -
         // a map created before its container has settled its real layout
@@ -17239,7 +17397,7 @@ async function loadAnalysisCoverage() {
             return;
         }
 
-        if (statusEl) statusEl.textContent = `${items.length} completed evidence item(s).`;
+        if (statusEl) statusEl.textContent = `${items.length} finished ${items.length === 1 ? 'copy' : 'copies'} of evidence.`;
         container.innerHTML = '';
         const HASH_STATUS_META = {
             match: ['bg-success', 'Hash Verified'],
@@ -17298,9 +17456,9 @@ async function loadAnalysisCoverage() {
             }
             const toolSpan = document.createElement('span');
             toolSpan.className = 'text-info fw-bold';
-            toolSpan.textContent = (item.tool || '--').replace(/_/g, ' ').toUpperCase() + '  ';
+            toolSpan.textContent = item.evidence_id || '--';
             left.appendChild(toolSpan);
-            left.appendChild(document.createTextNode(item.evidence_id || '--'));
+            left.appendChild(document.createTextNode(`  ${jobToolLabel(item.tool)}`));
             if (item.target_path) {
                 const icon = document.createElement('i');
                 icon.className = 'bi bi-box-arrow-up-right ms-1 small text-subtle';
@@ -17424,7 +17582,7 @@ function insertCoverageGapsIntoLimitations() {
     }
     const lines = [`Outstanding Analysis (as of ${new Date().toLocaleDateString()}):`];
     itemsWithGaps.forEach(i => {
-        lines.push(`- ${i.evidence_id} (${i.tool}): ${i.outstanding_labels.join(', ')} not yet run.`);
+        lines.push(`- ${i.evidence_id}, ${jobToolLabel(i.tool)}: ${i.outstanding_labels.join(', ')} not yet run.`);
     });
     const summary = lines.join('\n');
 
@@ -17467,9 +17625,9 @@ function renderCaseJobs() {
         const left = document.createElement('span');
         const toolSpan = document.createElement('span');
         toolSpan.className = 'text-info fw-bold';
-        toolSpan.textContent = (ev.tool || '--').toUpperCase() + '  ';
+        toolSpan.textContent = meta.evidence_id || '--';
         left.appendChild(toolSpan);
-        left.appendChild(document.createTextNode(`${meta.evidence_id || '--'}  ·  ${ev.timestamp_start || '--'}`));
+        left.appendChild(document.createTextNode(`  ${jobToolLabel(ev.tool)}  ·  ${ev.timestamp_start || '--'}`));
 
         const status = (ev.acquisition_status || '--').toUpperCase();
         const statusBadge = document.createElement('span');
@@ -17502,6 +17660,26 @@ function renderCaseJobs() {
 // "have I done X/Y/Z"; this answers "here's everything that's happened in this case").
 let caseCompositionChart = null;
 
+// Jobs that read evidence already listed and make none of their own. Mirrors
+// RECOVERY_TOOLS in core/report_events.py (tests/test_report_events.py checks).
+// A job's plain name (core/report_events.py TOOL_LABELS), as the report prints it.
+function jobToolLabel(tool) {
+    return (window.JOB_TOOL_LABELS || {})[tool] || String(tool || '--').replace(/_/g, ' ');
+}
+
+const RECOVERY_RUN_TOOLS = ['photorec', 'extundelete', 'foremost', 'scalpel', 'triage_scan'];
+
+// How many different things were acquired: two copies of one phone are one item.
+function countEvidenceItems(events) {
+    const ids = new Set();
+    let unnamed = 0;
+    events.filter((e) => !RECOVERY_RUN_TOOLS.includes(e.tool)).forEach((e) => {
+        const id = String((e.case_metadata || {}).evidence_id || '').trim().toLowerCase();
+        if (id) ids.add(id); else unnamed += 1;
+    });
+    return ids.size + unnamed;
+}
+
 async function renderCaseDashboard() {
     if (!currentLoadedReportData || !activeCase) return;
 
@@ -17531,11 +17709,12 @@ async function renderCaseDashboard() {
 
     const evEl = document.getElementById('dashEvidenceCount');
     const evDetailEl = document.getElementById('dashEvidenceDetail');
-    if (evEl) evEl.textContent = isConsolidated ? String(events.length) : '1';
+    if (evEl) evEl.textContent = isConsolidated ? String(countEvidenceItems(events)) : '1';
     if (evDetailEl) {
         if (isConsolidated) {
             const completed = events.filter((e) => (e.acquisition_status || '') === 'COMPLETED').length;
-            evDetailEl.textContent = `${completed} of ${events.length} completed`;
+            evDetailEl.textContent = events.length
+                ? `${events.length} job(s) run, ${completed === events.length ? 'all' : completed} completed` : 'Nothing acquired yet';
         } else {
             evDetailEl.textContent = 'Legacy single-job report';
         }
@@ -17573,24 +17752,24 @@ async function renderCaseDashboard() {
             const tags = data.tags || [];
             // Examiner-applied tags only: the case-artifact role tags (Report Export etc.) are
             // stamped on the app's own files, so an untouched case read "1 Tagged Items".
-            const taggedItems = tags.reduce((sum, t) => sum + (t.case_role ? 0 : (t.count || 0)), 0);
-            const notableTag = tags.find((t) => t.notable);
+            const taggedItems = tags.reduce((sum, t) => sum + (t.case_role ? 0 : (t.file_count ?? t.count ?? 0)), 0);
+            const notableCount = tags.reduce((sum, t) => sum + (t.notable ? (t.file_count ?? t.count ?? 0) : 0), 0);
             if (tagCountEl) tagCountEl.textContent = String(taggedItems);
             if (tagDetailEl) {
-                tagDetailEl.textContent = (notableTag && notableTag.count > 0)
-                    ? `${notableTag.count} Notable Item(s) flagged` : 'No notable items flagged';
-                tagDetailEl.className = (notableTag && notableTag.count > 0) ? 'small mt-1 text-danger fw-bold' : 'small mt-1 text-subtle';
+                tagDetailEl.textContent = notableCount
+                    ? `${notableCount} marked notable` : 'No notable items flagged';
+                tagDetailEl.className = notableCount ? 'small mt-1 text-danger fw-bold' : 'small mt-1 text-subtle';
             }
 
             const parsedArtifactTotal = Object.values(data.parsed_artifact_counts || {}).reduce((a, b) => a + b, 0);
-            const analysisTotal = (data.analysis_results_count || 0) + (data.total_files || 0)
-                + ((data.keyword_hits || {}).unique_values ?? (data.keyword_hits || {}).total ?? 0) + parsedArtifactTotal;
-            if (analysisCountEl) analysisCountEl.textContent = data.has_analysis_activity ? analysisTotal.toLocaleString() : '0';
+            const keywordTotal = (data.keyword_hits || {}).unique_values ?? (data.keyword_hits || {}).total ?? 0;
+            if (analysisCountEl) analysisCountEl.textContent = parsedArtifactTotal.toLocaleString();
             if (analysisDetailEl) analysisDetailEl.textContent = data.has_analysis_activity
-                ? 'Tools have been run against this case' : 'No analysis tools run yet';
+                ? `${(data.total_files || 0).toLocaleString()} files indexed, ${keywordTotal.toLocaleString()} keyword matches`
+                : 'No analysis tools run yet';
 
             renderCaseCompositionChart({
-                evidenceItems: events.length,
+                evidenceItems: countEvidenceItems(events),
                 exhibits: files.length,
                 notes: caseNotes.length,
                 taggedItems,
@@ -17802,7 +17981,10 @@ function populateCaseTimelineZones(deviceZones) {
     if (!sel) return;
     let saved = '';
     try { saved = localStorage.getItem(_caseTimelineZoneKey()) || ''; } catch (err) { /* storage is off */ }
-    caseTimelineZone = saved && _isTimeZone(saved) ? saved : '';
+    // The station's own clock unless the examiner picks another, so a time
+    // here reads the same as in File Explorer and the exported report.
+    const station = STATION_TIME_ZONE && _isTimeZone(STATION_TIME_ZONE) ? STATION_TIME_ZONE : '';
+    caseTimelineZone = saved === 'browser' ? '' : (saved && _isTimeZone(saved) ? saved : station);
     sel.textContent = '';
     const option = (parent, value, text) => {
         const o = document.createElement('option');
@@ -17811,6 +17993,7 @@ function populateCaseTimelineZones(deviceZones) {
         parent.appendChild(o);
     };
     const group = (label) => { const g = document.createElement('optgroup'); g.label = label; sel.appendChild(g); return g; };
+    if (station) option(sel, station, `This station (${station.replace(/_/g, ' ')})`);
     option(sel, '', `This browser (${_browserTimeZoneLabel()})`);
     option(sel, 'UTC', 'UTC');
     const usable = (deviceZones || []).filter((z) => z.zone && _isTimeZone(z.zone));
@@ -17821,7 +18004,7 @@ function populateCaseTimelineZones(deviceZones) {
     const all = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
     if (all.length) {
         const g = group('All zones');
-        all.filter((z) => z !== 'UTC').forEach((z) => option(g, z, z.replace(/_/g, ' ')));
+        all.filter((z) => z !== 'UTC' && z !== station).forEach((z) => option(g, z, z.replace(/_/g, ' ')));
     }
     if (caseTimelineZone && ![...sel.options].some((o) => o.value === caseTimelineZone)) option(sel, caseTimelineZone, caseTimelineZone);
     sel.value = caseTimelineZone;
@@ -17830,8 +18013,7 @@ function populateCaseTimelineZones(deviceZones) {
 function onCaseTimelineZoneChange() {
     caseTimelineZone = document.getElementById('caseTimelineZoneSelect').value;
     try {
-        if (caseTimelineZone) localStorage.setItem(_caseTimelineZoneKey(), caseTimelineZone);
-        else localStorage.removeItem(_caseTimelineZoneKey());
+        localStorage.setItem(_caseTimelineZoneKey(), caseTimelineZone || 'browser');
     } catch (err) { /* storage is off: the choice lasts until the page closes */ }
     // The periods stay the same moments; only how they read changes.
     [...caseTimelineZoomStack, ...(caseTimelineBucketFilter ? [caseTimelineBucketFilter] : [])]
@@ -17950,12 +18132,11 @@ function _caseTimelineUpdateBuiltLabel() {
     if (btn) btn.style.display = caseTimelineCache ? '' : 'none';
     if (!el) return;
     if (!caseTimelineBuiltAt || !caseTimelineCache) { el.textContent = ''; return; }
-    const d = new Date(caseTimelineBuiltAt);
-    const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const hhmm = formatStationTime(caseTimelineBuiltAt / 1000).slice(11, 16);
     const mins = Math.floor((Date.now() - caseTimelineBuiltAt) / 60000);
     const ago = mins < 1 ? 'just now' : mins < 60 ? `${mins} min ago` : `${Math.floor(mins / 60)} h ${mins % 60} min ago`;
     el.textContent = `Built ${hhmm} (${ago})`;
-    el.title = `Timeline built ${d.toLocaleString()}. Evidence added to the case after this needs Rebuild.`;
+    el.title = `Timeline built ${formatStationTime(caseTimelineBuiltAt / 1000)} (station time). Evidence added to the case after this needs Rebuild.`;
 }
 setInterval(() => {
     const pane = document.getElementById('repTimelinePane');
@@ -19815,10 +19996,34 @@ let assigningCaseNoteId = null; // mirrors editingCaseNoteId's own inline-toggle
 // examiner check off, just rendered into a different container with a
 // different checkbox class so the two forms' selections never collide
 // when both live on the same merged "Case Notes & Custody Log" pane.
-async function renderLinkedFilesChecklist(containerId, checkboxClass) {
+async function renderLinkedFilesChecklist(containerId, checkboxClass, evidenceIdClass) {
     const container = document.getElementById(containerId);
     if (!container) return;
     container.innerHTML = '';
+
+    const itemIds = evidenceIdClass ? [...new Set(((currentLoadedReportData || {}).events || [])
+        .filter((e) => !RECOVERY_RUN_TOOLS.includes(e.tool)).map((e) => (e.case_metadata || {}).evidence_id).filter(Boolean))] : [];
+    if (itemIds.length) {
+        const itemsLabel = document.createElement('div');
+        itemsLabel.className = 'text-subtle small fw-bold mb-1';
+        itemsLabel.textContent = 'Evidence items';
+        container.appendChild(itemsLabel);
+        itemIds.forEach((id, i) => {
+            const row = document.createElement('div');
+            row.className = 'form-check form-check-inline';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.className = `form-check-input ${evidenceIdClass}`;
+            cb.value = id;
+            cb.id = `${containerId}Item${i}`;
+            const label = document.createElement('label');
+            label.className = 'form-check-label small';
+            label.htmlFor = cb.id;
+            label.textContent = id; // untrusted - text node only
+            row.append(cb, label);
+            container.appendChild(row);
+        });
+    }
 
     if (currentAttachedFilesList.length) {
         const exhibitsLabel = document.createElement('div');
@@ -19900,7 +20105,7 @@ async function renderNewCaseNoteLinkedFilesChecklist() {
 }
 
 function renderNewCustodyLinkedFilesChecklist() {
-    return renderLinkedFilesChecklist('newCustodyLinkedFiles', 'new-custody-link-cb');
+    return renderLinkedFilesChecklist('newCustodyLinkedFiles', 'new-custody-link-cb', 'new-custody-item-cb');
 }
 
 // Shared by both Case Notes' and Custody Log's own display rendering - a
@@ -19939,7 +20144,7 @@ function renderCaseNotesList() {
     }
     const notes = currentLoadedReportData.case_notes || [];
     if (notes.length === 0) {
-        container.innerHTML = '<span class="text-subtle small italic">No case notes recorded yet - add the first one below.</span>';
+        container.innerHTML = '<span class="text-subtle small italic">No case notes recorded yet.</span>';
         return;
     }
 
@@ -20183,7 +20388,7 @@ function renderCustodyLogList() {
     }
     const entries = currentLoadedReportData.custody_log || [];
     if (entries.length === 0) {
-        container.innerHTML = '<span class="text-subtle small italic">No custody log entries recorded yet - log the first transfer below.</span>';
+        container.innerHTML = '<span class="text-subtle small italic">No custody log entries recorded yet.</span>';
         return;
     }
 
@@ -20195,13 +20400,19 @@ function renderCustodyLogList() {
 
         const headerLine = document.createElement('div');
         headerLine.className = 'fw-bold mb-1';
-        headerLine.textContent = `${entry.timestamp || '--'} · ${entry.from_custodian || '?'} → ${entry.to_custodian || '?'}`; // untrusted, text node only
+        headerLine.textContent = `${entry.occurred_at || entry.timestamp || '--'} · ${entry.from_custodian || '?'} → ${entry.to_custodian || '?'}`; // untrusted, text node only
         card.appendChild(headerLine);
 
         const detailLine = document.createElement('div');
         detailLine.className = 'text-subtle';
         detailLine.textContent = `Reason: ${entry.reason || '(none given)'}   ·   Method: ${entry.method || '(none given)'}`; // untrusted, text node only
         card.appendChild(detailLine);
+
+        if ((entry.evidence_ids || []).length) {
+            const itemsLine = document.createElement('div');
+            itemsLine.textContent = `Items: ${entry.evidence_ids.join(', ')}`; // untrusted, text node only
+            card.appendChild(itemsLine);
+        }
 
         if (entry.notes) {
             const notesLine = document.createElement('div');
@@ -20214,7 +20425,7 @@ function renderCustodyLogList() {
         if (entry.logged_by) {
             const loggedLine = document.createElement('div');
             loggedLine.className = 'text-subtle';
-            loggedLine.textContent = `Logged by: ${entry.logged_by}`; // untrusted, text node only
+            loggedLine.textContent = `Logged by: ${entry.logged_by}${entry.occurred_at ? ` at ${entry.timestamp}` : ''}`; // untrusted, text node only
             card.appendChild(loggedLine);
         }
 
@@ -20250,6 +20461,8 @@ async function addCustodyEntry() {
         method: document.getElementById("newCustodyMethod")?.value || "",
         notes: document.getElementById("newCustodyNotes")?.value.trim() || "",
         linked_files: linkedFiles,
+        evidence_ids: Array.from(document.querySelectorAll('.new-custody-item-cb:checked')).map(cb => cb.value),
+        occurred_at: document.getElementById("newCustodyWhen")?.value || "",
     };
 
     if (statusEl) { statusEl.textContent = 'Logging...'; statusEl.className = 'small mt-1 text-info'; }
@@ -20265,6 +20478,7 @@ async function addCustodyEntry() {
             document.getElementById("newCustodyTo").value = '';
             document.getElementById("newCustodyReason").value = '';
             document.getElementById("newCustodyNotes").value = '';
+            document.getElementById("newCustodyWhen").value = '';
             if (statusEl) { statusEl.textContent = 'Custody transfer logged.'; statusEl.className = 'small mt-1 text-success'; }
             await loadCaseForEditing();
         } else {
@@ -20660,7 +20874,7 @@ async function runCaseSearch() {
         totalMatches += jobMatches.length;
         appendCaseSearchGroup(container, 'Jobs', 'repJobsTab', jobMatches.map(ev => {
             const meta = ev.case_metadata || {};
-            return { label: `${(ev.tool || '--').toUpperCase()} · ${meta.evidence_id || '--'} · ${ev.timestamp_start || '--'}`, snippet: null };
+            return { label: `${meta.evidence_id || '--'} · ${jobToolLabel(ev.tool)} · ${ev.timestamp_start || '--'}`, snippet: null };
         }));
     }
 
@@ -20714,7 +20928,7 @@ async function runCaseSearch() {
             if (artifactMatches.length > 0) {
                 totalMatches += artifactMatches.length;
                 appendCaseSearchGroup(container, 'Parsed Artifacts', 'explorer-tab', artifactMatches.map(m => ({
-                    label: `${m.label} · ${m.timestamp ? new Date(m.timestamp * 1000).toLocaleString() : '--'}`,
+                    label: `${m.label} · ${m.timestamp ? `${formatStationTime(m.timestamp)} (station time)` : '--'}`,
                     snippet: caseSearchSnippet(`${m.title || ''} ${m.url || ''} ${m.value || ''}`.trim(), query),
                 })), totals.parsed_artifacts);
             }
@@ -20848,7 +21062,7 @@ async function saveReportMetadata() {
             }
             clearReportingDirty();
             resetReportDraftBase(true);
-            showToast("Report JSON saved successfully!", 'success');
+            showToast("Report changes saved.", 'success');
             return true;
         } else if (res.status === 409 && data.conflict) {
             // Another analyst (or another tab) saved this case after this
@@ -21139,7 +21353,7 @@ function renderExportItemsList() {
         textWrap.style.minWidth = '0';
         const line1 = document.createElement('div');
         line1.className = 'small';
-        line1.appendChild(document.createTextNode(`${(ev.tool || '--').toUpperCase()}  ${meta.evidence_id || '--'}`)); // untrusted evidence data - text node only
+        line1.appendChild(document.createTextNode(`${meta.evidence_id || '--'}  ${jobToolLabel(ev.tool)}`)); // untrusted evidence data - text node only
         const line2 = document.createElement('div');
         line2.className = 'text-subtle small';
         line2.textContent = `${ev.timestamp_start || '--'} · ${ev.acquisition_status || '--'}`;
@@ -21503,18 +21717,33 @@ async function runExportReportInner() {
             const s = (val === null || val === undefined) ? '' : String(val);
             return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
         };
-        const header = ['Evidence ID', 'Device Path', 'Model', 'Serial Number', 'Capacity (GiB)',
-                         'Tool', 'Status', 'Timestamp Start', 'MD5', 'SHA1', 'SHA256'];
+        const zone = STATION_TIME_ZONE ? ` (${STATION_TIME_ZONE})` : ' (station time)';
+        const header = ['Evidence ID', 'Source', 'Model or Computer', 'Serial Number', 'Capacity (GiB)',
+                         'Method', 'Status', `Started${zone}`, 'Seconds Taken', 'Examiner', 'Saved As', 'MD5', 'SHA1', 'SHA256',
+                         'Last Verified', `Verified At${zone}`];
         const rows = [header];
-        events.forEach(event => {
+        const checks = new Map(((data.last_verification || {}).results || []).map((r) => [r.event_id, r]));
+        // The copies that are evidence, as in the report's own inventory: a
+        // carving run has no source or hash of its own.
+        events.filter((event) => !RECOVERY_RUN_TOOLS.includes(event.tool)).forEach(event => {
             const meta = event.case_metadata || {};
             const drive = event.source_drive_telemetry || {};
+            const info = event.device_info || {};
+            const params = event.acquisition_parameters || {};
             const hashes = event.computed_verification_hashes || {};
+            const hosts = (params.collected_from || []).map((r) => r.hostname).filter(Boolean).join(', ');
+            const model = String(info.model || '').replace(/_/g, ' ');
+            const maker = String(info.manufacturer || '');
+            const phone = model.toLowerCase().startsWith(maker.toLowerCase()) ? model : `${maker} ${model}`;
+            const check = checks.get(event.event_id) || {};
+            const saved = params.output_image_path || params.output_container_path || params.output_destination || '';
             rows.push([
-                meta.evidence_id ?? 'N/A', drive.device_path ?? 'N/A', drive.vendor_model ?? 'N/A',
-                drive.serial_number ?? 'N/A', drive.capacity_gb ?? 'N/A', event.tool ?? 'N/A',
-                event.acquisition_status ?? 'N/A', event.timestamp_start ?? 'N/A',
-                hashes.md5 ?? '', hashes.sha1 ?? '', hashes.sha256 ?? ''
+                meta.evidence_id, drive.device_path || params.platform || (hosts ? 'Running computer' : ''),
+                drive.vendor_model || phone || hosts, drive.serial_number || event.device_serial || event.device_udid,
+                drive.capacity_gb, jobToolLabel(event.tool), event.acquisition_status, event.timestamp_start, event.execution_time_seconds,
+                meta.examiner, String(saved).split('/').pop(), hashes.md5, hashes.sha1, hashes.sha256,
+                check.status ? { match: 'Match', match_manifest: 'Match (file list)', mismatch: 'MISMATCH', missing_file: 'File missing' }[check.status] || check.status.replace(/_/g, ' ') : 'Not yet',
+                check.status ? (check.verified_at || (data.last_verification || {}).timestamp) : '',
             ]);
         });
         const csvText = rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
@@ -21902,7 +22131,7 @@ function _resetAutoAnalyzeModal() {
     document.getElementById('autoAnalyzeStartBtn').disabled = true;
     document.getElementById('autoAnalyzeProfileSelect').value = '';
 }
-const AUTO_ANALYZE_SYSTEM_NAMES = { windows: 'Windows', linux: 'Linux', macos: 'macOS' };
+const AUTO_ANALYZE_SYSTEM_NAMES = { windows: 'Windows', linux: 'Linux', macos: 'macOS', storage: 'storage' };
 let autoAnalyzeTargetIsFolder = false;  // set by detection: a folder has its own steps and its own job
 
 // explicitPath: optional - lets a caller other than the File Explorer context
@@ -21961,7 +22190,9 @@ async function openAutoAnalyzeModal(explicitPath) {
             const fsList = (data.filesystems || []).map(f => f.fs_type).join(', ') || data.signal;
             infoText = autoAnalyzeTargetIsFolder
                 ? `Detected: files from a ${system} system (by the folders inside).`
-                : `Detected: ${system} disk image (${fsList}).`;
+                : (data.profile === 'storage'
+                    ? `Detected: a USB stick, memory card or external drive (${fsList}, no operating system on it).`
+                    : `Detected: ${system} disk image (${fsList}).`);
             initialValue = data.profile;
         } else if (data.profile === 'ios_filesystem') {
             infoText = "This looks like an iPhone's own file system, not a backup. Use \"Parse with ALEAPP/iLEAPP...\" from the right-click menu.";
@@ -22195,7 +22426,7 @@ async function runStandaloneHashVerification() {
 
         if (data.success) {
             const computed = data.hash.toLowerCase();
-            if (output) output.innerText = computed;
+            if (output) output.innerText = computed + (data.hashed_media ? '\n(hash of the imaged data inside this E01, the value recorded at acquisition)' : '');
 
             if (expectedHash) {
                 if (computed === expectedHash) {
@@ -23171,7 +23402,7 @@ async function refreshGuidedWorkflow() {
     } catch (err) {}
 
     if (eventCount > 0) {
-        setWorkflowStepDone('wfBadge2', 'wfStatus2', `${eventCount} acquisition event${eventCount === 1 ? '' : 's'} recorded`);
+        setWorkflowStepDone('wfBadge2', 'wfStatus2', `${eventCount} job${eventCount === 1 ? '' : 's'} recorded`);
     } else {
         setWorkflowStepPending('wfBadge2', 'wfStatus2', 'Not started yet', '2');
     }
@@ -23271,7 +23502,7 @@ function guidedWorkflowEvidenceCandidates(events) {
         if (!path || seen.has(path)) return;
         seen.add(path);
         const evidenceId = (event.case_metadata || {}).evidence_id || 'Evidence';
-        candidates.push({ path, label: `${evidenceId} (${event.tool || 'unknown'})` });
+        candidates.push({ path, label: `${evidenceId} ${jobToolLabel(event.tool)}` });
     });
     return candidates;
 }
@@ -23681,7 +23912,7 @@ async function startLogicalAcquisition() {
     const destPath = document.getElementById("destPath")?.value.trim() || EVIDENCE_ROOT_PATH;
     const metadata = {
         case_number: document.getElementById("caseNum")?.value || "UNASSIGNED",
-        evidence_id: document.getElementById("evidenceId")?.value || "ITEM-01",
+        evidence_id: document.getElementById("evidenceId")?.value || "",
         examiner: document.getElementById("examiner")?.value || "UNSPECIFIED",
         notes: document.getElementById("notes")?.value || "None",
     };
@@ -24323,8 +24554,8 @@ async function fetchDriveManagementSmartInfo(drive) {
             setTxt('dmLblModel', data.vendor_model || '--');
             setTxt('dmLblSerial', data.serial || '--');
             setTxt('dmLblTemp', data.temperature ? `${data.temperature} °C` : 'N/A');
-            setTxt('dmLblReallocated', data.reallocated_sectors !== undefined ? data.reallocated_sectors : '0');
-            setTxt('dmLblPending', data.pending_sectors !== undefined ? data.pending_sectors : '0');
+            setTxt('dmLblReallocated', data.reallocated_sectors ?? 'N/A');
+            setTxt('dmLblPending', data.pending_sectors ?? 'N/A');
             setTxt('dmLblPowerHours', data.power_on_hours ? `${data.power_on_hours} hrs` : 'N/A');
             if (healthBadge) {
                 // null = SMART unavailable for this drive/bridge - never shown as a pass.
@@ -24743,7 +24974,7 @@ function renderLiveCollectionRunsChecklist() {
             `<label class="form-check-label small" for="liveCollectionRun${i}">` +
             `<strong>${escapeHtmlForPopup(run.platform === 'unix' ? 'Unix/Linux/macOS' : 'Windows')}</strong> - ` +
             `${escapeHtmlForPopup(run.hostname || run.run_name)} ` +
-            `(${run.file_count} file(s), ${sizeKb} KiB)${run.timestamp ? ' - ' + escapeHtmlForPopup(run.timestamp) : ''}` +
+            `(${run.file_count} file(s), ${sizeKb} KiB)${run.collected_at || run.timestamp ? ' - collected ' + escapeHtmlForPopup(run.collected_at || run.timestamp) : ''}` +
             `</label>`;
         listEl.appendChild(row);
     });
@@ -24763,7 +24994,7 @@ async function startImportLiveCollection() {
         // was clearly meant to borrow from (matching the destPath/caseNum
         // fallbacks right next to it) is #examiner.
         examiner: activeCase ? activeCase.examiner : (document.getElementById('examiner')?.value || ''),
-        evidence_id: document.getElementById('liveCollectionEvidenceId')?.value || 'LIVECOLLECT-01',
+        evidence_id: document.getElementById('liveCollectionEvidenceId')?.value.trim() || '',
     };
     // Reads the same checkboxes now offered in the UI (2026-09-12) - this
     // used to hardcode ['sha256'] regardless of what the backend route
@@ -25557,6 +25788,8 @@ async function startAcquisition() {
     const dest = document.getElementById("destPath")?.value;
 
     if (!rawSource) return showToast("Select target evidence drive first.", 'warning');
+    const nextStep = document.getElementById('acqNextStep');
+    if (nextStep) nextStep.style.display = 'none';
 
     // ddrescue deliberately never uses the unlocked (decrypted) source - see
     // the matching comment in app.py's start_ddrescue(): its whole purpose
@@ -25590,7 +25823,7 @@ async function startAcquisition() {
 
     const metadata = {
         case_number: document.getElementById("caseNum")?.value || "UNASSIGNED",
-        evidence_id: document.getElementById("evidenceId")?.value || "ITEM-01",
+        evidence_id: document.getElementById("evidenceId")?.value || "",
         examiner: document.getElementById("examiner")?.value || "UNSPECIFIED",
         notes: document.getElementById("notes")?.value || "None"
     };
@@ -25956,7 +26189,7 @@ async function startRecoveryTool() {
     const dest = document.getElementById("recoveryDest")?.value || EVIDENCE_ROOT_PATH;
     const metadata = {
         case_number: document.getElementById("recoveryCaseNum")?.value || "UNASSIGNED",
-        evidence_id: document.getElementById("recoveryEvidenceId")?.value || "ITEM-01",
+        evidence_id: document.getElementById("recoveryEvidenceId")?.value || "",
         examiner: document.getElementById("recoveryExaminer")?.value || "UNSPECIFIED",
         notes: `${tool} recovery`
     };
@@ -26105,6 +26338,17 @@ async function refreshMobileDevices() {
         mobileIosDevices = data.ios || [];
         mobileAndroidDevices = data.android || [];
         const tools = data.tools || {};
+
+        // Show the phone that is plugged in: the page opens on iOS, and with only an Android phone connected
+        // it said "No iPhone/iPad detected". A device type the examiner picked is never changed.
+        const modeSelect = document.getElementById("mobileDeviceMode");
+        if (modeSelect && !modeSelect.dataset.picked) {
+            const connected = mobileIosDevices.length ? 'ios' : (mobileAndroidDevices.length ? 'android' : '');
+            if (connected && ['ios', 'android'].includes(modeSelect.value) && modeSelect.value !== connected) {
+                modeSelect.value = connected;
+                updateMobileDeviceMode();
+            }
+        }
 
         const iosSelect = document.getElementById("mobileIosSelect");
         if (iosSelect) {
@@ -26549,7 +26793,7 @@ async function startCompanionUnifiedExtraction() {
     const destinationDir = document.getElementById("mobileDest")?.value || (activeCase ? activeCase.case_folder : EVIDENCE_ROOT_PATH);
     const metadata = {
         case_number: document.getElementById("mobileCaseNum")?.value || 'UNASSIGNED',
-        evidence_id: document.getElementById("mobileEvidenceId")?.value || 'ITEM-01',
+        evidence_id: document.getElementById("mobileEvidenceId")?.value || '',
         examiner: document.getElementById("mobileExaminer")?.value || '',
     };
 
@@ -26661,7 +26905,7 @@ async function startMtpPull() {
     const dest = document.getElementById("mobileDest")?.value || EVIDENCE_ROOT_PATH;
     const metadata = {
         case_number: document.getElementById("mobileCaseNum")?.value || "UNASSIGNED",
-        evidence_id: document.getElementById("mobileEvidenceId")?.value || "ITEM-01",
+        evidence_id: document.getElementById("mobileEvidenceId")?.value || "",
         examiner: document.getElementById("mobileExaminer")?.value || "UNSPECIFIED",
         notes: "Android MTP fallback pull (no adb access)"
     };
@@ -26716,7 +26960,7 @@ async function startIosBackup() {
 
     const metadata = {
         case_number: document.getElementById("mobileCaseNum")?.value || "UNASSIGNED",
-        evidence_id: document.getElementById("mobileEvidenceId")?.value || "ITEM-01",
+        evidence_id: document.getElementById("mobileEvidenceId")?.value || "",
         examiner: document.getElementById("mobileExaminer")?.value || "UNSPECIFIED",
         notes: "iOS full backup via idevicebackup2"
     };
@@ -26743,7 +26987,7 @@ async function startAndroidAcquisition() {
 
     const metadata = {
         case_number: document.getElementById("mobileCaseNum")?.value || "UNASSIGNED",
-        evidence_id: document.getElementById("mobileEvidenceId")?.value || "ITEM-01",
+        evidence_id: document.getElementById("mobileEvidenceId")?.value || "",
         examiner: document.getElementById("mobileExaminer")?.value || "UNSPECIFIED",
         notes: `Android ${mode} via adb`
     };
@@ -28356,6 +28600,7 @@ async function fetchNetworkInterfaces() {
 }
 
 let progressPolledOnce = false;
+let lastJobSeq = null; // which job the last poll described (core/jobs.py)
 let currentJobSnapshot = { active: false, format: '', pct: null }; // what Stop is about to stop
 // In-image analysis jobs that stop between files and keep a marked-incomplete result (2026-11-20).
 const IN_IMAGE_ANALYSIS_JOB_NAMES = {
@@ -28529,10 +28774,15 @@ async function fetchProgress() {
         // transition, per job format, and surfaces it once.
         const completionMsgFn = IMAGE_JOB_COMPLETION_MESSAGES[data.format]
             || ((status) => genericJobFinishedMessage(data.format, status));
-        if (lastImageJobActiveByFormat[data.format] && !data.active) {
+        // A job that started and ended between two polls never showed active:true here.
+        const finishedBetweenPolls = lastJobSeq !== null && data.job_seq !== lastJobSeq && !data.active && data.status !== 'IDLE';
+        lastJobSeq = data.job_seq;
+        if ((lastImageJobActiveByFormat[data.format] || finishedBetweenPolls) && !data.active) {
             const finishType = jobStatusToastType(data.status);
             showToast(completionMsgFn(data.status, data), finishType, finishType === 'danger' ? 30000 : (finishType === 'warning' ? 15000 : 10000));
             scheduleAcqPrecheck(); // the finished job's output now occupies its Evidence ID
+            if (/^completed/i.test(data.status || '') && ['dd', 'plain_dd', 'dcfldd', 'e01', 'ddrescue'].includes(String(data.format).toLowerCase())) offerAcquisitionNextStep();
+            if (String(data.format).startsWith('auto_analyze')) initFileViewsTree(true); // its counts just changed
         }
         lastImageJobActiveByFormat[data.format] = data.active;
 
@@ -28546,7 +28796,7 @@ async function fetchProgress() {
         // "IDLE" and a blank console. The first poll renders that settled state once.
         const settledOnLoad = !progressPolledOnce && !data.active && !!data.status && data.status !== 'IDLE';
         progressPolledOnce = true;
-        if ((lastGlobalJobActive || settledOnLoad) && !data.active) {
+        if ((lastGlobalJobActive || settledOnLoad || finishedBetweenPolls) && !data.active) {
             // The status/progress/log fields above only update while data.active
             // is true - a fast job (e.g. a small Logical Acquisition, now sharing
             // this same Output panel as of 2026-08-27) can start and finish
@@ -28765,6 +29015,19 @@ function initHelpTooltips() {
     document.querySelectorAll('[data-bs-toggle="tooltip"]').forEach(el => {
         const triggerEl = _tooltipTriggerFor(el);
         new bootstrap.Tooltip(triggerEl, { trigger: 'hover focus', placement: triggerEl.getAttribute('data-bs-placement') || 'top' });
+    });
+    // A tooltip whose trigger disappears (a menu that closes, a pane that is switched away) never gets its
+    // mouseleave, so it stayed on screen at the top left corner. Hide any such tooltip after each click.
+    document.addEventListener('click', () => setTimeout(hideOrphanedTooltips, 200), true);
+    document.addEventListener('shown.bs.modal', hideOrphanedTooltips);
+}
+
+function hideOrphanedTooltips() {
+    document.querySelectorAll('.tooltip.show').forEach(tip => {
+        const trigger = document.querySelector(`[aria-describedby="${tip.id}"]`);
+        if (trigger && trigger.getClientRects().length) return;
+        const instance = trigger && bootstrap.Tooltip.getInstance(trigger);
+        if (instance) instance.hide(); else tip.remove();
     });
 }
 

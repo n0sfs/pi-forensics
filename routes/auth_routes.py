@@ -11,7 +11,7 @@ entry for this refactor.
 import json
 import time
 
-from flask import Blueprint, render_template, jsonify, request, g, session, redirect, Response
+from flask import Blueprint, render_template, jsonify, request, g, session, redirect, Response, send_file
 
 from core.auth import (
     requires_auth, check_auth, is_local_kiosk_request, get_offline_tiles_info,
@@ -21,6 +21,9 @@ from core.auth import (
     _record_last_login, _is_locked_out, _record_auth_failure, _record_auth_success,
 )
 from core.config import get_app_version, render_doc_html, EVIDENCE_ROOT
+from core.paths import station_time_zone
+from core.report_charts import BASEMAP_PATH
+from core.report_events import TOOL_LABELS
 
 auth_routes_bp = Blueprint('auth_routes', __name__)
 
@@ -85,7 +88,19 @@ def index():
         offline_tiles_json=json.dumps(get_offline_tiles_info()),
         app_version=get_app_version(),
         evidence_root=EVIDENCE_ROOT,
+        station_time_zone=station_time_zone(),
+        job_tool_labels=TOOL_LABELS,
     )
+
+
+@auth_routes_bp.route('/api/map_outline')
+@requires_auth
+def map_outline():
+    """The built-in outline map, for the map pages of a station that has no
+    internet. The file is already compressed, so it is sent as it is."""
+    response = send_file(BASEMAP_PATH, mimetype='application/json', max_age=86400)
+    response.headers['Content-Encoding'] = 'gzip'
+    return response
 
 
 @auth_routes_bp.route('/docs/<doc_id>')

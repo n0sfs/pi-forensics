@@ -36,13 +36,15 @@ any of this was wired into the app - not assumed from documentation:
   unprivileged service account writes/reads directly with no extra sudo
   round trip either direction.
 """
+import calendar
+import json
 import os
 import re
 import glob
-import json
 import subprocess
 import time
 
+from datetime import datetime
 from core.priv import priv_argv
 
 PIF_COLLECT_LABEL = "PIF_COLLECT"
@@ -296,30 +298,70 @@ def unmount_collection_partition(mountpoint):
 # ever needing to extract an archive, and the attack surface a crafted
 # tar entry would otherwise be, entirely), and the hand-written
 # PowerShell collector's own run directory lands under windows/results/.
-_UAC_RUN_DIR_RE = re.compile(r'^uac-(?P<hostname>.+)-(?P<os>[a-z]+)-(?P<timestamp>\d{8}T\d{6}Z?)$')
+_UAC_RUN_DIR_RE = re.compile(r'^uac-(?P<hostname>.+)-(?P<os>[a-z]+)-(?P<timestamp>\d{8}T?\d{6}Z?)$')
 _WINDOWS_RUN_DIR_RE = re.compile(r'^(?P<hostname>.+)_(?P<timestamp>\d{8}_\d{6})$')
 COLLECTION_RUN_ROOTS = {"unix": "uac/output", "windows": "windows/results"}
 
 
 def run_timestamp_to_epoch(timestamp_str):
-    """Converts a run's own directory-name timestamp (either shape above -
-    '%Y%m%dT%H%M%S' with an optional trailing Z from UAC, or '%Y%m%d_%H%M%S'
-    from windows_collector.ps1's Get-Date) into a Unix epoch float, used to
-    stamp every artifact record parsed from that run with a single, honest
-    "as of this snapshot" capture time (see core/live_collection_results_
-    utils.py's own docstring for why a per-run, not per-record, timestamp).
-    Treated as naive local time on this station, not UTC - windows_
-    collector.ps1's own Get-Date call is unambiguously local time, and this
-    is meant as a rough "when was this collected" reference for the
-    Evidence Timeline, not a to-the-second-precise value. Returns None
-    (never raises) if the string doesn't match either known shape."""
-    cleaned = timestamp_str.rstrip('Z')
-    for fmt in ('%Y%m%dT%H%M%S', '%Y%m%d_%H%M%S'):
+    """A run folder's own name timestamp as a Unix epoch, or None.
+
+    UAC names its folder '%Y%m%d%H%M%S' (v3.3.0, checked against a real run
+    2026-12-30; '%Y%m%dT%H%M%S' with an optional Z is also accepted) and
+    windows_collector.ps1 '%Y%m%d_%H%M%S'. The name carries the examined
+    computer's local time with no zone, so it is read as this station's local
+    time unless it ends in Z. It is only the fallback: collection_run_epoch()
+    prefers the time, with its UTC offset, that the collector wrote inside
+    the run. Never raises."""
+    text = timestamp_str or ''
+    is_utc = text.endswith('Z')
+    for fmt in ('%Y%m%d%H%M%S', '%Y%m%dT%H%M%S', '%Y%m%d_%H%M%S'):
         try:
-            return time.mktime(time.strptime(cleaned, fmt))
+            parsed = time.strptime(text.rstrip('Z'), fmt)
         except ValueError:
             continue
+        return float(calendar.timegm(parsed)) if is_utc else time.mktime(parsed)
     return None
+
+
+def _windows_run_clock(run_dir):
+    """The examined computer's own clock, with its offset, from the run."""
+    for filename, pick in (('system_info.json', lambda d: d.get('current_time')),
+                           ('_collection_log.json', lambda d: d[0].get('timestamp'))):
+        try:
+            with open(os.path.join(run_dir, filename), 'r', encoding='utf-8-sig') as f:
+                parsed = datetime.fromisoformat(str(pick(json.load(f))))
+        except (OSError, ValueError, AttributeError, IndexError, KeyError, TypeError):
+            continue
+        if parsed.tzinfo is not None:
+            return parsed
+    return None
+
+
+def _unix_run_clock(run_dir):
+    """First time stamp of uac.log ('2026-12-30 17:24:46 +0000 INF ...')."""
+    try:
+        with open(os.path.join(run_dir, 'uac.log'), 'r', encoding='utf-8', errors='replace') as f:
+            first_line = f.readline(4096)
+    except OSError:
+        return None
+    m = re.match(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4})', first_line)
+    try:
+        return datetime.strptime(m.group(1), '%Y-%m-%d %H:%M:%S %z') if m else None
+    except ValueError:
+        return None
+
+
+def collection_run_clock(run_dir, platform):
+    """When this run was collected, by the examined computer's clock, as a
+    datetime that knows its UTC offset. None when the run does not say."""
+    return _windows_run_clock(run_dir) if platform == 'windows' else _unix_run_clock(run_dir)
+
+
+def collection_run_epoch(run_dir, platform, name_timestamp=None):
+    """The moment a run was collected, as an epoch, or None when unknown."""
+    clock = collection_run_clock(run_dir, platform)
+    return clock.timestamp() if clock else run_timestamp_to_epoch(name_timestamp)
 
 
 def _dir_stats(path):
@@ -353,6 +395,7 @@ def discover_collection_runs(mount_path):
             pattern = _UAC_RUN_DIR_RE if platform == "unix" else _WINDOWS_RUN_DIR_RE
             m = pattern.match(name)
             file_count, total_bytes = _dir_stats(full_path)
+            clock = collection_run_clock(full_path, platform)
             if file_count == 0:
                 continue  # an empty run directory (tool started, never finished) isn't a real result
             runs.append({
@@ -361,6 +404,9 @@ def discover_collection_runs(mount_path):
                 "relative_path": os.path.join(rel_root, name),
                 "hostname": m.group("hostname") if m else None,
                 "timestamp": m.group("timestamp") if m else None,
+                # The examined computer's clock with its own offset, e.g.
+                # "2026-10-15 12:05:33 -05:00".
+                "collected_at": clock.isoformat(sep=' ', timespec='seconds') if clock else None,
                 "file_count": file_count,
                 "total_bytes": total_bytes,
             })

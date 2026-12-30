@@ -34,6 +34,7 @@ import pytsk3
 from flask import Blueprint, jsonify, request, g
 
 from core.auth import requires_auth, requires_permission, _effective_client_ip
+from core.image_io import open_tsk_image, pyewf
 from core.paths import (closed_case_refusal, 
     safe_path, log_chain_of_custody, case_consolidated_path, classify_extension,
     is_valid_block_device_or_partition, path_is_within,
@@ -45,7 +46,7 @@ from core.jobs import (mark_job_slot_claimed,
     begin_suppress_active_false, end_suppress_active_false, job_stop_requested,
 )
 from core.tsk_utils import (
-    _tsk_walk, _tsk_resolve_filesystems, _tsk_entry_dict,
+    _tsk_walk, _tsk_resolve_filesystems, _tsk_entry_dict, _FAT_FS_TYPES,
     _tsk_open_fs, _tsk_list_dir, _tsk_stream_file, _tsk_parse_inode,
     TSK_MAX_TIMELINE_ENTRIES, ImageUnreadable, TskShortRead, walk_incomplete_notes,
 )
@@ -82,7 +83,8 @@ from core.windows_activity_utils import (
     WINDOWS_ACTIVITY_SCAN_MAX_CANDIDATES,
     parse_windows_activity_file, windows_activity_canonical_filename, windows_activity_base_name,
 )
-from core.auto_analyze_steps import IMAGE_DEFAULT_STEPS, IMAGE_EXTRA_STEPS, IMAGE_STEP_LABELS
+from core.auto_analyze_steps import (IMAGE_DEFAULT_STEPS, IMAGE_EXTRA_STEPS, IMAGE_STEP_LABELS,
+                                     describe_step_result, finished_status, summarize_run)
 from core.srum_utils import SRUM_FILENAME, SRUM_SCAN_MAX_CANDIDATES, parse_srum_file
 from core.winsearch_utils import WINSEARCH_FILENAME, WINSEARCH_SCAN_MAX_CANDIDATES, parse_winsearch_file
 from core.webcache_utils import WEBCACHE_FILENAMES, WEBCACHE_SCAN_MAX_CANDIDATES, parse_webcache_file
@@ -481,11 +483,9 @@ TSK_PREVIEW_MIME = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/
 TSK_PREVIEW_PDF_MAX_BYTES = 8_000_000
 
 def detect_image_format_support():
-    # pytsk3's PyPI wheels bundle libewf support at build time, unlike the
-    # old mmls-based check (which could only string-match mmls's "-i list"
-    # advertised formats, never confirm a real E01 would actually open) -
-    # safe to report as always-on rather than re-probing per request.
-    return {"raw": True, "ewf": True, "aff": hasattr(pytsk3, 'TSK_IMG_TYPE_AFF_AFF')}
+    # E01 is read by libewf-python (core/image_io.py): pytsk3's own wheels
+    # carry neither libewf nor afflib.
+    return {"raw": True, "ewf": pyewf is not None, "aff": False}
 
 @image_browser_bp.route('/api/image/format_support', methods=['GET'])
 @requires_auth
@@ -506,7 +506,7 @@ def image_mmls():
         return jsonify({"success": False, "error": "Image file not found or outside the permitted evidence directory."}), 400
 
     try:
-        img = pytsk3.Img_Info(image_path)
+        img = open_tsk_image(image_path)
     except Exception as e:
         return jsonify({"success": False, "error": f"Could not open image: {e}"}), 500
 
@@ -559,7 +559,7 @@ def image_fls():
     try:
         fs = _tsk_open_fs(image_path, offset)
         entries = _tsk_list_dir(fs, inode_num)
-        return jsonify({"success": True, "entries": entries})
+        return jsonify({"success": True, "entries": entries, "fat_times": fs.info.ftype in _FAT_FS_TYPES})
     except Exception as e:
         return jsonify({"success": False, "error": f"Could not list directory: {e}"}), 500
 
@@ -5304,7 +5304,7 @@ def execution_worker_auto_analyze_image(image_path, case_folder, steps, source_i
     begin_suppress_active_false()
     try:
         update_job(format="auto_analyze_image", status="Starting Auto Analyze...", progress_percent=0.0,
-                    transferred_bytes=0, total_bytes=total)
+                    transferred_bytes=0, total_bytes=total, summary="")
         append_log(f"[*] Auto Analyze starting against {image_path} - {total} step(s): "
                    + ", ".join(IMAGE_STEP_LABELS.get(s, s) for s in steps))
 
@@ -5328,7 +5328,8 @@ def execution_worker_auto_analyze_image(image_path, case_folder, steps, source_i
                     gaps = result.get("search_gaps") or []
                     incomplete = bool(gaps or result.get("truncated"))
                     step_results.append({"step": step_key, "status": "ok", "incomplete": incomplete, "detail": result})
-                    append_log(f"[+] Step {i + 1}/{total} complete" + (" - NOT everything was searched." if incomplete else "."))
+                    append_log(f"[+] Step {i + 1}/{total} complete.{describe_step_result(result)}"
+                               + (" NOT everything was searched." if incomplete else ""))
                     for gap in gaps:
                         append_log(f"[!]   {gap}")
                 else:
@@ -5347,8 +5348,8 @@ def execution_worker_auto_analyze_image(image_path, case_folder, steps, source_i
         if snapshot_job()["status"] == "Stopped":
             append_log(f"[!] Auto Analyze stopped by user - {steps_ok} of {total} step(s) completed before stopping.")
         else:
-            update_job(status=("Completed - not everything was searched (see the log)" if steps_incomplete
-                               else "Completed Successfully"), progress_percent=100.0)
+            update_job(status=finished_status(step_results), progress_percent=100.0, format="auto_analyze_image",
+                       summary=summarize_run(step_results))
             append_log(f"[+] Auto Analyze complete - {steps_ok} ok ({steps_incomplete} of them incomplete), "
                        f"{steps_failed} failed, {steps_skipped} skipped, of {total} step(s).")
 

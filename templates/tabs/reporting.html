@@ -275,7 +275,7 @@
                                                                                 <div class="home-tile-icon"><i class="bi bi-hdd-stack"></i></div>
                                                                                 <div>
                                                                                     <div class="fw-bold fs-6"><span id="dashEvidenceCount">--</span> <span class="small text-subtle fw-normal">Evidence Items</span></div>
-                                                                                    <div class="fw-bold fs-6"><span id="dashAnalysisCount">--</span> <span class="small text-subtle fw-normal">Analysis Activity</span></div>
+                                                                                    <div class="fw-bold fs-6"><span id="dashAnalysisCount">--</span> <span class="small text-subtle fw-normal">Records Found</span></div>
                                                                                 </div>
                                                                             </div>
                                                                             <div id="dashEvidenceDetail" class="small mt-1"></div>
@@ -467,9 +467,13 @@
                                                                 </select>
                                                             </div>
                                                         </div>
+                                                        <div class="row g-2 mb-2 align-items-center">
+                                                            <div class="col-auto"><label class="small" for="newCustodyWhen">Handed over at (blank = now):</label></div>
+                                                            <div class="col-md-4"><input type="datetime-local" id="newCustodyWhen" class="form-control form-control-sm"></div>
+                                                        </div>
                                                         <textarea id="newCustodyNotes" class="form-control form-control-sm mb-2" rows="2" placeholder="Notes (optional)"></textarea>
                                                         <div class="mb-2">
-                                                            <label class="telemetry-grid-label d-block mb-1">Which Exhibit(s) Changed Hands (optional):</label>
+                                                            <label class="telemetry-grid-label d-block mb-1">What Changed Hands:</label>
                                                             <div id="newCustodyLinkedFiles" class="small border border-secondary rounded-2 p-2" style="max-height: 168px; overflow-y: auto;">
                                                                 <span class="text-subtle small italic">No exhibits attached yet - see the Files &amp; Artifacts tab.</span>
                                                             </div>
@@ -905,7 +909,7 @@
                                                                     <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                        title="Zips the entire case folder for archival or handoff to another examiner - everything a case actually contains, not just the exported report above. Uses the one station-wide job slot; a bundle that includes raw acquisition images will block a new acquisition/recovery job from starting for as long as it runs."></i>
                                                                 </h2>
-                                                                <div class="small text-subtle mb-2">A different kind of export from the report above - a zip of the whole case folder as it sits on disk (raw images, exhibits, notes, everything), not a generated document.</div>
+                                                                <div class="small text-subtle mb-2">A different kind of export from the report above - a zip of the case folder as it sits on disk (exhibits, notes, records, logs), not a generated document. Disk images go in only if you tick the box.</div>
                                                                 <div class="form-check mb-2">
                                                                     <input type="checkbox" class="form-check-input" id="bundleIncludeImages">
                                                                     <label class="form-check-label small" for="bundleIncludeImages">Include raw acquisition images (can be very large - blocks new jobs for longer)</label>

@@ -961,6 +961,9 @@
             #caseTimelineNotes.collapsed:not(:empty) { -webkit-line-clamp: 2; }
             .leaflet-touch .leaflet-bar a { width: 44px; height: 44px; line-height: 44px; }
         }
+            .geo-outline-map.leaflet-container { background: #e9f1f8 !important; }
+        .geo-outline-town { font-size: 11px; line-height: 16px; color: #3b4650; white-space: nowrap; }
+        .geo-outline-town::before { content: ''; display: inline-block; width: 5px; height: 5px; margin-right: 4px; border-radius: 50%; background: #5a6670; vertical-align: middle; }
     </style>
 </head>
 <body>
@@ -1176,6 +1179,8 @@
         // FORENSIC_ROOT (core/config.py EVIDENCE_ROOT) - the default folder for File Explorer,
         // Browse and every Destination field (main.js EVIDENCE_ROOT_PATH).
         window.EVIDENCE_ROOT = {{ (evidence_root or '/mnt') | tojson }};
+        window.JOB_TOOL_LABELS = {{ job_tool_labels | tojson }};
+        window.STATION_TIME_ZONE = {{ (station_time_zone or '') | tojson }};
     </script>
     <script src="/static/js/main.js"></script>
 </body>

@@ -160,7 +160,7 @@ def auto_analyze_detect():
             # memory dump instead of a disk image. Never silently assumed
             # either way.
             log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": "ambiguous", "signal": "extension_raw"})
-            return jsonify({"success": True, "profile": "ambiguous", "candidates": ["memory", "windows", "linux", "macos"],
+            return jsonify({"success": True, "profile": "ambiguous", "candidates": ["memory", "windows", "linux", "macos", "storage"],
                              "signal": "extension_raw", "filesystems": []})
         log_chain_of_custody("auto_analyze_detect", {"path": path, "detected_profile": result["profile"], "signal": "filesystem"})
         return jsonify({"success": True, "profile": result["profile"], "signal": "filesystem",

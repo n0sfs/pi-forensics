@@ -296,7 +296,7 @@ class TestLiveCollectionImportWriteConfirmation:
              mock.patch.object(acquisition, "mount_collection_partition", return_value={"success": True}), \
              mock.patch.object(acquisition, "unmount_collection_partition", return_value={"success": True}), \
              mock.patch.object(acquisition, "discover_collection_runs", return_value=[run_info]), \
-             mock.patch.object(acquisition, "run_timestamp_to_epoch", return_value=1799000000.0), \
+             mock.patch.object(acquisition, "collection_run_epoch", return_value=1799000000.0), \
              mock.patch.object(acquisition, "parse_windows_collector_run", return_value=[]), \
              mock.patch.object(acquisition, "get_hash_lists", return_value=[]), \
              mock.patch.object(acquisition, "load_hash_list_sets", return_value={}), \

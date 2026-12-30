@@ -154,7 +154,7 @@ def test_auto_tag_case_artifact_creates_a_real_row(case_folder):
 @pytest.mark.parametrize("filename,expected_tag", [
     ("2026-CASE-TEST_case.pdf", "Report Export"),
     ("2026-CASE-TEST_case.html", "Report Export"),
-    ("2026-CASE-TEST_case_index.db", "Report Export"),
+    ("2026-CASE-TEST_case_20261230-101500.json", "Report Export"),
     ("2026-CASE-TEST_USBDrive-1_hash_manifest_sha256.txt", "Analysis Log / Hash"),
     ("2026-CASE-TEST_USBDrive-1_triage_scan_report.txt", "Analysis Log / Hash"),
     ("2026-CASE-TEST_USBDrive-1_dc3dd.log", "Analysis Log / Hash"),
@@ -173,6 +173,22 @@ def test_auto_tag_case_artifact_picks_the_correct_role_specific_tag(case_folder,
         (target,)).fetchone()
     conn.close()
     assert row == (expected_tag,)
+
+
+@pytest.mark.parametrize("filename", ["2026-CASE-TEST_case.json", "2026-CASE-TEST_case_index.db",
+                                      "2026-CASE-TEST_case_tags.json", "case_info.json"])
+def test_the_case_record_itself_is_not_tagged_as_an_export(case_folder, filename):
+    """A new case with no report read as "exported" in Guided Workflow."""
+    target = os.path.join(case_folder, filename)
+    case_index_db._auto_tag_case_artifact(case_folder, target)
+    conn = case_index_db._case_index_connect(case_index_db.case_index_db_path(case_folder))
+    # a tag an earlier version left behind is removed
+    conn.execute("INSERT INTO tagged_items (tag_id, source_type, path, name, tagged_by, tagged_at) "
+                 "SELECT id, 'real_fs', ?, ?, 'system', 'x' FROM tags WHERE name='Report Export'", (target, filename))
+    conn.commit()
+    case_index_db._untag_misfiled_evidence(conn, case_folder)
+    assert conn.execute("SELECT COUNT(*) FROM tagged_items").fetchone()[0] == 0
+    conn.close()
 
 
 def test_auto_tag_case_artifact_is_a_no_op_for_an_unrecognized_filename(case_folder):

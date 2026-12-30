@@ -114,6 +114,7 @@ this list should too (see the pointer comments near the top of each file).
 | libpff-python | LGPL-3.0-or-later | libyal project |
 | py-tlsh | Apache-2.0 OR BSD (dual) | fuzzy-hashing algorithm originally by Trend Micro |
 | libvshadow-python | LGPL-3.0-or-later | libyal project |
+| libewf-python | LGPL-3.0-or-later | libyal project |
 | libesedb-python | LGPL-3.0-or-later | libyal project |
 
 ## Vendored tools (fetched at install time, pinned to a tag/commit, run unmodified as a subprocess)

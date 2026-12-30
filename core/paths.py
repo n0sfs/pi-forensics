@@ -342,7 +342,7 @@ _CASE_ROLE_REPORT_SUFFIXES = (
 )
 _CASE_ROLE_ANALYSIS_LOG_RE = re.compile(
     r'(_hash_manifest_\w+\.txt|_hashdeep_\w+_manifest\.txt|_triage_scan_report\.txt|_vol3_\w+\.json'
-    r'|_device_timestamps\.json'
+    r'|_device_timestamps\.json|_acquired_files_sha256\.json'
     r'|_(aleapp|ileapp)_output|_sqlite_dissect_recovery|_apk_analysis\.json|_bugreport_parsed\.json'
     r'|_ios_crash_reports|_mft_analysis\.json|_usnjrnl_parsed\.json|_thumbcache_extracted'
     r'|_android_backup_extracted'
@@ -629,8 +629,9 @@ def acquisition_verification_target(params):
       'manifest' - Logical Acquisition and Live Collection import both hash
                    their own manifest.json (see execution_worker_logical's
                    "Container-level hash" comment), which records every copied
-                   file's own hash. A match proves the RECORD is intact; it
-                   does not re-read the copied files themselves.
+                   file's own hash; a phone copy does too, in a list beside
+                   its folder (core/folder_manifest.py). Verify All Evidence
+                   re-reads the listed files as well.
       'file'     - a destination that is itself a single file rather than a
                    folder (an android_bugreport .zip, a companion-extraction
                    .json).
@@ -641,15 +642,11 @@ def acquisition_verification_target(params):
     """
     params = params or {}
     image_path = params.get('output_image_path')
-    # E01 and AFF record the hash of the SOURCE MEDIA (ewfacquire's own
-    # digest; AFF's phase-1 dc3dd raw hash), never of the container file -
-    # compression, segment headers and metadata make the container's bytes
-    # differ by construction. Re-hashing the .E01/.aff therefore produced a
-    # guaranteed false MISMATCH on every such acquisition, written into the
-    # chain of custody and the PDF (2026-09-27 review). They are not
-    # verifiable by re-hashing a file; ewfverify/affverify would be the tool.
-    if image_path and image_path.lower().endswith(('.e01', '.ex01', '.aff')):
-        return None, None
+    # E01 and AFF record the hash of the SOURCE MEDIA, never of the container
+    # file, whose compression and headers make its bytes differ by construction
+    # (2026-09-27 review: a false MISMATCH on every such acquisition). Both are
+    # re-checked by hashing the media inside them, which core/image_io.py's
+    # open_media_to_hash() reads.
     if image_path:
         return image_path, 'image'
     manifest_path = params.get('manifest_path')
@@ -669,6 +666,18 @@ def classify_extension(name):
     reasonable, extensible starting set, not a claim of complete coverage."""
     ext = os.path.splitext(name)[1].lstrip('.').lower()
     return EXTENSION_CATEGORY_MAP.get(ext, 'other'), ext
+
+
+def station_time_zone():
+    """The station's IANA time zone name ("America/Chicago"), which
+    format_epoch() writes times in, or '' when the system does not name it."""
+    named = (os.environ.get('TZ') or '').lstrip(':')
+    if '/' not in named or named.startswith('/'):
+        try:
+            named = os.path.realpath('/etc/localtime').partition('/zoneinfo/')[2]
+        except OSError:
+            named = ''
+    return named
 
 
 def format_epoch(ts):

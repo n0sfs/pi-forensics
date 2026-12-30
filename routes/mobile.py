@@ -25,6 +25,8 @@ from flask import Blueprint, jsonify, request, g
 
 from core.auth import requires_auth, requires_permission
 from core.paths import raw_image_sidecar, closed_case_refusal, sanitize_case_slug, safe_path, log_chain_of_custody, case_status_blocking_new_work, acquisition_output_location, case_consolidated_path
+from core.evidence_ids import resolve_evidence_id
+from core.folder_manifest import sha256_of_file, write_folder_manifest
 from core.config import EVIDENCE_ROOT, INSTALL_DIR
 from core.jobs import (mark_job_slot_claimed, 
     job_lock, current_job, update_job, snapshot_job, poll_directory_size,
@@ -111,6 +113,20 @@ def is_valid_android_block_path(path):
 ANDROID_PHYSICAL_ALLOWED_FORMATS = ('dc3dd', 'dcfldd')
 
 
+# What the last device listing said about each phone, by serial number or UDID.
+# The page lists devices before a job can start, so the case record can name
+# the phone without asking it again.
+_listed_devices = {}
+_DEVICE_INFO_FIELDS = ("manufacturer", "model", "name", "android_version", "api_level", "ios_version", "build_id",
+                       "build_version", "serial", "imei", "storage_capacity_gb")
+
+
+def _device_info(device_id):
+    """The known facts about a listed phone, for the case record."""
+    listed = _listed_devices.get(device_id) or {}
+    return {k: listed[k] for k in _DEVICE_INFO_FIELDS if listed.get(k) not in (None, "", "Unknown")}
+
+
 def list_ios_devices():
     devices = []
     try:
@@ -165,6 +181,7 @@ def list_ios_devices():
                     info['trusted'] = False
             except Exception:
                 info['trusted'] = False
+            _listed_devices[udid] = info
             devices.append(info)
     except Exception as e:
         print(f"Error listing iOS devices: {e}")
@@ -262,10 +279,41 @@ def list_android_devices():
                 except Exception:
                     pass
                 device.update(_probe_android_root_status(serial))
+            _listed_devices[serial] = device
             devices.append(device)
     except Exception as e:
         print(f"Error listing Android devices: {e}")
     return devices
+
+
+def _record_output_hashes(report_data, output_path, append_log):
+    """Hashes what a finished phone acquisition wrote, before it is reported
+    complete: one file directly, a folder through a manifest of every file.
+    Verify All Evidence re-checks the same record later."""
+    update_job(status="Hashing the acquired files (SHA-256)...")
+    append_log("[*] Hashing the acquired files (SHA-256)...")
+    params = report_data["acquisition_parameters"]
+    try:
+        if os.path.isfile(output_path):
+            digest = sha256_of_file(output_path)
+            append_log(f"[+] SHA-256: {digest}")
+        else:
+            made = write_folder_manifest(
+                output_path, report_data.get("case_metadata"), should_stop=lambda: snapshot_job()["status"] == "Stopped",
+                progress=lambda n: update_job(status=f"Hashing the acquired files (SHA-256)... {n:,} done"))
+            if made is None:
+                raise OSError("stopped before every file was hashed")
+            digest = made["manifest_sha256"]
+            params["manifest_path"], params["file_count"] = made["manifest_path"], made["file_count"]
+            append_log(f"[+] Hashed {made['file_count']:,} file(s): {os.path.basename(made['manifest_path'])} "
+                       f"(SHA-256 of the list: {digest})")
+            if made["unreadable"]:
+                params["files_not_hashed"] = made["unreadable"]
+                append_log(f"[!] {made['unreadable']} file(s) could not be read back and are not hashed - the list names them.")
+        report_data["computed_verification_hashes"] = {"sha256": digest}
+    except OSError as e:
+        params["hashing_failed"] = str(e)
+        append_log(f"[!] No hash was recorded for this acquisition: {e}")
 
 
 def execution_worker_ios_backup(udid, dest_dir, encrypt_password, report_file_path, report_data):
@@ -347,6 +395,7 @@ def execution_worker_ios_backup(udid, dest_dir, encrypt_password, report_file_pa
 
         if proc.returncode == 0 and os.path.isdir(udid_backup_dir):
             final_size = poll_directory_size(udid_backup_dir)
+            _record_output_hashes(report_data, udid_backup_dir, append_log)
             update_job(status="Completed Successfully", progress_percent=100.0, transferred_bytes=final_size)
             append_log(f"[+] iOS backup completed successfully. Backup size: {final_size} bytes")
             append_log(f"[+] Saved to: {udid_backup_dir}")
@@ -1192,6 +1241,7 @@ def execution_worker_android(mode, serial, output_path, report_file_path, report
                 return
 
             final_size = poll_directory_size(output_path)
+            _record_output_hashes(report_data, output_path, append_log)
             update_job(status="Completed Successfully", progress_percent=100.0, transferred_bytes=final_size)
             append_log(f"[+] Android {mode} completed successfully. Size: {final_size} bytes")
             append_log(f"[+] Saved to: {output_path}")
@@ -1462,7 +1512,7 @@ def start_ios_backup():
     # go straight into output file names, and a raw "../../x" Case # put
     # Android pull output outside the evidence root.
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, device_id=udid)
     job_dest_dir, base_name, attempt_note, refusal = _claim_mobile_output(dest_path, f"{case_num}_{evidence_id}_ios_backup")
     if refusal:
         update_job(active=False)
@@ -1484,6 +1534,7 @@ def start_ios_backup():
         "tool": "ios_backup",
         "case_metadata": metadata,
         "device_udid": udid,
+        "device_info": _device_info(udid),
         "acquisition_parameters": {
             "platform": "iOS",
             "method": "idevicebackup2 full backup",
@@ -1552,7 +1603,7 @@ def start_android_acquisition():
     # go straight into output file names, and a raw "../../x" Case # put
     # Android pull output outside the evidence root.
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, device_id=serial)
     base_name = f"{case_num}_{evidence_id}_android_{mode}"
 
     if mode == 'physical':
@@ -1609,6 +1660,7 @@ def start_android_acquisition():
             "tool": "android_physical",
             "case_metadata": metadata,
             "device_serial": serial,
+            "device_info": _device_info(serial),
             "acquisition_parameters": {
                 "platform": "Android", "method": f"adb exec-out su -c dd (piped into {engine})",
                 "output_destination": output_path, "output_format": engine,
@@ -1684,6 +1736,7 @@ def start_android_acquisition():
         "tool": f"android_{mode}",
         "case_metadata": metadata,
         "device_serial": serial,
+        "device_info": _device_info(serial),
         "acquisition_parameters": {
             "platform": "Android",
             "method": f"adb {mode}",
@@ -1922,6 +1975,7 @@ def execution_worker_mtp_pull(bus, devnum, output_path, report_file_path, report
             append_log("[-] The device's storage could not be listed - this is NOT an empty device. Unlock the "
                        "phone, confirm File Transfer (MTP) mode, and retry.")
         else:
+            _record_output_hashes(report_data, output_path, append_log)
             update_job(status="Completed Successfully", progress_percent=100.0, transferred_bytes=transferred_bytes)
             report_data["acquisition_status"] = "COMPLETED"
             report_data["output_size_bytes"] = transferred_bytes
@@ -2012,7 +2066,7 @@ def start_mtp_pull():
     # go straight into output file names, and a raw "../../x" Case # put
     # Android pull output outside the evidence root.
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num)
     output_path, base_name, attempt_note, refusal = _claim_mobile_output(dest_path, f"{case_num}_{evidence_id}_mtp_pull")
     if refusal:
         update_job(active=False)
@@ -2729,6 +2783,8 @@ def _execution_worker_android_companion_extraction(serial, selected_types, sms_t
                             "step.",
                 }, f, indent=2)
             _auto_tag_case_artifact(case_folder, output_path)
+            if report_data["acquisition_status"] == "COMPLETED":
+                _record_output_hashes(report_data, output_path, append_log)
         except OSError:
             pass
 
@@ -2805,7 +2861,7 @@ def start_android_companion_extraction():
     # go straight into output file names, and a raw "../../x" Case # put
     # Android pull output outside the evidence root.
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, device_id=serial)
     base_name = f"{case_num}_{evidence_id}_android_companion_extraction"
     output_path = os.path.join(dest_path, f"{base_name}_extraction.json")
     if os.path.lexists(output_path):
@@ -2816,6 +2872,7 @@ def start_android_companion_extraction():
         "tool": "android_companion_extraction",
         "case_metadata": metadata,
         "device_serial": serial,
+        "device_info": _device_info(serial),
         "acquisition_parameters": {
             "platform": "Android",
             "method": "pif-companion.apk relay (installs/modifies/restores device state - see "

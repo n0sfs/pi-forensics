@@ -8,6 +8,8 @@ behavior change. See the dated CLAUDE.md entry for this refactor.
 """
 import pytsk3
 
+from core.image_io import open_tsk_image
+
 # These five constants must travel with the functions below rather than stay
 # behind in routes/image_browser.py: TSK_DEFAULT_SECTOR_SIZE and
 # TSK_READ_CHUNK_BYTES are referenced inside _tsk_open_fs/_tsk_stream_file's
@@ -67,7 +69,7 @@ def _tsk_open_fs(image_path, offset_sectors):
     for a genuinely unsupported/corrupt filesystem is completely
     unaffected by this fallback ever having been attempted."""
     offset_bytes = int(offset_sectors) * TSK_DEFAULT_SECTOR_SIZE
-    img = pytsk3.Img_Info(image_path)
+    img = open_tsk_image(image_path)
     try:
         return pytsk3.FS_Info(img, offset=offset_bytes)
     except Exception as tsk_error:
@@ -96,7 +98,10 @@ def _tsk_entry_dict(entry):
         # These aren't real evidence files a user created - a hash manifest or
         # similar "here are the files on this evidence" listing that included them
         # unfiltered would misrepresent what's actually on the filesystem.
-        "is_virtual": entry.info.name.type in (pytsk3.TSK_FS_NAME_TYPE_VIRT, pytsk3.TSK_FS_NAME_TYPE_VIRT_DIR),
+        # A FAT/exFAT volume label is a directory record, not a file; the Sleuth
+        # Kit lists it as a zero-byte regular file with this suffix.
+        "is_virtual": (entry.info.name.type in (pytsk3.TSK_FS_NAME_TYPE_VIRT, pytsk3.TSK_FS_NAME_TYPE_VIRT_DIR)
+                       or name.endswith(" (Volume Label Entry)")),
         "size": meta.size if meta else None,
         "mtime": meta.mtime if meta else None,
         "atime": meta.atime if meta else None,
@@ -262,7 +267,7 @@ def _tsk_resolve_filesystems(image_path, skipped=None):
     forensic report, not just noise. Filtering to TSK_VS_PART_FLAG_ALLOC
     entries only avoids that."""
     try:
-        img = pytsk3.Img_Info(image_path)
+        img = open_tsk_image(image_path)
     except Exception as e:
         raise ImageUnreadable(f"The image could not be opened: {e}") from e
 
@@ -323,8 +328,23 @@ _MACOS_FS_TYPES = {pytsk3.TSK_FS_TYPE_HFS, pytsk3.TSK_FS_TYPE_APFS}
 _LINUX_FS_TYPES = {pytsk3.TSK_FS_TYPE_EXT2, pytsk3.TSK_FS_TYPE_EXT3, pytsk3.TSK_FS_TYPE_EXT4}
 
 
+# A root folder (current or deleted) that only a Windows system or boot volume has.
+_WINDOWS_ROOT_NAMES = frozenset({"windows", "winnt", "users", "documents and settings", "program files",
+                                 "programdata", "efi", "boot", "bootmgr", "pagefile.sys", "hiberfil.sys"})
+
+
+def _is_plain_storage(fs):
+    """True for a FAT/exFAT/NTFS volume that was read and holds no sign of an
+    operating system: a USB stick, memory card or external drive."""
+    try:
+        names = {e["name"].lower() for e in _tsk_list_dir(fs, None)}
+    except Exception:
+        return False
+    return not names & _WINDOWS_ROOT_NAMES
+
+
 def classify_image_profile(image_path):
-    """Returns {"profile": "windows"|"linux"|"macos"|"mixed"|"unknown",
+    """Returns {"profile": "windows"|"linux"|"macos"|"storage"|"mixed"|"unknown",
     "filesystems": [{"offset", "fs_type", "bucket"}]}. "mixed" is an image
     with the file systems of more than one operating system (dual boot).
 
@@ -332,12 +352,16 @@ def classify_image_profile(image_path):
     boot partition of a Linux PC, a Mac and a Raspberry Pi card is FAT too, so
     those all read as dual boot before 2026-12-29.
 
+    "storage" is a Windows-readable volume with no Windows on it. The Windows
+    steps would all find nothing there and deleted files matter most.
+
     An image that cannot be opened comes back as "unknown" with "error" set."""
     try:
         resolved = _tsk_resolve_filesystems(image_path)
     except ImageUnreadable as e:
         return {"profile": "unknown", "filesystems": [], "error": str(e)}
     filesystems, systems, saw_fat = [], set(), False
+    all_storage = True
     for fsinfo in resolved:
         try:
             fs = _tsk_open_fs(image_path, fsinfo['offset'])
@@ -352,6 +376,8 @@ def classify_image_profile(image_path):
             bucket = "macos"
         else:
             bucket = "other"
+        if bucket != "windows" or not _is_plain_storage(fs):
+            all_storage = False
         if ftype in _FAT_FS_TYPES:
             saw_fat = True
         elif bucket != "other":
@@ -366,4 +392,6 @@ def classify_image_profile(image_path):
         profile = systems.pop()
     else:
         profile = "windows" if saw_fat else "unknown"
+    if profile == "windows" and all_storage:
+        profile = "storage"
     return {"profile": profile, "filesystems": filesystems}

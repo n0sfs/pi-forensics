@@ -179,25 +179,24 @@ def test_tag_item_with_existing_tag_id_returns_its_real_severity(client, case_fo
 
 
 def test_summary_flags_case_role_tags_so_overview_does_not_count_them(client, case_folder):
-    """Polish round 7 (2026-12-03): the case JSON and the index DB are 'report'
-    role files, auto-tagged Report Export, so a brand-new untouched case showed
-    "1 Tagged Items" on the Reporting Overview. The summary marks those role tags
-    (case_role) and main.js leaves them out of that count; examiner tags are not
-    marked."""
+    """Role tags are marked (case_role) and main.js leaves them out of the
+    Overview's tagged count. The case's own JSON and index are not exports: a
+    new case that counted them read as already exported in Guided Workflow."""
     summary = client.post('/api/case_index/summary', json={"case_folder": case_folder}).get_json()
     by_name = {t["name"]: t for t in summary["tags"]}
     assert by_name["Report Export"]["case_role"] is True
-    assert by_name["Report Export"]["count"] >= 1
+    assert by_name["Report Export"]["count"] == 0
     assert by_name["Bookmark"]["case_role"] is False
     assert by_name["Notable Item"]["case_role"] is False
     assert sum(t["count"] for t in summary["tags"] if not t["case_role"]) == 0
 
 
 def test_all_tagged_items_flags_case_role_rows(client, case_folder):
-    """Case Notes' "link to exhibit" list offered the case's own JSON (auto-tagged
-    Report Export) as a tagged item; rows from case-artifact role tags carry
-    case_role so the list can leave them out."""
+    """Rows from case-artifact role tags carry case_role so Case Notes' "link
+    to exhibit" list can leave them out; the case's own record is not tagged
+    at all."""
+    manifest = os.path.join(case_folder, "2026-CASE-SEVERITY-TEST_ITEM-01_hash_manifest_sha256.txt")
+    open(manifest, "w").close()
     client.post('/api/case_index/summary', json={"case_folder": case_folder})  # backfills role tags
     rows = client.post('/api/case_index/all_tagged_items', json={"case_folder": case_folder}).get_json()["rows"]
-    case_json = [r for r in rows if r["path"].endswith("_case.json")]
-    assert case_json and all(r["case_role"] is True for r in case_json)
+    assert [(r["path"], r["case_role"]) for r in rows] == [(manifest, True)]

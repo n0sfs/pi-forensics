@@ -109,7 +109,7 @@
                                                 <button class="btn btn-outline-info fw-bold" type="button" onclick="openFolderModal('folder', 'destPath')"><i class="bi bi-folder2-open me-1"></i>Browse</button>
                                             </div>
                                             <div class="small text-subtle mb-1">Mounting a network share is now under Settings &gt; Network - once mounted, Browse into it like any local path.</div>
-                                            <div class="small text-warning mb-3"><i class="bi bi-exclamation-triangle me-1"></i>Don't image straight into <code>{{ evidence_root or '/mnt' }}</code> - use Case Manager above to create a case folder first, or Browse to one, so this image lands in its own case folder rather than the shared evidence root.</div>
+                                            <div id="destRootWarning" class="small text-warning mb-3"><i class="bi bi-exclamation-triangle me-1"></i>Don't image straight into <code>{{ evidence_root or '/mnt' }}</code> - use Case Manager above to create a case folder first, or Browse to one, so this image lands in its own case folder rather than the shared evidence root.</div>
 
                                             <div class="telemetry-grid-label mb-1"><i class="bi bi-folder-symlink me-1"></i>Case & Evidence Metadata</div>
                                             <div class="row g-2 mb-2">
@@ -240,6 +240,12 @@
                                             <div class="d-flex gap-2 mb-3">
                                                 <button id="startBtn" class="btn btn-primary flex-fill fw-bold py-2" onclick="startAcquisition()"><i class="bi bi-play-circle me-1"></i>Start Acquisition</button>
                                                 <button id="stopBtn" class="btn btn-danger flex-fill fw-bold py-2" onclick="stopAcquisition()" disabled><i class="bi bi-stop-circle me-1"></i>Stop Acquisition</button>
+                                            </div>
+
+                                            <!-- Filled by offerAcquisitionNextStep() when an image finishes. -->
+                                            <div id="acqNextStep" class="border border-success rounded p-2 mb-3" style="display:none;">
+                                                <div class="small mb-2"><i class="bi bi-check-circle text-success me-1"></i><span id="acqNextStepName" class="fw-bold text-break"></span> is recorded in the case.</div>
+                                                <button type="button" id="acqNextStepBtn" class="btn btn-sm btn-success fw-bold"><i class="bi bi-magic me-1"></i>Analyze this image...</button>
                                             </div>
 
                                             <hr class="border-secondary my-2">

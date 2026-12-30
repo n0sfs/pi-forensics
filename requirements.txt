@@ -37,6 +37,10 @@ mvt>=2.5.0
 # libtsk 4.15.0, the release that fixed this CVE (affected range is
 # "through 4.14.0"). Found via the 2026-08-22 security audit.
 pytsk3>=20260715
+# Reads E01 images for pytsk3 (core/image_io.py): pytsk3's own wheels are built
+# without libewf and read an E01's compressed container as if it were the disk.
+# Prebuilt manylinux2014_aarch64 wheels on PyPI, no compile step.
+libewf-python>=20260924
 # Ceiling <55.0.0, deliberately wide: cryptography's own maintainers bump
 # its major version on a rolling, roughly-every-few-weeks basis as a matter
 # of normal (usually non-breaking) release practice, not as a semver

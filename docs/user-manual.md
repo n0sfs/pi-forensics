@@ -826,16 +826,16 @@ changes still pending, so nothing gets lost silently.
 - **Physical Custody Log** — a dedicated, **append-only** record of *physical* evidence handoffs
   between people (from/to custodian, reason, method, notes) — genuinely distinct from both Case Notes
   above (your own investigative notes) and the Case Activity Log below (a log of actions taken in the software).
-  There's no edit option by design; a correction is logged as a new entry. Each entry can optionally
-  note which exhibit(s) actually changed hands — pick from the case's already-attached exhibits or
-  anything already tagged but not yet attached — and that linkage shows up in both the on-screen log
-  and the exported report.
+  There's no edit option by design; a correction is logged as a new entry. Tick what changed hands
+  (the case's evidence items, its exhibits, or anything tagged), and set **Handed over at** if you are
+  logging it later. The report shows both the handover time and the time it was logged.
 - **Files & Artifacts** — every exhibit attached to the case (with thumbnails, tags, and
   analysis-tool history shown inline), plus other files discovered sitting in the case folder that
   haven't been explicitly attached yet, files this app generated itself (reports, hash manifests,
   KML exports — grouped separately from real evidence), every parsed artifact record, and a list of
   reference URLs.
-- **Geolocation** — an inline map built from any KML files attached to or found in the case.
+- **Geolocation** — an inline map built from any KML files attached to or found in the case. Without internet
+  it shows a built-in outline map (coastlines, borders, towns) instead of street tiles.
 - **Jobs** — every acquisition, recovery, and mobile job run against this case, with full telemetry
   and hashes for each.
 - **Evidence Timeline** — every acquired image's filesystem (MACB) timeline (plus real file
@@ -850,7 +850,7 @@ changes still pending, so nothing gets lost silently.
   newest of its largest record types; picking a period, filtering or searching fetches everything for
   that choice, up to 20,000 events, and a note says so when there is more. In the search box, put a
   minus before a word to leave it out: `invoice -chrome`. An open event also has **Only this type** and
-  **Hide this type**. **Show times in** sets the time zone for the whole tab, including the date filters
+  **Hide this type**. **Show times in** starts on the station's own time zone, as the report uses, and sets the zone for the whole tab, including the date filters
   and the CSV; a Windows computer's own zone is offered once its registry has been parsed. Each day has a
   heading with its number of events and any quiet days next to it. **Flagged** shows records that say something is wrong (a cleared log, a clock moved by a
   minute or more, malware, PsExec), each with its reason. **Station copy times** are file times set

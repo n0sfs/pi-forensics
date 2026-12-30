@@ -29,6 +29,8 @@ import signal
 
 from flask import Blueprint, jsonify, request, g
 
+from core.drive_telemetry import read_drive_telemetry
+from core.evidence_ids import next_evidence_id, resolve_evidence_id
 from core.write_block import source_write_block_problem
 from core.priv import priv_argv, priv_available
 from core.auth import requires_auth, requires_permission, _effective_client_ip
@@ -61,7 +63,7 @@ from core.live_collection_utils import (
     PIF_COLLECT_LABEL, UAC_DEFAULT_PROFILE,
     check_existing_collection_volume, wipe_and_format_device,
     mount_collection_partition, unmount_collection_partition,
-    discover_collection_runs, unmount_all_partitions, run_timestamp_to_epoch,
+    discover_collection_runs, unmount_all_partitions, collection_run_epoch,
 )
 from core.case_index_db import _auto_tag_case_artifact, _record_parsed_artifacts
 from core.live_collection_results_utils import (
@@ -1146,6 +1148,35 @@ def parse_ddrescue_mapfile(map_path):
     return summary
 
 
+def _finish_ddrescue_pass(report_data, out_file, returncode, append_log):
+    """Records what this pass left unread, and hashes the image once no later
+    pass is expected to change it: everything has been read, or this was the
+    last kind of pass. Returns the hashes. ddrescue has no hashing of its own,
+    so its images used to carry no hash at all (2026-12-30)."""
+    params = report_data["acquisition_parameters"]
+    try:
+        left = parse_ddrescue_mapfile(params["mapfile"])
+    except (KeyError, OSError, ValueError):
+        left = {}
+    unread = (left.get("non_tried_bytes") or 0) + (left.get("bad_sector_bytes") or 0)
+    if unread or left.get("rescued_bytes"):  # an unreadable map says nothing about the image
+        params["unread_bytes"] = unread
+        params["unread_areas"] = left.get("bad_blocks_count") or 0
+    if returncode != 0 or snapshot_job()["status"] == "Stopped":
+        append_log("[-] Not hashing the image: this pass did not finish.")
+        return {}
+    if unread and params.get("strategy") in ("stage1_fast", "stage2_trim"):
+        append_log("[i] Not hashed yet, because the next pass will change this image. "
+                   "The hash is taken after pass 3, or as soon as every area has been read.")
+        return {}
+    update_job(status="Hashing the image (SHA-256)...")
+    append_log("[*] Hashing the finished image (SHA-256)...")
+    hashes = compute_file_hashes(out_file, ["sha256"])
+    append_log(f"[+] SHA-256 of the image: {hashes.get('sha256')}"
+               + (f". {unread:,} bytes could not be read and are zeros in it, so this will not match a hash of the drive." if unread else ""))
+    return hashes
+
+
 def _ddrescue_pass_summary(map_path):
     """Log lines saying how much a finished ddrescue pass actually recovered, read from its
     mapfile. A pass that ends with unread areas is NOT a complete image - and the next pass
@@ -1275,6 +1306,9 @@ def execution_worker(cmd, fmt, total_bytes, out_file, report_file_path, report_d
             else:
                 append_log("[-] Not hashing the output - dd did not complete, so it is not a full image.")
 
+        elif fmt == 'ddrescue':
+            computed_hashes = _finish_ddrescue_pass(report_data, out_file, proc.returncode, append_log)
+
         report_data["execution_time_seconds"] = round(time.time() - start_time, 2)
         report_data["computed_verification_hashes"] = computed_hashes
         # Name any requested algorithm the tool did not actually produce
@@ -1311,7 +1345,10 @@ def execution_worker(cmd, fmt, total_bytes, out_file, report_file_path, report_d
         )
 
         if proc.returncode in [0, 2] and not dc3dd_self_reported_failure and write_confirmed:
-            update_job(status="Completed Successfully", progress_percent=100.0, speed_mbps=0.0)
+            # ewfacquire's progress lines can stop short (or never appear on a
+            # small drive), which left "0 / 0.25 GiB" beside a finished 100%.
+            copied = {"transferred_bytes": total_bytes} if total_bytes and fmt != 'ddrescue' else {}
+            update_job(status="Completed Successfully", progress_percent=100.0, speed_mbps=0.0, **copied)
             append_log("[+] Recovery/acquisition completed successfully.")
             report_data["acquisition_status"] = "COMPLETED"
             if fmt == 'ddrescue':
@@ -1721,7 +1758,9 @@ def execution_worker_image_conversion(source_image_path, target_format, requeste
             if conversion_ok:
                 reclaim_ownership(output_path)
                 append_log("[*] Independently hashing output after conversion for verification...")
-                output_hashes = compute_file_hashes(output_path, requested_hashes)
+                # MD5 is always taken too: it is the only hash ewfexport reports,
+                # so a SHA-256-only request was recorded as "Hash verified: False".
+                output_hashes = compute_file_hashes(output_path, list(dict.fromkeys([*requested_hashes, 'md5'])))
             report_data["computed_verification_hashes"] = output_hashes
             hash_verified = bool(tool_hashes.get('md5')) and output_hashes.get('md5') == tool_hashes.get('md5')
 
@@ -2128,7 +2167,7 @@ def start_logical_acquisition():
     # '..' could otherwise smuggle its own path segments into an output
     # filename built on top of that already-validated prefix.
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num)
     base_name = f"{case_num}_{evidence_id}"
     output_root = os.path.join(dest_path, f"{base_name}_logical")
 
@@ -2363,6 +2402,19 @@ def execution_worker_build_collection_usb(device, device_info, source_ip=None, u
         append_log(f"[-] Execution Exception: {str(e)}")
     finally:
         update_job(active=False)
+
+
+def _source_drive_telemetry(device, total_bytes, query=True):
+    """The source_drive_telemetry block of a case event."""
+    keys = ("vendor_model", "serial_number", "smart_healthy", "temperature_celsius", "power_on_hours",
+            "reallocated_sectors", "pending_sectors")
+    found = read_drive_telemetry(device) if query else {"serial_number": "N/A"}
+    return {
+        "device_path": device,
+        "capacity_bytes": total_bytes,
+        "capacity_gb": round(total_bytes / (1024**3), 2),
+        **{k: found.get(k) for k in keys},
+    }
 
 
 def _drive_identity(device):
@@ -2601,6 +2653,11 @@ def execution_worker_import_live_collection(device, selected_relative_paths, cas
                         abs_path = os.path.join(root, name)
                         rel_path = os.path.join(run_label, os.path.relpath(abs_path, run_src))
                         all_files.append((abs_path, rel_path))
+                # UAC writes its acquisition log (host, start and end time
+                # with offset) beside the run folder, not in it.
+                uac_log = run_src + ".log"
+                if run["platform"] == "unix" and os.path.isfile(uac_log) and not os.path.islink(uac_log):
+                    all_files.append((uac_log, os.path.join(run_label, os.path.basename(uac_log))))
 
             total_files = len(all_files)
             append_log(f"[*] Importing {total_files} file(s) from {len(runs_to_import)} result run(s)...")
@@ -2688,7 +2745,10 @@ def execution_worker_import_live_collection(device, selected_relative_paths, cas
             for run in runs_to_import:
                 run_label = f"{run['platform']}_{run['run_name']}"
                 run_dest = os.path.join(output_root, run_label)
-                run_ts = run_timestamp_to_epoch(run.get('timestamp') or '') or time.time()
+                run_ts = collection_run_epoch(run_dest, run['platform'], run.get('timestamp'))
+                if run_ts is None:
+                    run_ts = time.time()
+                    append_log(f"[!] {run_label} does not say when it was collected. Its records are dated to this import.")
                 try:
                     if run['platform'] == 'windows':
                         run_records = parse_windows_collector_run(run_dest, run_ts)
@@ -2779,6 +2839,9 @@ def execution_worker_import_live_collection(device, selected_relative_paths, cas
             report_data["acquisition_parameters"]["manifest_path"] = manifest_json_path
             report_data["acquisition_parameters"]["source_device"] = device
             report_data["acquisition_parameters"]["imported_runs"] = manifest_data["imported_runs"]
+            report_data["acquisition_parameters"]["collected_from"] = [
+                {"hostname": r.get("hostname") or r["run_name"], "platform": r["platform"], "collected_at": r.get("collected_at")}
+                for r in runs_to_import]
             report_data["acquisition_parameters"]["file_count"] = files_copied
             report_data["acquisition_parameters"]["total_bytes"] = transferred_bytes
             report_data["computed_verification_hashes"] = container_hashes
@@ -2851,7 +2914,8 @@ def start_import_live_collection():
         return jsonify({"success": False, "error": f"Unsupported hash algorithm(s): {sorted(invalid_hashes)}. Use any of {sorted(ALLOWED_HASH_ALGOS)}."}), 400
 
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'LIVECOLLECT-01'
+    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or next_evidence_id(dest_path, case_num, 'LIVECOLLECT')
+    metadata['evidence_id'] = evidence_id
     base_name = f"{case_num}_{evidence_id}"
 
     report_data = {
@@ -3008,54 +3072,21 @@ def smart_check():
 
         capacity_str = f"{round(total_bytes / (1024**3), 2)} GiB" if total_bytes > 0 else "N/A"
 
-        res = subprocess.run(priv_argv("smart", drive, legacy=["sudo", "/usr/sbin/smartctl", "-a", "-j", drive]), capture_output=True, text=True, timeout=15)
-        data = json.loads(res.stdout) if res.stdout else {}
-        
-        # No smart_status (USB bridge without SAT passthrough, SD card, a refused
-        # request) means UNKNOWN - it used to default to True and show a green
-        # "PASSED (GOOD DRIVE)" for drives nothing was learned about (2026-09-27).
-        healthy = (data.get('smart_status') or {}).get('passed')
-        family = data.get('model_family') or data.get('family_name')
-        model = data.get('model_name') or data.get('device', {}).get('name')
-        
-        if family and model and family.lower() not in model.lower():
-            vendor_model_str = f"{family} ({model})"
-        elif family:
-            vendor_model_str = family
-        else:
-            vendor_model_str = model or "Generic Media"
-
-        serial = data.get('serial_number', 'N/A')
-        temp = data.get('temperature', {}).get('current')
-        
-        dev_type = data.get('device', {}).get('type', '')
-        protocol = data.get('device', {}).get('protocol', '')
+        telemetry = read_drive_telemetry(drive)
+        protocol, dev_type = telemetry["protocol"], telemetry["device_type"]
         media_type = f"{protocol.upper()} / {dev_type.upper()} Storage" if protocol else "USB / ATA Storage"
-
-        reallocated = 0
-        pending = 0
-        power_on = None
-        
-        for attr in data.get('ata_smart_attributes', {}).get('table', []):
-            attr_id = attr.get('id')
-            if attr_id == 5:
-                reallocated = attr.get('raw', {}).get('value', 0)
-            elif attr_id == 197:
-                pending = attr.get('raw', {}).get('value', 0)
-            elif attr_id == 9:
-                power_on = attr.get('raw', {}).get('value')
 
         return jsonify({
             "success": True,
-            "healthy": healthy,
-            "vendor_model": vendor_model_str,
+            "healthy": telemetry["smart_healthy"],
+            "vendor_model": telemetry["vendor_model"],
             "media_type": media_type,
             "capacity": capacity_str,
-            "serial": serial,
-            "temperature": temp,
-            "reallocated_sectors": reallocated,
-            "pending_sectors": pending,
-            "power_on_hours": power_on
+            "serial": telemetry["serial_number"],
+            "temperature": telemetry["temperature_celsius"],
+            "reallocated_sectors": telemetry["reallocated_sectors"],
+            "pending_sectors": telemetry["pending_sectors"],
+            "power_on_hours": telemetry["power_on_hours"]
         })
 
     except Exception as e:
@@ -3389,34 +3420,6 @@ def _existing_acquisition_outputs(dest_path, base_name):
                      if os.path.lexists(p)])
 
 
-_ITEM_NUMBER_RE = re.compile(r'^ITEM-(\d+)$', re.IGNORECASE)
-
-
-def _suggest_evidence_id(dest_path, case_num):
-    """The next free ITEM-NN for case_num in dest_path: one past the highest
-    ITEM number already used there, never one that collides."""
-    used = 0
-    prefix = f"{case_num}_"
-    try:
-        names = os.listdir(dest_path)
-    except OSError:
-        names = []
-    for name in names:
-        if not name.startswith(prefix):
-            continue
-        stem = name[len(prefix):].split('.', 1)[0]
-        for suffix in ("_dc3dd", *(f"_{a}" for a in ALLOWED_HASH_ALGOS)):
-            if stem.endswith(suffix):
-                stem = stem[:-len(suffix)]
-        m = _ITEM_NUMBER_RE.match(stem)
-        if m:
-            used = max(used, int(m.group(1)))
-    n = used + 1
-    while _existing_acquisition_outputs(dest_path, f"{case_num}_ITEM-{n:02d}"):
-        n += 1
-    return f"ITEM-{n:02d}"
-
-
 @acquisition_bp.route('/api/acquisition_precheck', methods=['POST'])
 @requires_auth
 @requires_permission('acquisition')
@@ -3430,14 +3433,15 @@ def acquisition_precheck():
     if not dest_path or not os.path.isdir(dest_path):
         return jsonify({"success": True, "closed_status": None, "collision": None, "suggested_evidence_id": None})
     case_num = sanitize_case_slug(req.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(req.get('evidence_id')) or 'ITEM-01'
+    suggested = next_evidence_id(dest_path, case_num)
+    evidence_id = sanitize_case_slug(req.get('evidence_id')) or suggested
     existing = _existing_acquisition_outputs(dest_path, f"{case_num}_{evidence_id}")
     return jsonify({
         "success": True,
         "closed_status": case_status_blocking_new_work(dest_path),
         "collision": os.path.basename(existing[0]) if existing else None,
         "evidence_id": evidence_id,
-        "suggested_evidence_id": _suggest_evidence_id(dest_path, case_num),
+        "suggested_evidence_id": suggested,
     })
 
 
@@ -3591,81 +3595,21 @@ def start_imaging():
         update_job(active=False)
         return jsonify({"error": f"Pre-flight storage check failed: Destination has only {free_gb} GB free, but source requires {required_gb} GB."}), 400
 
-    # SMART telemetry only exists for a real physical device - neither a
-    # decrypted dislocker-file nor a LUKS mapper device has any of its own
-    # (both are virtual, backed by the already-encrypted source), so this is
-    # skipped entirely rather than querying smartctl against a path it was
-    # never meant to see.
-    smart_data = {}
     if source_kind == 'real_device':
-        try:
-            # timeout= added (2026-09-11, a review pass) - this call sits
-            # between update_job(active=True) above (already claiming the
-            # one station-wide job slot) and active_proc actually getting
-            # assigned a few lines later, so an unbounded hang here (a real,
-            # documented smartctl behavior against some flaky USB-SATA
-            # bridges) couldn't be recovered by the Stop button at all -
-            # get_active_proc() would still be None, and the whole station
-            # would stay locked out of every acquisition/recovery job until
-            # a service restart. The existing except Exception below already
-            # absorbs a TimeoutExpired the same as any other smartctl
-            # failure, falling back to no SMART data.
-            res_smart = subprocess.run(priv_argv("smart", source, legacy=["sudo", "/usr/sbin/smartctl", "-a", "-j", source]), capture_output=True, text=True, timeout=15)
-            if res_smart.stdout:
-                smart_data = json.loads(res_smart.stdout)
-        except Exception:
-            pass
-
-    model = smart_data.get('model_name') or smart_data.get('device', {}).get('name') or "Generic Storage Media"
-    family = smart_data.get('model_family') or smart_data.get('family_name')
-    vendor_model = f"{family} ({model})" if (family and family.lower() not in model.lower()) else model
-    if mount_meta:
-        vendor_model = {
+        drive_telemetry = _source_drive_telemetry(source, total_bytes)
+    else:
+        # A decrypted volume is virtual and has no SMART data of its own. The
+        # original encrypted device is what belongs in the case record, not the
+        # internal dislocker mountpoint or mapper name.
+        drive_telemetry = _source_drive_telemetry(mount_meta["device"] if mount_meta else source, total_bytes, query=False)
+        drive_telemetry["vendor_model"] = {
             "luks": "LUKS-Decrypted Volume (via cryptsetup)",
             "veracrypt": "VeraCrypt-Decrypted Volume (via cryptsetup)",
             "bitlocker": "BitLocker-Decrypted Volume (via dislocker)",
-        }.get(mount_meta["kind"], "Decrypted Volume")
-
-    serial = smart_data.get('serial_number', 'N/A')
-    # Three-valued on purpose (2026-09-15). This used to default to True when
-    # `smart_status` was absent, which is the normal case for a USB stick, an
-    # SD card, any device smartctl cannot query, and every non-real_device
-    # acquisition (where smart_data is {} entirely). The exported report then
-    # printed a flat "SMART Status: PASSED" for hardware whose health had
-    # never been read - an affirmative claim with nothing behind it. None now
-    # means "not reported", and the report renderers say so.
-    healthy = smart_data.get('smart_status', {}).get('passed')
-    temp = smart_data.get('temperature', {}).get('current')
-    power_hours = smart_data.get('power_on_time', {}).get('hours')
-    
-    reallocated = 0
-    pending = 0
-    for attr in smart_data.get('ata_smart_attributes', {}).get('table', []):
-        attr_id = attr.get('id')
-        if attr_id == 5:
-            reallocated = attr.get('raw', {}).get('value', 0)
-        elif attr_id == 197:
-            pending = attr.get('raw', {}).get('value', 0)
-
-    drive_telemetry = {
-        # Displays the real encrypted device/partition path for a BitLocker
-        # or LUKS acquisition, not the internal dislocker mountpoint/LUKS
-        # mapper name - that's implementation detail, the original device is
-        # what belongs in the case record.
-        "device_path": mount_meta["device"] if mount_meta else source,
-        "vendor_model": vendor_model,
-        "serial_number": serial,
-        "capacity_bytes": total_bytes,
-        "capacity_gb": round(total_bytes / (1024**3), 2),
-        "smart_healthy": healthy,
-        "temperature_celsius": temp,
-        "power_on_hours": power_hours,
-        "reallocated_sectors": reallocated,
-        "pending_sectors": pending
-    }
+        }.get((mount_meta or {}).get("kind"), "Decrypted Volume")
 
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'UNASSIGNED'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num)
     examiner = metadata.get('examiner', 'UNSPECIFIED')
     notes = metadata.get('notes', 'None')
     base_name = f"{case_num}_{evidence_id}"
@@ -4019,7 +3963,8 @@ def start_ddrescue():
             return jsonify({"error": f"Destination path {dest_path} is inaccessible: {str(e)}"}), 400
 
     case_num = sanitize_case_slug(metadata.get('case_number')) or 'RECOVERY'
-    evidence_id = sanitize_case_slug(metadata.get('evidence_id')) or 'ITEM-01'
+    drive_telemetry = _source_drive_telemetry(source, 0)
+    evidence_id = resolve_evidence_id(metadata, dest_path, case_num, device_id=drive_telemetry["serial_number"])
     base_name = f"{case_num}_{evidence_id}_ddrescue"
     
     out_file = os.path.join(dest_path, f"{base_name}.dd")
@@ -4091,6 +4036,8 @@ def start_ddrescue():
     report_data = {
         "tool": "ddrescue",
         "case_metadata": metadata,
+        "source_drive_telemetry": {**drive_telemetry, "capacity_bytes": total_bytes,
+                                   "capacity_gb": round(total_bytes / (1024**3), 2)},
         "acquisition_parameters": {
             "output_destination": dest_path,
             "output_format": "ddrescue_raw",
@@ -4251,5 +4198,6 @@ def get_progress():
         "status": job["status"],
         "log": job["log"],
         "summary": job.get("summary") or "",
+        "job_seq": job.get("job_seq", 0),
     })
 

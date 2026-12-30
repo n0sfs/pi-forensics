@@ -72,6 +72,17 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   line.
 
 ### Added
+- **E01 images can be browsed and analyzed directly.** File Explorer, Auto Analyze and Verify now read
+  E01 images. This needs one new Python package, so re-run the installer once after updating.
+- **Every file copied from a phone gets its own SHA-256**, and Verify All Evidence re-hashes each one,
+  the files of a live collection too. AFF images can be verified as well.
+- **The custody log can name evidence items** (ITEM-01) as well as exhibits, and takes the time of the
+  handover when you log it later.
+- **Maps work without internet.** The outline map that reports print is now also under the on-screen maps.
+- **Reports flag commands that wipe traces** (such as clearing an event log), and point out when one
+  acquired USB drive had been plugged into another acquired computer, by its serial number.
+- **The next free Evidence ID is filled in for you** when you leave the field blank.
+
 -- **Exported reports start with the answer.** A new "Case at a Glance" page shows key figures (evidence
   items, hash checks, records, warnings, period covered, busiest day, people contacted, locations), a
   short list of what stands out with its evidence item and time, the key events marked in the timeline, a chart of activity over time, and
@@ -137,6 +148,12 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   now applied in memory, from a folder or inside an image, and the records say so.
 
 ### Changed
+- **Reports describe each item in plain words**: "Source" and "How It Was Copied", with start, finish,
+  duration, size and command. Recovery and scan runs are listed apart from the evidence.
+- **The Evidence Timeline opens in the station's time zone**, the same as File Explorer and the report. It
+  used to open in the browser's zone. "Show times in" still changes it.
+- **The Evidence Inventory CSV** now has the phone model, examiner, file name, method and last check.
+
 
 - **Interface pass across every screen (desktop, 1024x600 touchscreen, phone).** The header's system
   readout fits on two rows on the touchscreen again (it used a third, ~40px of a 600px screen). The
@@ -261,6 +278,20 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   "Keep running".
 
 ### Fixed
+- **A second acquisition into the same case was refused** because its Evidence ID was already taken.
+- **USB drive model and serial number were missing** from the case record and report.
+- **Evidence was counted wrongly.** Four items with five recovery and extra runs read as nine, and tagged
+  files that had also been extracted were counted twice.
+- **Linux and macOS live collections were dated to the import**, not to the collection. A Windows
+  collection with only one logged-on user, startup entry or mapped drive imported none.
+- **ddrescue images never got a hash**, so they could not be verified. Bytes that could not be read are now
+  in the report.
+- **Converting E01 to raw said "Hash verified: False"** when only SHA-256 was chosen.
+- **Card-number search reported many numbers that are not cards.** Results now have to pass the card
+  checksum and known issuer ranges.
+- **A map with points on two continents opened on the empty middle** with no point in view.
+- **Quick jobs finished without any message**, and Auto Analyze said "Completed" when a step had failed.
+
 
 - **Every bookmark in an exported PDF opened page 1.** They now open their own section.
 - **Reports no longer print empty headings.** A text section the examiner did not write is left out and

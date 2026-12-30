@@ -25,17 +25,21 @@ def _hash_states(statuses):
     return [(label, counts[label], order[label]) for label in sorted(order, key=lambda k: rank[order[k]])]
 
 
-def overview_blocks(insights, event_count, incomplete, statuses, findings, key_events=None):
+def overview_blocks(insights, event_count, incomplete, statuses, findings, key_events=None, item_count=None):
     findings = findings or {}
     marked = [("table", {"title": "Key events", "note": "Marked in the timeline by the examiner.", "kind": "", "lines": 40, "rows": key_events,
                          "columns": [("When", 1.9), ("What", 1.7), ("Details", 3.3), ("Examiner's note", 2.4), ("Evidence", 1.4)]})] if key_events else []
     states = _hash_states(statuses)
     good = sum(n for _, n, st in states if st == "good")
     bad = sum(n for _, n, st in states if st == "bad")
-    tiles = [{"label": "Evidence items", "value": f"{event_count:,}",
-              "note": f"{incomplete} incomplete" if incomplete else "all finished" if event_count else "none acquired",
+    # Counted in copies from here on: a phone copied two ways is one item
+    # with two hashes to check.
+    item_count = event_count if item_count is None else item_count
+    copies = f"{event_count} copies, " if event_count != item_count else ""
+    tiles = [{"label": "Evidence items", "value": f"{item_count:,}",
+              "note": f"{copies}{incomplete} incomplete" if incomplete else f"{copies}all finished" if event_count else "none acquired",
               "status": "bad" if incomplete else None},
-             {"label": "Hash verified", "value": f"{good} of {event_count}",
+             {"label": "Hash verified", "value": f"{good} of {event_count}" + (" copies" if copies else ""),
               "note": _plural(bad, "problem") if bad else "no mismatch found" if good else "not verified yet",
               "status": "bad" if bad else "good" if event_count and good == event_count else "warn" if event_count else None}]
     facts = []
@@ -72,8 +76,13 @@ def overview_blocks(insights, event_count, incomplete, statuses, findings, key_e
     ]
 
     for f in i["flags"][:6]:
-        often = "once" if f["count"] == 1 else f"{f['count']:,} times, last"
-        facts.append((f"{f['reason']} ({often} {f['last']}, {', '.join(f['evidence'][:3])}).", "warn"))
+        dated = f["last"] and f["last"] != "no date"
+        often = "once" if f["count"] == 1 else f"{f['count']:,} times" + (", last" if dated else "")
+        when = f" {f['last']}" if dated else ", time not recorded"
+        what = f": {f['example']}" if f.get("example") else ""
+        facts.append((f"{f['reason']}{what} ({often}{when}, {', '.join(f['evidence'][:3])}).", "warn"))
+    for text in i.get("acquired_usb") or []:
+        facts.append((text, "warn"))
     if i["failed_logons"]:
         facts.append((f"{_plural(i['failed_logons'], 'failed sign-in')}, most for the account {i['most_failed']}.", "warn"))
     if tagged:

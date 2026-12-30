@@ -80,6 +80,14 @@ def _load_json(run_dir, filename):
         return None
 
 
+def _load_list(run_dir, filename):
+    """_load_json() for a file that holds a list. PowerShell's ConvertTo-Json
+    writes a list of one as a bare object, so a computer with one logged-on
+    user or one startup entry used to import none."""
+    data = _load_json(run_dir, filename)
+    return [data] if isinstance(data, dict) else data
+
+
 def _skipped_categories(run_dir):
     """Reads _collection_log.json (if present) and returns the set of
     category names the collector script itself already logged as 'failed'
@@ -87,7 +95,7 @@ def _skipped_categories(run_dir):
     known to be absent/empty for a documented reason. Never raises; an
     unreadable/missing log just means nothing is pre-filtered, the per-file
     try/except in each _parse_* function still protects against a bad file."""
-    log = _load_json(run_dir, '_collection_log.json')
+    log = _load_list(run_dir, '_collection_log.json')
     if not isinstance(log, list):
         return set()
     skipped = set()
@@ -255,10 +263,10 @@ def _parse_system_info(run_dir, ts):
 
 
 def _parse_processes(run_dir, ts):
-    procs = _load_json(run_dir, 'processes.json')
+    procs = _load_list(run_dir, 'processes.json')
     if not isinstance(procs, list):
         return []
-    hashes = _load_json(run_dir, 'process_hashes.json')
+    hashes = _load_list(run_dir, 'process_hashes.json')
     hash_by_path = {}
     if isinstance(hashes, list):
         for h in hashes:
@@ -288,7 +296,7 @@ def _parse_processes(run_dir, ts):
 
 
 def _parse_network_connections(run_dir, ts):
-    conns = _load_json(run_dir, 'network_connections.json')
+    conns = _load_list(run_dir, 'network_connections.json')
     if not isinstance(conns, list):
         return []
     records = []
@@ -320,7 +328,7 @@ def _parse_network_connections(run_dir, ts):
 
 
 def _parse_logged_on_users(run_dir, ts):
-    sessions = _load_json(run_dir, 'logged_on_users.json')
+    sessions = _load_list(run_dir, 'logged_on_users.json')
     if not isinstance(sessions, list):
         return []
     records = []
@@ -333,7 +341,7 @@ def _parse_logged_on_users(run_dir, ts):
 
 
 def _parse_arp_cache(run_dir, ts):
-    entries = _load_json(run_dir, 'arp_cache.json')
+    entries = _load_list(run_dir, 'arp_cache.json')
     if not isinstance(entries, list):
         return []
     records = []
@@ -356,7 +364,7 @@ def _parse_arp_cache(run_dir, ts):
 
 
 def _parse_dns_cache(run_dir, ts):
-    entries = _load_json(run_dir, 'dns_cache.json')
+    entries = _load_list(run_dir, 'dns_cache.json')
     if not isinstance(entries, list):
         return []
     records = []
@@ -380,7 +388,7 @@ def _parse_dns_cache(run_dir, ts):
 
 
 def _parse_services(run_dir, ts):
-    services = _load_json(run_dir, 'services.json')
+    services = _load_list(run_dir, 'services.json')
     if not isinstance(services, list):
         return []
     records = []
@@ -397,7 +405,7 @@ def _parse_services(run_dir, ts):
 
 
 def _parse_scheduled_tasks(run_dir, ts):
-    tasks = _load_json(run_dir, 'scheduled_tasks.json')
+    tasks = _load_list(run_dir, 'scheduled_tasks.json')
     if not isinstance(tasks, list):
         return []
     records = []
@@ -562,7 +570,7 @@ def _parse_live_registry(run_dir, ts):
 
 
 def _parse_autoruns(run_dir, ts):
-    autoruns = _load_json(run_dir, 'autoruns.json')
+    autoruns = _load_list(run_dir, 'autoruns.json')
     if not isinstance(autoruns, list):
         return []
     records = []
@@ -578,7 +586,7 @@ def _parse_autoruns(run_dir, ts):
 
 
 def _parse_installed_hotfixes(run_dir, ts):
-    hotfixes = _load_json(run_dir, 'installed_hotfixes.json')
+    hotfixes = _load_list(run_dir, 'installed_hotfixes.json')
     if not isinstance(hotfixes, list):
         return []
     records = []
@@ -597,7 +605,7 @@ def _parse_installed_hotfixes(run_dir, ts):
 
 
 def _parse_loaded_drivers(run_dir, ts):
-    drivers = _load_json(run_dir, 'loaded_drivers.json')
+    drivers = _load_list(run_dir, 'loaded_drivers.json')
     if not isinstance(drivers, list):
         return []
     records = []
@@ -616,7 +624,7 @@ def _parse_loaded_drivers(run_dir, ts):
 
 
 def _parse_mapped_drives(run_dir, ts):
-    drives = _load_json(run_dir, 'mapped_drives.json')
+    drives = _load_list(run_dir, 'mapped_drives.json')
     if not isinstance(drives, list):
         return []
     records = []

@@ -251,7 +251,8 @@ def _flags(case, flag, flag_types):
     for r in case.of(*flag_types, limit=20000):
         reason = flag(r["type"], r["title"], r["value"], r["extra"])
         if reason:
-            slot = groups.setdefault(re.sub(r" by [\d.,]+ .*?(?=,|$)", "", reason), {"n": 0, "last": None, "ev": set(), "one": reason})
+            slot = groups.setdefault(re.sub(r" by [\d.,]+ .*?(?=,|$)", "", reason), {"n": 0, "last": None, "ev": set(), "one": reason,
+                                         "example": r["title"][:80] if reason.startswith("A typed command") else ""})
             slot["n"] += 1
             slot["ev"].add(r["ev"])
             if r["ts"] and (slot["last"] is None or r["ts"] > slot["last"]):
@@ -342,7 +343,26 @@ def _places(points, frequent, left_out, regroup):
             "devices": sorted({p["evidence_id"] for p in points if p.get("evidence_id")})}
 
 
-def build_report_insights(case_folder, evidence_ids, geo, category_of, flag, flag_types, regroup, visits_text, type_label, now):
+def _same_drive(history_value, serial):
+    """Windows adds "&0" to a drive's own serial number in its USB history."""
+    serial = str(serial or "").strip().upper()
+    return len(serial) >= 6 and re.sub(r"&\d+$", "", history_value.strip().upper()) == serial
+
+
+def _acquired_drives(devices, drives):
+    """Sentences for each USB drive in a computer's history that is itself an
+    evidence item of this case, matched by serial number."""
+    found = {}
+    for r in devices:
+        if r["type"] == "registry_usb_history":
+            for evidence_id, serial in drives:
+                if evidence_id != r["ev"] and _same_drive(r["value"], serial):
+                    r["value"] += f" (this is {evidence_id})"
+                    found[(r["ev"], evidence_id)] = f"{evidence_id} had been connected to {r['ev']}: same serial number, {serial}."
+    return list(found.values())
+
+
+def build_report_insights(case_folder, evidence_ids, geo, category_of, flag, flag_types, regroup, visits_text, type_label, now, drives=()):
     """Everything the summary, charts and maps show, or None when the case has
     no index. geo is _collect_case_geo_activity()'s result."""
     conn = _case_index_open_readonly(case_folder)
@@ -365,6 +385,7 @@ def build_report_insights(case_folder, evidence_ids, geo, category_of, flag, fla
         devices, device_total = _latest(
             case.of("registry_usb_history", "registry_bluetooth_device", "registry_network_profile", "leapp_wifi_network"),
             lambda r: (r["type"], r["ev"], r["title"], r["value"]), 15)
+        acquired_usb = _acquired_drives(devices, drives)
         types = conn.execute(f"SELECT COUNT(DISTINCT artifact_type) FROM parsed_artifacts WHERE {case.where}").fetchone()[0]
         type_rows = conn.execute(
             f"SELECT artifact_type, COUNT(*), MIN(timestamp), MAX(timestamp), group_concat(DISTINCT ev(image_path, source_path)) "
@@ -440,8 +461,10 @@ def build_report_insights(case_folder, evidence_ids, geo, category_of, flag, fla
                      for c in contacts[:TOP_ROWS]],
         "contact_total": len(contacts), "communications": sum(c["n"] for c in contacts),
         "failed_logons": sum(a["bad"] for a in accounts), "most_failed": max(accounts, key=lambda a: a["bad"])["name"] if any(a["bad"] for a in accounts) else None,
-        "flags": [{"reason": reason if g["n"] > 1 else g["one"], "count": g["n"], "last": _when(g["last"]), "evidence": sorted(g["ev"])}
+        "flags": [{"reason": reason if g["n"] > 1 else g["one"], "count": g["n"], "last": _when(g["last"]), "evidence": sorted(g["ev"]),
+                   "example": g["example"]}
                   for reason, g in flags],
+        "acquired_usb": acquired_usb,
         "deleted_total": deleted_total, "download_total": download_total,
         "usb": sorted({r["title"] for r in devices if r["type"] == "registry_usb_history"}),
         "tables": [t for t in tables if t], "places": places, "places_table": places_table,

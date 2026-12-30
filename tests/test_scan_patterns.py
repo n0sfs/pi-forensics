@@ -134,7 +134,8 @@ def test_a_short_built_in_match_is_still_discarded():
 
 def test_a_long_built_in_match_is_reportable():
     for built_in in case_index_db.TRIAGE_PATTERNS:
-        assert case_index_db.scan_match_is_reportable(built_in, b"someone@example.com") is True
+        if built_in != "credit_card_numbers":  # has its own check, tests/test_card_numbers.py
+            assert case_index_db.scan_match_is_reportable(built_in, b"someone@example.com") is True
 
 
 def test_an_unknown_category_keeps_the_conservative_built_in_rule():

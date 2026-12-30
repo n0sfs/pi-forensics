@@ -49,6 +49,8 @@ withholding it entirely.
 """
 import os
 
+from core.image_io import open_media
+
 VSHADOW_READ_CHUNK_SIZE = 4 * 1024 * 1024  # 4MB per chunk, matches this app's other large-copy loops
 
 
@@ -61,9 +63,9 @@ class _OffsetWindowFile:
     file" when not known in advance."""
 
     def __init__(self, underlying_path, base_offset, window_size=None):
-        self._f = open(underlying_path, 'rb')
+        self._f = open_media(underlying_path)
         self._base_offset = base_offset
-        underlying_size = os.fstat(self._f.fileno()).st_size
+        underlying_size = self._f.seek(0, os.SEEK_END)
         self._window_size = window_size if window_size is not None else max(0, underlying_size - base_offset)
         self._f.seek(base_offset)
         self._pos = 0

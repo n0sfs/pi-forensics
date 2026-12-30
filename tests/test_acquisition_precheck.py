@@ -70,8 +70,8 @@ def test_a_used_evidence_id_is_named_and_the_next_free_one_suggested(client, evi
     data = _check(client, folder, "2026-PRE-2", "ITEM-01")
     assert data["collision"] == "2026-PRE-2_ITEM-01.dd"
     assert data["suggested_evidence_id"] == "ITEM-03"
-    # blank Evidence ID means ITEM-01 at Start, so it collides too
-    assert _check(client, folder, "2026-PRE-2")["collision"] == "2026-PRE-2_ITEM-01.dd"
+    # blank Evidence ID means the next free one at Start, as its hint says
+    assert _check(client, folder, "2026-PRE-2")["collision"] is None
     assert _check(client, folder, "2026-PRE-2", "ITEM-03")["collision"] is None
 
 

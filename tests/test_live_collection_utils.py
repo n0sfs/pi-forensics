@@ -390,3 +390,39 @@ def test_discover_collection_runs_missing_roots_is_not_an_error(tmp_path):
 def test_unmount_all_partitions_never_raises_on_nonexistent_device(monkeypatch):
     monkeypatch.setattr(lcu.subprocess, "run", lambda *a, **k: _FakeCompletedProcess(1))
     lcu.unmount_all_partitions("/dev/sdzz")  # no partitions match the glob - should be a silent no-op
+
+
+def test_real_uac_folder_name_and_clock(tmp_path):
+    """UAC v3.3.0 names its folder with 14 plain digits. The old pattern
+    wanted a 'T' in the middle, so host and time were lost and every record
+    was dated to the import."""
+    run = tmp_path / "uac" / "output" / "uac-lab-host-linux-20261015120533"
+    run.mkdir(parents=True)
+    (run / "uac.log").write_text("2026-10-15 12:05:33 -0500 INF Unix-like Artifacts Collector 3.3.0\n")
+    found = lcu.discover_collection_runs(str(tmp_path))[0]
+    assert found["hostname"] == "lab-host"
+    assert found["timestamp"] == "20261015120533"
+    assert found["collected_at"] == "2026-10-15 12:05:33-05:00"
+    assert lcu.collection_run_epoch(str(run), "unix", found["timestamp"]) == 1792083933.0
+
+
+def test_windows_run_uses_the_examined_computers_own_offset(tmp_path):
+    (tmp_path / "system_info.json").write_text(
+        '{"current_time": "2026-10-15T12:05:33.0000000-05:00"}', encoding="utf-8-sig")
+    assert lcu.collection_run_epoch(str(tmp_path), "windows", "20261015_120533") == 1792083933.0
+
+
+def test_run_time_falls_back_to_the_folder_name(tmp_path):
+    assert lcu.collection_run_epoch(str(tmp_path), "unix", "20261015T170533Z") == 1792083933.0
+    assert lcu.collection_run_epoch(str(tmp_path), "windows", "20261015_120533") == \
+        lcu.run_timestamp_to_epoch("20261015_120533")
+    assert lcu.collection_run_epoch(str(tmp_path), "windows", None) is None
+
+
+def test_a_list_of_one_from_powershell_still_imports(tmp_path):
+    """ConvertTo-Json writes one session as an object, not a list of one."""
+    from core.live_collection_results_utils import parse_windows_collector_run
+    (tmp_path / "logged_on_users.json").write_text('{"raw_line": ">user  console  1  Active"}')
+    (tmp_path / "autoruns.json").write_text('{"name": "Updater", "value": "C:\\\\u.exe", "source": "HKCU Run"}')
+    kinds = [r["artifact_type"] for r in parse_windows_collector_run(str(tmp_path), 1.0)]
+    assert sorted(kinds) == ["live_collection_autorun", "live_collection_logged_on_user"]

@@ -15,6 +15,8 @@ never matches. Embedded images are not redacted - the export pane says so.
 import html
 import re
 
+from core.card_numbers import CARD_RE, is_card_number, luhn_ok
+
 REDACTION_MARK = "[REDACTED]"
 REDACTION_MAX_TERMS = 200
 REDACTION_TERM_MAX_LEN = 200
@@ -26,19 +28,6 @@ _EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z
 # groups keeps plain counters, sizes and timestamps out.
 _PHONE_RE = re.compile(r"(?<![\w+.:/-])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)\s?|\d{2,4}[\s.-])\d{3,4}[\s.-]\d{3,4}(?![\w.:/-])")
 _CARD_RE = re.compile(r"(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])")
-
-
-def _luhn_ok(digits):
-    total, alt = 0, False
-    for ch in reversed(digits):
-        d = int(ch)
-        if alt:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-        alt = not alt
-    return total % 10 == 0
 
 
 class RedactionError(ValueError):
@@ -100,7 +89,8 @@ class Redactor:
         if "emails" in self.categories:
             text = self._sub(_EMAIL_RE, text)
         if "cards" in self.categories:
-            text = self._sub(_CARD_RE, text, check=lambda s: _luhn_ok(re.sub(r"\D", "", s)))
+            text = self._sub(CARD_RE, text, check=is_card_number)
+            text = self._sub(_CARD_RE, text, check=lambda s: luhn_ok(re.sub(r"\D", "", s)))
         if "phones" in self.categories:
             text = self._sub(_PHONE_RE, text)
         if self._term_re:
