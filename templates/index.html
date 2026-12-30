@@ -961,6 +961,12 @@
            cyan and blue capitals; green now only means "OK". */
         .section-head { color: var(--text-bright); font-weight: 700; font-size: .95rem; }
         .section-head > .bi:first-child { color: var(--accent-cyan); }
+        .record-type-row { display: grid; grid-template-columns: 1fr auto; gap: .3rem .75rem; width: calc(100% + .8rem); margin: 0 -.4rem; padding: .5rem .4rem; border: 0; border-radius: 6px; background: none; color: var(--text-bright); font-size: .875rem; text-align: left; }
+        .record-type-row:hover { background-color: rgba(255, 255, 255, .06); }
+        .record-type-row:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: -2px; }
+        .record-type-count { font-weight: 700; font-variant-numeric: tabular-nums; }
+        .record-type-track { grid-column: 1 / -1; height: 6px; }
+        .record-type-track > span { display: block; min-width: 3px; height: 100%; border-radius: 0 3px 3px 0; }
         /* The page kept its width only until it needed a scrollbar, so the header moved 15px
            sideways between one tab and the next. */
         html { scrollbar-gutter: stable; }

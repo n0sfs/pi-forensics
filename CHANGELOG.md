@@ -72,6 +72,8 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   line.
 
 ### Added
+- **The case Overview shows what was found, by type** (programs, files opened, web activity and so on)
+  instead of a chart where one long bar hid the rest. Clicking a type opens it in the timeline.
 - **Recovered files have hashes.** PhotoRec, extundelete, foremost, scalpel and Recover Deleted Files list
   every recovered file with its SHA-256. Verify All Evidence checks them and names the run if a file changed,
   and the report prints the hash of the list. Recover Deleted Files is now recorded as a run in the case.

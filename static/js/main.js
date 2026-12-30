@@ -17664,8 +17664,6 @@ function renderCaseJobs() {
 // File Explorer right now - every query in that route has zero image_path filter) for tags/analysis
 // activity. No new backend route needed. Complements Help's Guided Workflow (that answers
 // "have I done X/Y/Z"; this answers "here's everything that's happened in this case").
-let caseCompositionChart = null;
-
 // Jobs that read evidence already listed and make none of their own. Mirrors
 // RECOVERY_TOOLS in core/report_events.py (tests/test_report_events.py checks).
 // A job's plain name (core/report_events.py TOOL_LABELS), as the report prints it.
@@ -17704,6 +17702,8 @@ async function renderCaseDashboard() {
     const staleTagDetailEl = document.getElementById('dashTagDetail');
     const staleAnalysisDetailEl = document.getElementById('dashAnalysisDetail');
     if (staleTagEl) staleTagEl.textContent = '--';
+    const staleTypesEl = document.getElementById('caseRecordTypesCard');
+    if (staleTypesEl) staleTypesEl.style.display = 'none';
     if (staleAnalysisEl) staleAnalysisEl.textContent = '--';
     if (staleTagDetailEl) { staleTagDetailEl.textContent = 'Loading...'; staleTagDetailEl.className = 'small mt-1 text-subtle'; }
     if (staleAnalysisDetailEl) staleAnalysisDetailEl.textContent = 'Loading...';
@@ -17774,16 +17774,7 @@ async function renderCaseDashboard() {
                 ? `${(data.total_files || 0).toLocaleString()} files indexed, ${keywordTotal.toLocaleString()} keyword matches`
                 : 'No analysis tools run yet';
 
-            renderCaseCompositionChart({
-                evidenceItems: countEvidenceItems(events),
-                exhibits: files.length,
-                notes: caseNotes.length,
-                taggedItems,
-                parsedArtifacts: parsedArtifactTotal,
-                // Distinct values, matching the report's Analysis Results section - row
-                // totals doubled on every rescan (2026-11-20).
-                keywordHits: (data.keyword_hits || {}).unique_values ?? (data.keyword_hits || {}).total ?? 0,
-            });
+            renderCaseRecordTypes(data.record_categories || [], data.background_records || 0);
         }
     } catch (err) {
         // Left at whatever they were showing before (usually the template's
@@ -17797,78 +17788,47 @@ async function renderCaseDashboard() {
     }
 }
 
-// One horizontal bar per Overview tile's own number (2026-09-12) - reuses
-// exactly the counts renderCaseDashboard() already computed above (zero new
-// fetches), so relative case size/shape reads at a glance instead of
-// tile-by-tile. Each bar jumps to the same tab its matching tile's onclick
-// already does (jumpToReportingTab() - main.js, reused verbatim, not
-// reimplemented), so this is a second way to reach those tabs, not a
-// competing one. counts is always a fully-shaped object (renderCaseDashboard()
-// only calls this from inside its own data.success branch), so no per-field
-// guarding is needed here the way the tile-number code above needs it.
-const CASE_COMPOSITION_BARS = [
-    { key: 'evidenceItems', label: 'Evidence Items', color: '#00f2fe', tab: 'repJobsTab' },
-    { key: 'exhibits', label: 'Exhibits', color: '#38bdf8', tab: 'repFilesTab' },
-    { key: 'taggedItems', label: 'Tagged Items', color: '#f59e0b', tab: 'repFilesTab' },
-    { key: 'notes', label: 'Case Notes', color: '#a78bfa', tab: 'repCaseNotesTab' },
-    { key: 'parsedArtifacts', label: 'Artifacts', color: '#34d399', tab: 'repJobsTab' },
-    { key: 'keywordHits', label: 'Keyword Hits', color: '#f87171', tab: 'repJobsTab' },
-];
-
-function renderCaseCompositionChart(counts) {
-    const card = document.getElementById('caseCompositionCard');
-    const canvas = document.getElementById('caseCompositionChart');
-    if (!card || !canvas) return;
-    // 'flex', not '' (which would resolve to the CSS default of 'block') -
-    // #caseCompositionCard has no d-flex class (see the dated comment on it
-    // in reporting.html for why), so this is the only thing that actually
-    // turns on its own flex-column layout - without it, flex-grow-1 on the
-    // canvas wrapper below would have no flex container to grow within.
-    card.style.display = 'flex';
-
-    const values = CASE_COMPOSITION_BARS.map((b) => counts[b.key] || 0);
-    // The count is in the label: next to 1,500 parsed records a bar of 7 exhibits is a hairline.
-    const labels = CASE_COMPOSITION_BARS.map((b, i) => `${b.label}: ${values[i].toLocaleString()}`);
-    const colors = CASE_COMPOSITION_BARS.map((b) => b.color);
-
-    // A new case is all zeros: an empty 200px+ chart with a 0-1 axis said nothing.
-    const allZero = values.every((v) => !v);
-    const wrap = document.getElementById('caseCompositionChartWrap');
-    const emptyEl = document.getElementById('caseCompositionEmpty');
-    if (wrap) wrap.style.display = allZero ? 'none' : '';
-    if (emptyEl) emptyEl.style.display = allZero ? '' : 'none';
-    if (allZero) return;
-
-    if (caseCompositionChart) {
-        caseCompositionChart.data.labels = labels;
-        caseCompositionChart.data.datasets[0].data = values;
-        caseCompositionChart.update();
-        return;
-    }
-
-    caseCompositionChart = new Chart(canvas.getContext('2d'), {
-        type: 'bar',
-        data: { labels, datasets: [{ data: values, backgroundColor: colors, hoverBackgroundColor: colors, minBarLength: 3 }] },
-        options: {
-            indexAxis: 'y',
-            responsive: true,
-            maintainAspectRatio: false,
-            animation: false,
-            scales: {
-                x: { beginAtZero: true, ticks: { color: '#94a3b8', precision: 0 }, grid: { color: 'rgba(255,255,255,0.06)' } },
-                y: { ticks: { color: '#cbd5e1', font: { size: 12 } }, grid: { display: false } },
-            },
-            plugins: { legend: { display: false } },
-            onClick: (evt, elements) => {
-                if (!elements.length) return;
-                const bar = CASE_COMPOSITION_BARS[elements[0].index];
-                if (bar) jumpToReportingTab(bar.tab);
-            },
-            onHover: (evt, elements) => {
-                canvas.style.cursor = elements.length ? 'pointer' : 'default';
-            },
-        },
+// What was found, by the timeline's own categories and colours. Records the
+// system wrote on its own are named below the bars instead of drawn: 18,000
+// usage counters turned every other bar into a hairline.
+function renderCaseRecordTypes(categories, background) {
+    const card = document.getElementById('caseRecordTypesCard');
+    const list = document.getElementById('caseRecordTypesList');
+    const note = document.getElementById('caseRecordTypesNote');
+    if (!card || !list || !note) return;
+    card.style.display = '';
+    list.textContent = '';
+    const largest = Math.max(1, ...categories.map((c) => c.count));
+    categories.forEach(({ category, count }) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'record-type-row';
+        row.title = `Show the dated ${category} records in the Evidence Timeline`;
+        row.onclick = () => openCaseTimelineCategory(category);
+        const name = document.createElement('span');
+        name.textContent = category;
+        const number = document.createElement('span');
+        number.className = 'record-type-count';
+        number.textContent = count.toLocaleString();
+        const track = document.createElement('span');
+        track.className = 'record-type-track';
+        const bar = document.createElement('span');
+        bar.style.width = `${(count / largest) * 100}%`;
+        bar.style.backgroundColor = _caseTimelineColor(category);
+        track.appendChild(bar);
+        row.append(name, number, track);
+        list.appendChild(row);
     });
+    const parts = [];
+    if (categories.length) parts.push('Click a type for its dated records in the timeline.');
+    if (background) parts.push(`${categories.length ? 'Not charted' : 'Only system records so far'}: ${background.toLocaleString()} records the system wrote on its own, such as usage counters and services.`);
+    note.textContent = parts.join(' ') || 'Nothing found yet. Run Auto Analyze on an evidence item and its records are counted here.';
+}
+
+async function openCaseTimelineCategory(category) {
+    jumpToReportingTab('repTimelineTab');
+    await loadCaseTimeline();
+    if (caseTimelineCache) setCaseTimelineCategoryFilter([category]);
 }
 
 // --- Case-wide "Verify All Evidence" (A4) -------------------------------------------------

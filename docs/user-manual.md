@@ -816,7 +816,8 @@ those have edits, and warns before you close the tab or switch to a different ca
 changes still pending, so nothing gets lost silently.
 
 - **Overview** (the default view) — a dashboard for the case: evidence item count, tag counts
-  (Notable items called out), analysis activity, case notes, case age, plus two case-wide actions:
+  (Notable items called out), analysis activity, case notes, case age, and **Records by Type** (what the
+  analysis found, largest first; click a type to see its dated records in the Evidence Timeline), plus two case-wide actions:
   **Verify All Evidence** (re-hashes every completed acquisition's own output file and compares it
   against the hash recorded at acquisition time — the case-wide equivalent of File Explorer's
   single-file "Verify Image Hash," run as a background job) and **Export Case Bundle** (zips the

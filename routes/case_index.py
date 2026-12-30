@@ -21,6 +21,7 @@ from core.auth import requires_auth, requires_permission
 from core.paths import safe_path, log_chain_of_custody, classify_extension, case_consolidated_path, FILE_VIEW_EXTENSION_CATEGORIES
 from core.case_file import refuses_read_only_case
 from core.report_events import RECOVERY_TOOLS
+from core.report_insights import BACKGROUND_TYPES
 from core.auto_analyze_steps import steps_for_evidence
 from core.case_index_db import (
     NOT_AN_EXTRACTED_COPY,
@@ -139,6 +140,25 @@ def cases_cross_search():
     results, truncated = cross_case_hash_search(hash_value, unsearched_out=unsearched)
     return jsonify({"success": True, "results": results, "truncated": truncated, "unsearched": unsearched})
 
+def _records_by_category(parsed_artifact_counts):
+    """The Overview's "Records by Type": the timeline's categories, largest first.
+    Records the system writes by the thousand are counted apart, as in the
+    report's charts, or they flatten everything a person did."""
+    from routes.reporting import _timeline_row_category  # reporting imports this module
+    counts, background = {}, 0
+    for kind, n in parsed_artifact_counts.items():
+        if kind in BACKGROUND_TYPES:
+            background += n
+        else:
+            category = _timeline_row_category("parsed_artifact", kind)
+            counts[category] = counts.get(category, 0) + n
+    return {
+        "record_categories": [{"category": c, "count": n}
+                              for c, n in sorted(counts.items(), key=lambda item: (-item[1], item[0]))],
+        "background_records": background,
+    }
+
+
 @case_index_bp.route('/api/case_index/summary', methods=['POST'])
 @requires_auth
 @requires_permission('file_explorer', 'reporting')  # Reporting's Files tab reads parsed_artifact_counts for its Web Artifacts section too
@@ -217,6 +237,7 @@ def case_index_summary():
         "keyword_hits": {"total": keyword_hit_total, "unique_values": keyword_unique_values, **keyword_hits},
         "custom_keyword_hits": custom_keyword_hits,
         "parsed_artifact_counts": parsed_artifact_counts,
+        **_records_by_category(parsed_artifact_counts),
         "tags": tags,
         "analysis_results_count": analysis_results_count,
         "has_analysis_activity": has_analysis_activity,
