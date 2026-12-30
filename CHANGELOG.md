@@ -148,6 +148,10 @@ sudo sed -i 's/client_max_body_size 0;/client_max_body_size 260m;/; s/add_header
   now applied in memory, from a folder or inside an image, and the records say so.
 
 ### Changed
+- **Page headers follow one pattern**: title on the left, controls on the right, sub-tabs on one line, and
+  one style for every section heading. Reporting's nine tabs fit on one line from 1200px wide (they took
+  two), Settings and Help have the same header row as the other pages, and the case report header names its
+  Status and Examiners fields. The top bar lines up with the page and no longer shifts between tabs.
 - **Reports describe each item in plain words**: "Source" and "How It Was Copied", with start, finish,
   duration, size and command. Recovery and scan runs are listed apart from the evidence.
 - **The Evidence Timeline opens in the station's time zone**, the same as File Explorer and the report. It

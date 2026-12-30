@@ -22,7 +22,7 @@
                                              two no-report-loaded branches. -->
                                         <div id="reportHeaderLeft" class="d-flex flex-wrap align-items-center gap-3">
                                             <span class="fs-6 fw-bold text-info text-nowrap">
-                                                <i class="bi bi-journal-richtext me-2"></i><span id="reportHeaderCaseNum">Case Report</span>
+                                                <i class="bi bi-journal-richtext me-2"></i><span id="reportHeaderCaseNum" title="Follows the case selected at the top of the page">Case Report</span>
                                             </span>
                                             <!-- No d-flex class here (found live 2026-09-11, a real pre-existing bug
                                                  while verifying the header controls actually hide) - Bootstrap's
@@ -36,8 +36,8 @@
                                                  they're harmless without d-flex; the inline style now fully
                                                  controls display in both states with nothing fighting it. -->
                                             <div id="reportHeaderCaseMeta" class="flex-wrap align-items-center gap-3" style="display:none;">
-                                                <div class="d-flex align-items-center gap-1">
-                                                    <i class="bi bi-flag-fill text-subtle"></i>
+                                                <div class="report-head-field">
+                                                    <span class="report-head-label" aria-hidden="true">Status</span>
                                                     <!-- Saves immediately via handleCaseStatusDropdownChange() (main.js),
                                                          the same /api/cases/set_status endpoint the Case Manager list's
                                                          own Archive/Re-open button already uses (2026-09-11) - this
@@ -62,8 +62,8 @@
                                                     <i class="bi bi-info-circle text-subtle" style="font-size:0.75rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="bottom" tabindex="0" role="button"
                                                        title="Where this case stands in its own lifecycle - shown in the Case Manager list and included in exported reports. New cases start Open. Closed and Archived also LOCK the case: its report, notes, exhibits and tags become read-only and no new acquisition can be saved into it. The Custody Log, exports and Verify still work. Re-open the case to edit it again."></i>
                                                 </div>
-                                                <div class="d-flex align-items-center gap-2">
-                                                    <i class="bi bi-people-fill text-subtle"></i>
+                                                <div class="report-head-field">
+                                                    <span class="report-head-label">Examiners</span>
                                                     <div id="examinersContainer"></div>
                                                     <i class="bi bi-info-circle text-subtle" style="font-size:0.75rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="bottom" tabindex="0" role="button"
                                                        title="Everyone who worked this case, for chain-of-custody attribution in exported reports. The examiner of record (set once at case creation, from whoever was logged in) is pre-added below - add or remove additional examiners as more than one analyst works the case, from this station&#39;s own registered user accounts. Saved via the Save Report Changes button to the right."></i>
@@ -85,8 +85,6 @@
                                                  Artifacts exhibit checklist/captions here wait for an explicit click.
                                                  This badge is the visible cue for that second group - see
                                                  markReportingDirty()/clearReportingDirty() in main.js. -->
-                                            <i class="bi bi-info-circle text-subtle" style="cursor:help;" data-bs-toggle="tooltip" data-bs-placement="left" tabindex="0" role="button"
-                                               title="Follows the case selected in the bar above - select or create one there to populate this."></i>
                                             <span id="reportUnsavedIndicator" class="badge bg-warning text-dark" style="display:none;" title="Report Narrative, Case Status, Case Details, and exhibit changes below don't save until you click this button.">
                                                 <i class="bi bi-exclamation-circle-fill me-1"></i>Unsaved changes
                                             </span>
@@ -95,7 +93,7 @@
                                             </button>
                                         </div>
                                     </div>
-                                <div class="card-body py-3">
+                                <div class="card-body p-0">
                                     <div id="reportsNoCaseState" class="text-subtle small py-4 text-center">
                                         <i id="reportsNoCaseIcon" class="bi bi-folder2-open fs-3 d-block mb-2"></i>
                                         <span id="reportsNoCaseMsg">Select or create a case using the bar above to view its report.</span>
@@ -140,9 +138,10 @@
                                                  "Evidence ..." items were actively misleading about
                                                  which was which. The internal id stays repJobsTab. -->
                                             <div class="reports-nav list-group" id="reportsNavList" role="tablist">
-                                                <!-- Grouped 2026-11-21 (UI batch 5): case status, analysis
-                                                     views on the first row; report write-up and Export
-                                                     (far right) on the second.
+                                                <!-- Grouped: the case | what the evidence shows | the write-up | Export.
+                                                     One line of text tabs from 1200px (2026-12-30): with icons it
+                                                     needed two rows, the first ending in empty space and Export alone
+                                                     at the far end of the second. The icons stay in the sidebar.
                                                      Separators are decorative spans, not list items, so
                                                      Bootstrap's list-tab keyboard handling is unchanged. -->
                                                 <button class="list-group-item list-group-item-action active" id="repOverviewTab" data-bs-toggle="list" data-bs-target="#repOverviewPane" type="button" role="tab"><i class="bi bi-speedometer2"></i>Overview</button>
@@ -151,7 +150,7 @@
                                                 <button class="list-group-item list-group-item-action" id="repContactsTab" data-bs-toggle="list" data-bs-target="#repContactsPane" type="button" role="tab" onclick="loadPatternOfLife()"><i class="bi bi-activity"></i>Pattern of Life</button>
                                                 <button class="list-group-item list-group-item-action" id="repGeoTab" data-bs-toggle="list" data-bs-target="#repGeoPane" type="button" role="tab" onclick="renderReportGeolocationList()"><i class="bi bi-geo-alt"></i>Geolocation</button>
                                                 <button class="list-group-item list-group-item-action" id="repTimelineTab" data-bs-toggle="list" data-bs-target="#repTimelinePane" type="button" role="tab" onclick="loadCaseTimeline()"><i class="bi bi-clock-history"></i>Evidence Timeline</button>
-                                                <span class="reports-nav-break" aria-hidden="true"></span>
+                                                <span class="reports-nav-sep" aria-hidden="true"></span>
                                                 <button class="list-group-item list-group-item-action" id="repNarrativeTab" data-bs-toggle="list" data-bs-target="#repNarrativePane" type="button" role="tab"><i class="bi bi-file-text"></i>Report Narrative</button>
                                                 <button class="list-group-item list-group-item-action" id="repCaseNotesTab" data-bs-toggle="list" data-bs-target="#repCaseNotesPane" type="button" role="tab" onclick="renderCaseNotesList(); renderCustodyLogList();"><i class="bi bi-clipboard2-pulse"></i>Case Notes &amp; Custody Log</button>
                                                 <button class="list-group-item list-group-item-action" id="repFilesTab" data-bs-toggle="list" data-bs-target="#repFilesPane" type="button" role="tab" onclick="renderReportFilesGallery()"><i class="bi bi-paperclip"></i>Files &amp; Artifacts</button>
@@ -447,7 +446,7 @@
                                                          with its own paragraph moved to a hover/click info icon,
                                                          same pattern as Overview's two condensed cards. -->
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-people-fill me-1"></i>Physical Custody Log
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="A record of physical evidence handoffs between people (e.g. field examiner -&gt; evidence locker) - distinct from the investigative Case Notes journal above and the software's Case Activity Log, which only records actions taken in this application. Append-only: a correction is logged as a new entry, matching real physical chain-of-custody practice."></i>
@@ -488,7 +487,7 @@
                                                 </div>
                                                 <div class="tab-pane fade" id="repNarrativePane" role="tabpanel">
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3 mb-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-info-circle me-1"></i>Case Details
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="Station-configured extra fields (Settings &gt; Case &amp; Reporting) for this case. Saved via &quot;Save Report Changes&quot; in the header above."></i>
@@ -496,7 +495,7 @@
                                                         <div id="customFieldsContainer" class="row g-2"></div>
                                                     </div>
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2"><i class="bi bi-file-text me-1"></i>Report Narrative</h2>
+                                                        <h2 class="section-head mb-2"><i class="bi bi-file-text me-1"></i>Report Narrative</h2>
                                                         <div class="alert alert-info small py-2 px-3 mb-2">
                                                             Examiner-authored narrative for the exported report - filled in once analysis is complete, distinct from the running Case Notes journal.
                                                             <div class="mt-1"><i class="bi bi-arrow-right-short"></i>Logging what you did/observed as you go instead? See <a href="#" onclick="new bootstrap.Tab(document.getElementById('repCaseNotesTab')).show(); return false;">Case Notes</a>.</div>
@@ -537,7 +536,7 @@
                                                 <div class="tab-pane fade" id="repFilesPane" role="tabpanel">
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3">
                                                         <div class="d-flex justify-content-between align-items-center mb-2">
-                                                            <h2 class="text-success fw-bold fs-6 mb-0">
+                                                            <h2 class="section-head mb-0">
                                                                 <i class="bi bi-paperclip me-1"></i>Files &amp; Artifacts
                                                                 <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                    title="Organized by kind - check a file to attach it as a report exhibit; files already found in this case's folder are listed automatically. Right-click a file in File Explorer and choose &quot;Attach to Case&quot; to add it from there instead."></i>
@@ -580,7 +579,7 @@
                                                 </div>
                                                 <div class="tab-pane fade" id="repGeoPane" role="tabpanel">
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-geo-alt me-1"></i>Geolocation
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="GPS locations extracted from this case's evidence - every already-indexed Google Takeout location-history point, plus every KML file attached to the case or found in its case folder, grouped by source below. Generate a KML via File Explorer's &quot;Extract Geolocation (KML)&quot; action on a folder of photos, or the geo-pin icon in the Sleuth Kit image toolbar when browsing an acquired image; import a Takeout archive via File Explorer's &quot;Import Google Takeout Archive&quot; action."></i>
@@ -600,7 +599,7 @@
                                                          as Overview's condensed cards, applied consistently to
                                                          every h6-labeled section in this pane. -->
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3 mb-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-bar-chart-line-fill me-1"></i>Communication Activity Pattern
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="How often this device sent/received a text, call, or app message (WhatsApp, etc.). By Hour of Day/By Day of Week/Heatmap collapse the whole selected range into one typical recurring pattern (sleep/waking hours, a regular weekday routine, unusual late-night activity); Over Time instead plots the range chronologically, to show whether activity actually rose, fell, or spiked at a point in time. Optionally fold in web browsing and/or calendar activity via the checkboxes below - both are already parsed and on the Evidence Timeline, but excluded from this chart's default view since neither is a two-way communication. Times are shown in this browser's own local time zone, matching every other timestamp display in this app - the device's own configured time zone at the moment of each event isn't reliably knowable."></i>
@@ -630,7 +629,7 @@
                                                     </div>
 
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3 mb-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-person-lines-fill me-1"></i>Contact Correlation &amp; Relationship Graph
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="Cross-references every parsed contact (phone, iOS backup, Google Takeout, or WhatsApp) against every parsed SMS/call/WhatsApp message in this case, resolving a raw number to a real name wherever the two agree - the most-contacted people surface first. A number independently named by more than one contact source is stronger corroboration."></i>
@@ -669,7 +668,7 @@
                                                     </div>
 
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3 mb-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-geo-alt me-1"></i>Location Activity
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="Real GPS points already available for this case - a Google Takeout location-history import, or any KML already attached to/found in the case folder (File Explorer's &quot;Extract Geolocation (KML)&quot; action, or the geo-pin icon in the Sleuth Kit image toolbar). No new export needed - this reads what's already indexed. Grouped into &quot;frequent locations&quot; by rounding each coordinate to a fixed ~111m GRID CELL (not a radius around a point - two fixes 10m apart can fall either side of a cell edge and never group), then keeping the cells the device returned to or stayed at. The same most-visited-first idea Contact Correlation above applies to people instead of places."></i>
@@ -694,7 +693,7 @@
                                                     </div>
 
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-phone me-1"></i>Device Profile: Apps &amp; Accounts
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="Captured automatically during any Android adb pull acquisition (no root needed) - the installed-app inventory and the signed-in account list at the moment of the pull."></i>
@@ -716,7 +715,7 @@
                                                     </div>
 
                                                     <div class="bg-app-dark border border-secondary rounded-2 p-3 mt-3">
-                                                        <h2 class="text-success fw-bold fs-6 mb-2">
+                                                        <h2 class="section-head mb-2">
                                                             <i class="bi bi-incognito me-1"></i>Privacy &amp; Anonymity Indicators
                                                             <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                title="Which VPN, Tor or anonymity-network clients are installed on this device, and whether any .onion address appears anywhere in this case's indexed artifacts (browser history, but also SMS, notes - anything parsed). This deliberately does NOT tell you whether a VPN was connected at any particular past moment: Android keeps no durable, user-accessible VPN connection history, so that question cannot be answered from a non-rooted extraction at all. Note also that a VPN never changes a GPS position - satellites provide those - it only affects location derived from an IP address."></i>
@@ -732,13 +731,13 @@
                                                          at different granularity (raw acquisition record /
                                                          analysis coverage / software audit trail). Every id
                                                          below is unchanged from its own old tab. -->
-                                                    <h2 class="text-success fw-bold fs-6 mb-2"><i class="bi bi-list-task me-1"></i>Acquisition Jobs</h2>
+                                                    <h2 class="section-head mb-2"><i class="bi bi-list-task me-1"></i>Acquisition Jobs</h2>
                                                     <div class="small text-subtle mb-2">Every acquisition/recovery job recorded against this case, most recent first. Click a row to see its full telemetry, parameters and hashes.</div>
                                                     <div id="jobsContainer" class="font-monospace small border border-secondary rounded-2 p-2" style="max-height: 320px; overflow-y: auto; background-color:#090b10;">
                                                         <span class="text-subtle">Open this tab to see this case's jobs.</span>
                                                     </div>
                                                     <hr class="border-secondary my-4">
-                                                    <h2 class="text-success fw-bold fs-6 mb-2"><i class="bi bi-check2-square me-1"></i>Analysis Coverage</h2>
+                                                    <h2 class="section-head mb-2"><i class="bi bi-check2-square me-1"></i>Analysis Coverage</h2>
                                                     <div class="small text-subtle mb-2">Which analysis tools have actually been run against each completed evidence item, and which haven't yet - a case-wide view of the same "already run" checkmark File Explorer's own right-click menu shows one file at a time. A gray "Not yet run" badge doesn't mean a tool found nothing; it means it's never been tried against this item at all. A red "Failed" badge means the opposite - it WAS tried and reported an error, so re-running it will likely fail the same way until the cause is addressed; hover it for the recorded error. "N/A" means the step was reached but doesn't apply to this item.</div>
                                                     <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
                                                         <div id="analysisCoverageStatus" class="small text-subtle mb-0"></div>
@@ -751,7 +750,7 @@
                                                     <!-- Analysis index health / repair (2026-09-20). Sits here because this
                                                          is the per-case pane that already reports on analysis state, and
                                                          because everything above it reads from the index being described. -->
-                                                    <h2 class="text-success fw-bold fs-6 mb-2"><i class="bi bi-database-check me-1"></i>Analysis Index Health</h2>
+                                                    <h2 class="section-head mb-2"><i class="bi bi-database-check me-1"></i>Analysis Index Health</h2>
                                                     <div class="small text-subtle mb-2">The per-case database holding tags, keyword hits and parsed artifacts. Tags, notable-item flags and contact merges are examiner decisions that no re-scan can reconstruct, so they are also backed up beside it; everything else here is derived and comes back by re-running the analysis that produced it. If the index is ever damaged - SQLite on network storage is the usual cause - Repair sets the damaged file aside (it is renamed, never deleted), builds a fresh one, and restores those decisions from the backup.</div>
                                                     <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
                                                         <div id="caseIndexHealthStatus" class="small text-subtle mb-0"></div>
@@ -761,7 +760,7 @@
                                                         <span class="text-subtle small">Open this tab to check this case's analysis index.</span>
                                                     </div>
                                                     <hr class="border-secondary my-4">
-                                                    <h2 class="text-success fw-bold fs-6 mb-2"><i class="bi bi-clock-history me-1"></i>Case Activity Log</h2>
+                                                    <h2 class="section-head mb-2"><i class="bi bi-clock-history me-1"></i>Case Activity Log</h2>
                                                     <div class="small text-subtle mb-2">Station-wide actions tagged to this case number (creation, selection, job starts/stops, settings changes) - a broad activity log, not a structured acquisition record like the Acquisition Jobs section above. See Settings &gt; Station Audit Log for the full, unfiltered station-wide log across all cases.</div>
                                                     <div id="caseHistoryContainer" class="font-monospace small border border-secondary rounded-2 p-2" style="max-height: 320px; overflow-y: auto; background-color:#090b10;" tabindex="0" role="region" aria-label="Case activity log">
                                                         <span class="text-subtle">Open this tab to see this case's history.</span>
@@ -904,7 +903,7 @@
                                                         </div>
                                                         <div class="col-md-4">
                                                             <div class="bg-app-dark border border-secondary rounded-2 p-3">
-                                                                <h2 class="text-success fw-bold fs-6 mb-2">
+                                                                <h2 class="section-head mb-2">
                                                                     <i class="bi bi-file-earmark-zip-fill me-1"></i>Case Bundle Export (Full Archive)
                                                                     <i class="bi bi-info-circle text-subtle ms-1" style="font-size:0.8rem; cursor:help;" data-bs-toggle="tooltip" data-bs-placement="right" tabindex="0" role="button"
                                                                        title="Zips the entire case folder for archival or handoff to another examiner - everything a case actually contains, not just the exported report above. Uses the one station-wide job slot; a bundle that includes raw acquisition images will block a new acquisition/recovery job from starting for as long as it runs."></i>

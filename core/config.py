@@ -655,6 +655,7 @@ DOC_TITLES = {
 # has to render identically with or without a network path.
 _DOC_HTML_STYLE = """
 :root {
+    color-scheme: dark;
     --bg-dark: #090b10; --card-bg: #131722; --border-color: #2e364f;
     --accent-cyan: #00f2fe; --text-bright: #ffffff; --text-subtle: #cbd5e1;
     --mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", monospace;

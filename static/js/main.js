@@ -111,7 +111,8 @@ document.addEventListener('shown.bs.tab', (ev) => {
 // edges have hidden items (index.html masks those edges only).
 function updateSubNavFade(nav) {
     const max = nav.scrollWidth - nav.clientWidth;
-    const left = nav.scrollLeft > 2, right = nav.scrollLeft < max - 2;
+    // 8px: a snap position includes the strip's own 4-6px padding, which hides nothing.
+    const left = nav.scrollLeft > 8, right = nav.scrollLeft < max - 2;
     nav.dataset.fade = max <= 2 ? 'none' : left && right ? 'both' : left ? 'left' : 'right';
 }
 function initSubNavFades() {
@@ -829,15 +830,15 @@ const CASE_STATUS_BAR_COLOR = {
 // changes here unless it also wants its own special rendering.
 function renderReportingStatCard(stat) {
     const wrap = document.createElement('div');
-    wrap.className = 'd-flex flex-wrap align-items-center gap-2';
+    wrap.className = 'd-flex align-items-center gap-2';
 
     const label = document.createElement('span');
-    label.className = 'small text-subtle';
-    label.textContent = stat.label;
+    label.className = 'telemetry-label';
+    label.textContent = `${stat.label}:`;
     wrap.appendChild(label);
 
     const value = document.createElement('span');
-    value.className = 'reports-stat-value';
+    value.className = 'telemetry-val reports-stat-value';
     value.textContent = String(stat.value);
     wrap.appendChild(value);
 
@@ -16123,6 +16124,8 @@ function renderExaminersList() {
     const alreadyAdded = new Set(currentExaminersList.map(e => e.toLowerCase()));
     const available = knownUsernames.filter(u => !alreadyAdded.has(u.toLowerCase()));
     const locked = isReportLocked();
+    // Who is on the case comes first, the box that adds someone after it.
+    const addControls = document.createDocumentFragment();
 
     if (locked) {
         // Read-only case: the list is shown, not edited.
@@ -16146,14 +16149,14 @@ function renderExaminersList() {
             renderExaminersList();
         };
         addInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doAdd(); } });
-        container.appendChild(addInput);
+        addControls.appendChild(addInput);
         const addBtn = document.createElement('button');
         addBtn.type = 'button';
         addBtn.className = 'btn btn-sm btn-outline-secondary flex-shrink-0';
         addBtn.title = 'Add examiner';
         addBtn.innerHTML = '<i class="bi bi-plus-lg"></i>';
         addBtn.onclick = doAdd;
-        container.appendChild(addBtn);
+        addControls.appendChild(addBtn);
     } else {
         const select = document.createElement('select');
         select.className = 'form-select form-select-sm';
@@ -16177,7 +16180,7 @@ function renderExaminersList() {
                 select.appendChild(opt);
             });
         }
-        container.appendChild(select);
+        addControls.appendChild(select);
         const addBtn = document.createElement('button');
         addBtn.type = 'button';
         addBtn.className = 'btn btn-sm btn-outline-secondary flex-shrink-0';
@@ -16191,7 +16194,7 @@ function renderExaminersList() {
             markReportingDirty();
             renderExaminersList();
         };
-        container.appendChild(addBtn);
+        addControls.appendChild(addBtn);
         // The "only registered accounts" caveat lives in the heading's own
         // info tooltip instead of a standalone line here.
     }
@@ -16199,8 +16202,9 @@ function renderExaminersList() {
     if (currentExaminersList.length === 0) {
         const empty = document.createElement('span');
         empty.className = 'text-subtle small';
-        empty.textContent = 'No examiners recorded for this case yet.';
+        empty.textContent = 'None yet';
         container.appendChild(empty);
+        container.appendChild(addControls);
         return;
     }
 
@@ -16248,6 +16252,7 @@ function renderExaminersList() {
 
         container.appendChild(chip);
     });
+    container.appendChild(addControls);
 }
 
 // --- Custom Case Field item picker (set a field's value from an attached

@@ -22,7 +22,7 @@
                                     <div class="row g-3">
                                         <div class="col-md-6">
                                             <div class="d-flex justify-content-between align-items-center mb-1">
-                                                <span class="fw-bold text-info small"><i class="bi bi-cpu-fill me-1"></i>Target Source Selection</span>
+                                                <span class="section-head"><i class="bi bi-cpu-fill me-1"></i>Target Source Selection</span>
                                                 <span id="lblHealthBadge" class="badge bg-secondary">UNCHECKED</span>
                                             </div>
                                             <div class="row g-2 align-items-center mb-2">
@@ -102,7 +102,7 @@
                                                 </div>
                                             </div>
 
-                                            <div class="telemetry-grid-label mb-1"><i class="bi bi-folder2-open me-1"></i>Destination Directory</div>
+                                            <div class="section-head mb-1"><i class="bi bi-folder2-open me-1"></i>Destination Directory</div>
                                             <div class="input-group input-group-sm mb-1">
                                                 <label class="visually-hidden" for="destPath">Destination Directory</label>
                                                 <input type="text" id="destPath" class="form-control" value="{{ evidence_root or '/mnt' }}">
@@ -111,7 +111,7 @@
                                             <div class="small text-subtle mb-1">Mounting a network share is now under Settings &gt; Network - once mounted, Browse into it like any local path.</div>
                                             <div id="destRootWarning" class="small text-warning mb-3"><i class="bi bi-exclamation-triangle me-1"></i>Don't image straight into <code>{{ evidence_root or '/mnt' }}</code> - use Case Manager above to create a case folder first, or Browse to one, so this image lands in its own case folder rather than the shared evidence root.</div>
 
-                                            <div class="telemetry-grid-label mb-1"><i class="bi bi-folder-symlink me-1"></i>Case & Evidence Metadata</div>
+                                            <div class="section-head mb-1"><i class="bi bi-folder-symlink me-1"></i>Case & Evidence Metadata</div>
                                             <div class="row g-2 mb-2">
                                                 <div class="col-12 col-sm-6 col-xl-4"><label class="visually-hidden" for="caseNum">Case Number</label><input type="text" id="caseNum" class="form-control form-control-sm" placeholder="Case number" title="e.g. 2026-CASE-01"></div>
                                                 <div class="col-12 col-sm-6 col-xl-4"><label class="visually-hidden" for="evidenceId">Evidence ID</label><input type="text" id="evidenceId" class="form-control form-control-sm" placeholder="Evidence ID" title="e.g. ITEM-01"></div>
@@ -122,7 +122,7 @@
                                         </div>
 
                                         <div class="col-md-6">
-                                            <div class="telemetry-grid-label mb-1"><i class="bi bi-sliders me-1"></i>Advanced Acquisition Controls</div>
+                                            <div class="section-head mb-1"><i class="bi bi-sliders me-1"></i>Advanced Acquisition Controls</div>
                                             <div class="row g-2 mb-1">
                                                 <div class="col-12 col-xl-4">
                                                     <label for="imageFormatSelect" class="telemetry-grid-label d-block">Format</label>
@@ -250,7 +250,7 @@
 
                                             <hr class="border-secondary my-2">
 
-                                            <div class="telemetry-grid-label mb-1"><i class="bi bi-terminal me-1"></i>Output</div>
+                                            <div class="section-head mb-1"><i class="bi bi-terminal me-1"></i>Output</div>
                                             <div class="d-flex justify-content-between align-items-center mb-1">
                                                 <span id="jobStatus" class="fw-bold text-info fs-6">Status: IDLE</span>
                                                 <span id="progressPct" class="fw-bold fs-5 text-light">0.0%</span>

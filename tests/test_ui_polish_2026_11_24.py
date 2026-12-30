@@ -95,11 +95,21 @@ def test_tag_popup_close_button_stays_right_aligned():
     assert 'class="btn btn-sm btn-secondary ms-auto" data-bs-dismiss="modal">Close' in footer
 
 
-def test_help_tab_strip_breaks_into_two_balanced_rows():
-    html = _read("templates", "tabs", "help.html")
-    tools = html.index('id="helpNavTools"')
-    fields = html.index('id="helpNavReportFields"')
-    assert '<span class="reports-nav-break" aria-hidden="true"></span>' in html[tools:fields]
+def test_tab_strips_are_one_line_of_text_on_desktop():
+    """2026-12-30: with icons they needed two rows, the first ending in empty space."""
+    for tab in ("help.html", "reporting.html"):
+        html = _read("templates", "tabs", tab)
+        assert "reports-nav-break" not in html and 'class="reports-nav-sep"' in html
+    assert ".reports-nav .list-group-item > i { display: none; }" in INDEX
+    assert ".settings-nav, .help-nav, .reports-nav { flex-wrap: nowrap; }" in INDEX
+
+
+def test_every_page_has_the_same_header_row_and_section_headings():
+    for tab in ("home", "acquisition", "mobile", "recovery", "live_collection", "file_explorer", "reporting", "settings", "help"):
+        assert 'class="card-header' in _read("templates", "tabs", f"{tab}.html"), tab
+    for tab in ("reporting", "acquisition", "settings/security"):
+        html = _read("templates", "tabs", f"{tab}.html")
+        assert "section-head" in html and "text-success fw-bold fs-6" not in html
 
 
 # --- 2026-11-25 round 1 ------------------------------------------------------------------

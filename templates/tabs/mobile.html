@@ -283,13 +283,13 @@
                                                 <pre id="mobileSimOutput" class="log-window" style="height: clamp(150px, 30vh, 300px);" tabindex="0" role="region" aria-label="Mobile sim output">[No card read yet.]</pre>
                                             </div>
 
-                                            <div class="telemetry-grid-label mb-1"><i class="bi bi-folder-symlink me-1"></i>Case &amp; Evidence Metadata</div>
+                                            <div class="section-head mb-1"><i class="bi bi-folder-symlink me-1"></i>Case &amp; Evidence Metadata</div>
                                             <div class="row g-2 mb-2">
                                                 <div class="col-12 col-sm-6 col-xl-4"><label class="visually-hidden" for="mobileCaseNum">Case Number</label><input type="text" id="mobileCaseNum" class="form-control form-control-sm" placeholder="Case number" title="e.g. 2026-CASE-01"></div>
                                                 <div class="col-12 col-sm-6 col-xl-4"><label class="visually-hidden" for="mobileEvidenceId">Evidence ID</label><input type="text" id="mobileEvidenceId" class="form-control form-control-sm" placeholder="Evidence ID (auto)" title="Blank = the ID this device already has in the case, or the next free one"></div>
                                                 <div class="col-12 col-xl-4"><label class="visually-hidden" for="mobileExaminer">Examiner Name</label><input type="text" id="mobileExaminer" class="form-control form-control-sm" placeholder="Examiner Name"></div>
                                             </div>
-                                            <div class="telemetry-grid-label mb-1"><i class="bi bi-folder2-open me-1"></i>Destination Directory</div>
+                                            <div class="section-head mb-1"><i class="bi bi-folder2-open me-1"></i>Destination Directory</div>
                                             <div class="input-group input-group-sm">
                                                 <input type="text" id="mobileDest" class="form-control" value="{{ evidence_root or '/mnt' }}" oninput="renderMobilePrereqChecklist()" onchange="renderMobilePrereqChecklist()" aria-label="Destination directory">
                                                 <button class="btn btn-outline-info fw-bold" type="button" onclick="openFolderModal('folder', 'mobileDest')">
@@ -299,7 +299,7 @@
                                         </div>
 
                                         <div class="col-md-6">
-                                            <div class="telemetry-grid-label mb-1"><i class="bi bi-speedometer2 me-1"></i>Acquisition Status</div>
+                                            <div class="section-head mb-1"><i class="bi bi-speedometer2 me-1"></i>Acquisition Status</div>
                                             <div class="d-flex gap-2 mb-3">
                                                 <button id="btnMobileStart" class="btn btn-primary flex-fill fw-bold py-2" onclick="startMobileAcquisition()" disabled><i class="bi bi-play-fill me-1"></i><span id="btnMobileStartLabel">Start iOS Backup</span></button>
                                                 <button id="btnMobileStop" class="btn btn-danger flex-fill fw-bold py-2" onclick="stopAcquisition()" disabled><i class="bi bi-stop-circle me-1"></i>Stop</button>
